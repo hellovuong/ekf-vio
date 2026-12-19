@@ -7,6 +7,7 @@
 #include <opencv2/core.hpp>
 #include <opencv2/features2d.hpp>
 
+#include <cstdint>
 #include <map>
 #include <string>
 #include <vector>
@@ -53,6 +54,41 @@ class StereoTracker {
   // Call this at camera rate.
   // -----------------------------------------------------------------------
   std::vector<Feature> track(const cv::Mat& img_left, const cv::Mat& img_right);
+
+  // Counters of the last track() call.  Every point ends in exactly one bin:
+  //   previous + detected = lk_lost + ransac_rejected + stereo_failed +
+  //                         disparity_failed + depth_failed + output
+  struct TrackStats {
+    int previous = 0;          // points carried over from the previous frame
+    int lk_lost = 0;           // temporal optical flow failed
+    int ransac_rejected = 0;   // essential-matrix outliers
+    int detected = 0;          // new corners
+    int stereo_failed = 0;     // no match in the right image
+    int disparity_failed = 0;  // matched, disparity outside the limits
+    int depth_failed = 0;      // triangulated depth outside the limits
+    int output = 0;            // features returned
+  };
+  [[nodiscard]] const TrackStats& lastStats() const { return stats_; }
+
+  // What happened to one point in the last track() call
+  enum class PointOutcome : std::uint8_t {
+    kTracked,
+    kNew,
+    kLkLost,
+    kRansacOutlier,
+    kStereoFailed,
+    kDisparityFailed,
+    kDepthFailed,
+  };
+  struct PointDiagnostic {
+    int id = -1;           // feature id; -1 for a new corner that was not kept
+    cv::Point2f previous;  // left pixel in the previous frame (= current for new corners)
+    cv::Point2f current;   // left pixel in this frame (= previous if optical flow failed)
+    PointOutcome outcome = PointOutcome::kTracked;
+  };
+  // Per-point diagnostics are off by default and do not affect the output.
+  void setDiagnostics(bool enabled) { diagnostics_enabled_ = enabled; }
+  [[nodiscard]] const std::vector<PointDiagnostic>& lastDiagnostics() const { return diagnostics_; }
 
  private:
   // Detect new FAST corners in regions sparse of existing tracks
@@ -116,6 +152,9 @@ class StereoTracker {
   std::vector<int> prev_ids_;            // persistent feature IDs (parallel to prev_pts_)
   std::map<int, cv::Point2f> id_to_pt_;  // feature id → left pixel
   int next_id_ = 0;
+  TrackStats stats_;
+  bool diagnostics_enabled_ = false;
+  std::vector<PointDiagnostic> diagnostics_;
   int frame_count_ = 0;  // incremented each track() call; used for debug save indexing
 
   void saveFlowImage(const cv::Mat& img_left, const std::vector<cv::Point2f>& prev_pts,

@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased: Rerun debugging view
+
+- **Rerun view for debugging the filter:** errors against ground truth with ±3σ, NEES,
+  NIS, biases, clones, Schmidt landmarks, feature trails, counters and timing, in a layout that
+  `euroc_runner` sends to the viewer (`scripts/rerun_layout.py`, `config/ekf_vio.rbl`).
+- **Diagnostics:** `StereoTracker::lastStats()`, and opt-in `setDiagnostics()` /
+  `lastDiagnostics()` on `StereoTracker` and `SchmidtMsckf`, report what happened to
+  every point, track and landmark. They do not change the estimate.
+- **Fixed in the Rerun output:** the camera used unrectified intrinsics; frames were
+  dropped silently, also when saving to a file; ground truth was matched to the nearest
+  sample without a time limit; trajectories were never visible, because every point was
+  logged as its own one-point line.
+- **Renamed entities:** `world/landmarks` → `world/stereo_points`
+  (`world/landmarks` now holds the Schmidt landmarks), `debug/left_track` →
+  `world/camera/left/*`, `debug/stereo_right` → `right`.
+
 ## Unreleased: remove stereo VO
 
 - Removed the standalone keyframe stereo VO tool: `StereoVO`

@@ -155,6 +155,8 @@ int SchmidtMsckf::cloneIndex(int clone_id) const {
 // ---------------------------------------------------------------------------
 void SchmidtMsckf::update(const std::vector<Feature>& features) {
   stats_ = UpdateStats{};
+  diagnostics_.clear();
+  landmark_diagnostics_.clear();
   augmentClone();
   const int current_id = clones_.back().id;
 
@@ -192,6 +194,11 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
       to_erase.push_back(id);
       if (static_cast<int>(track.size()) >= params_.min_track_length) {
         to_process.emplace_back(id, !lost);
+      } else if (diagnostics_enabled_) {
+        diagnostics_.push_back({.feature_id = id,
+                                .observations = static_cast<int>(track.size()),
+                                .outcome = TrackOutcome::kTooShort,
+                                .pixel = track.back().z.head<2>()});
       }
     }
   }
@@ -215,9 +222,15 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
   std::vector<TrackResidual> track_res;
   for (const auto& [id, promote] : to_process) {
     ++stats_.tracks_processed;
+    const Track& track = tracks_.at(id);
+    TrackDiagnostic diag{.feature_id = id,
+                         .observations = static_cast<int>(track.size()),
+                         .pixel = track.back().z.head<2>()};
     TrackResidual res;
     const bool can_promote = promote && numLandmarks() < params_.max_landmarks;
-    if (trackResidual(tracks_.at(id), id, can_promote, res)) track_res.push_back(std::move(res));
+    const bool accepted = trackResidual(track, id, can_promote, res, diag);
+    if (diagnostics_enabled_) diagnostics_.push_back(diag);
+    if (accepted) track_res.push_back(std::move(res));
   }
   // Landmarks promoted above already used this frame's observation in their
   // track; the landmark observations below are of older landmarks only.
@@ -231,7 +244,10 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
     const int j = landmark_of_feature_.at(id);  // still present: it was seen
     ++stats_.landmark_obs;
     LandmarkResidual res;
-    if (landmarkResidual(j, z, res)) {
+    LandmarkDiagnostic diag{.feature_id = id, .pixel = z.head<2>()};
+    const bool accepted = landmarkResidual(j, z, res, diag);
+    if (diagnostics_enabled_) landmark_diagnostics_.push_back(diag);
+    if (accepted) {
       ++stats_.landmark_obs_accepted;
       landmark_res.push_back(res);
     } else {
@@ -280,7 +296,7 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
 // cross-covariance.
 // ---------------------------------------------------------------------------
 bool SchmidtMsckf::trackResidual(const Track& track, int feature_id, bool promote,
-                                 TrackResidual& res) {
+                                 TrackResidual& res, TrackDiagnostic& diag) {
   // Observations whose clone is still in the window
   std::vector<msckf::Observation> obs;
   std::vector<int> idx;
@@ -294,12 +310,15 @@ bool SchmidtMsckf::trackResidual(const Track& track, int feature_id, bool promot
   }
   if (static_cast<int>(obs.size()) < params_.min_track_length) return false;
 
+  diag.outcome = TrackOutcome::kTriangulationFailed;
   Eigen::Vector3d p_f;
   // Seed with the stereo point of the first in-window observation
   const auto first =
       std::ranges::find_if(track, [&](const TrackObs& o) { return cloneIndex(o.clone_id) >= 0; });
   if (!msckf::triangulate(cam_, obs, first->p_c, params_.triangulation, p_f)) return false;
   ++stats_.tracks_triangulated;
+  diag.p_w = p_f;
+  diag.outcome = TrackOutcome::kBehindCamera;
 
   // Jacobians over the k observing clones only (local columns 6i..6i+5).
   // The IMU columns of a clone measurement are always zero, and so are the
@@ -320,6 +339,7 @@ bool SchmidtMsckf::trackResidual(const Track& track, int feature_id, bool promot
     H_f.middleRows<3>(3 * i) = Hf;
     r.segment<3>(3 * i) = ri;
   }
+  diag.residual = r.segment<2>(m - 3);  // newest observation, before the projection
 
   const msckf::FeatureSplit top = msckf::splitFeature(H_loc, H_f, r);
 
@@ -342,7 +362,11 @@ bool SchmidtMsckf::trackResidual(const Track& track, int feature_id, bool promot
   S.diagonal().array() += sig2;
   const double gamma = r.dot(S.ldlt().solve(r));
   const auto dof = static_cast<int>(r.size());
+  diag.gamma = gamma;
+  diag.dof = dof;
+  diag.outcome = TrackOutcome::kGateRejected;
   if (!(gamma < msckf::chi2Quantile95(dof))) return false;
+  diag.outcome = TrackOutcome::kAccepted;
   stats_.nis_sum += gamma;
   stats_.nis_dof += dof;
 
@@ -371,6 +395,7 @@ bool SchmidtMsckf::trackResidual(const Track& track, int feature_id, bool promot
       landmark_of_feature_[feature_id] = numLandmarks();
       landmarks_.push_back({.feature_id = feature_id, .p_w = p_new});
       ++stats_.landmarks_promoted;
+      diag.promoted = true;
     }
   }
   return true;
@@ -380,13 +405,16 @@ bool SchmidtMsckf::trackResidual(const Track& track, int feature_id, bool promot
 // Landmark observation from the newest clone (the current pose):
 //   r = z − h(π_N, f_j),   H = [H_pose on π_N, H_f on f_j],   3 rows.
 // ---------------------------------------------------------------------------
-bool SchmidtMsckf::landmarkResidual(int j, const Eigen::Vector3d& z, LandmarkResidual& res) {
+bool SchmidtMsckf::landmarkResidual(int j, const Eigen::Vector3d& z, LandmarkResidual& res,
+                                    LandmarkDiagnostic& diag) {
   const int c = numClones() - 1;
   const Eigen::Vector3d& p_f = landmarks_[static_cast<std::size_t>(j)].p_w;
   Eigen::Vector3d r;
   Eigen::Matrix<double, 3, 6> Hp;
   Eigen::Matrix3d Hf;
   if (!msckf::linearizeObservation(cam_, clones_.back().T_wb, p_f, z, r, Hp, Hf)) return false;
+
+  diag.residual = r.head<2>();
 
   // Gate with the 9×9 block of P over [π_N, f_j]
   const Eigen::Index cc = kImuDim + (kCloneDim * c);
@@ -401,7 +429,10 @@ bool SchmidtMsckf::landmarkResidual(int j, const Eigen::Vector3d& z, LandmarkRes
   Eigen::Matrix3d S = Hb * Pb * Hb.transpose();
   S.diagonal().array() += params_.sigma_pixel * params_.sigma_pixel;
   const double gamma = r.dot(S.ldlt().solve(r));
+  diag.gamma = gamma;
+  diag.outcome = LandmarkOutcome::kGateRejected;
   if (!(gamma < msckf::chi2Quantile95(3))) return false;
+  diag.outcome = LandmarkOutcome::kAccepted;
   stats_.nis_sum += gamma;
   stats_.nis_dof += 3;
 

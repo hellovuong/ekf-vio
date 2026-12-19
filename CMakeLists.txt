@@ -126,6 +126,7 @@ if(WITH_RERUN)
   set_target_properties(rerun_sdk PROPERTIES
       INTERFACE_SYSTEM_INCLUDE_DIRECTORIES $<TARGET_PROPERTY:rerun_sdk,INTERFACE_INCLUDE_DIRECTORIES>)
 
+  target_sources(euroc_runner PRIVATE app/rerun_logger.cpp)
   target_link_libraries(euroc_runner PRIVATE rerun_sdk)
   target_compile_definitions(euroc_runner PRIVATE EKF_VIO_WITH_RERUN)
 endif()
