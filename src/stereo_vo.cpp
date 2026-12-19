@@ -58,10 +58,16 @@ Sophus::SE3d StereoVO::process(const std::vector<Feature>& features) {
   // ------------------------------------------------------------------
   // Estimate motion via 3D-3D alignment (uses stereo depth from both frames)
   // ------------------------------------------------------------------
+  // createKeyframe stores landmarks in the *current* camera frame together with
+  // T_wc_, so the pair is consistent only when T_wc_ was updated from this frame.
+  bool motion_accepted = false;
   if (tracked_from_kf >= params_.min_pnp_points) {
     Sophus::SE3d T_kf_curr;  // T_{kf_cam ← curr_cam}
     int inliers = 0;
-    if (solveMotion3D3D(pts_kf, pts_curr, T_kf_curr, inliers)) {
+    // Any 3-point sample fits itself, so 3 inliers carry no evidence: require the
+    // same support as the match count before trusting the motion.
+    if (solveMotion3D3D(pts_kf, pts_curr, T_kf_curr, inliers) &&
+        inliers >= params_.min_pnp_points) {
       // T_{world ← curr} = T_{world ← kf} * T_{kf ← curr}
       const Sophus::SE3d T_wc_candidate = keyframe_.T_wc * T_kf_curr;
 
@@ -75,6 +81,7 @@ Sophus::SE3d StereoVO::process(const std::vector<Feature>& features) {
       if (dt < params_.max_translation_m && angle_deg < params_.max_rotation_deg) {
         T_wc_ = T_wc_candidate;
         last_inlier_count_ = inliers;
+        motion_accepted = true;
       } else {
         get_logger()->debug("StereoVO: rejected motion — dt={:.3f}m angle={:.1f}deg", dt,
                             angle_deg);
@@ -85,8 +92,20 @@ Sophus::SE3d StereoVO::process(const std::vector<Feature>& features) {
   // ------------------------------------------------------------------
   // Keyframe management
   // ------------------------------------------------------------------
-  if (shouldCreateKeyframe(tracked_from_kf, static_cast<int>(keyframe_.landmarks.size()))) {
+  // Without an accepted motion T_wc_ is stale.  One such frame may be a bad RANSAC
+  // draw, so hold the keyframe and let the next frame recover against it.  If it
+  // persists, or too few tracks remain to ever solve for motion, holding on would
+  // freeze the pose until every track dies, so restart from the current frame and
+  // accept losing the motion in between.
+  constexpr int kMaxFramesWithoutMotion = 2;
+  frames_without_motion_ = motion_accepted ? 0 : frames_without_motion_ + 1;
+  const bool unsolvable = tracked_from_kf < params_.min_pnp_points;
+  const bool wants_keyframe =
+      shouldCreateKeyframe(tracked_from_kf, static_cast<int>(keyframe_.landmarks.size()));
+  if (frames_without_motion_ >= kMaxFramesWithoutMotion ||
+      (wants_keyframe && (motion_accepted || unsolvable))) {
     createKeyframe(features);
+    frames_without_motion_ = 0;
   }
 
   return T_wc_;

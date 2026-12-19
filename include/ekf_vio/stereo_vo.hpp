@@ -85,6 +85,7 @@ class StereoVO {
   Keyframe keyframe_;
   bool has_keyframe_ = false;
   int last_inlier_count_ = 0;
+  int frames_without_motion_ = 0;  // consecutive frames with no accepted motion
 };
 
 }  // namespace ekf_vio
