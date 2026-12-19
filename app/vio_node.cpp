@@ -1,7 +1,7 @@
 // Copyright (c) 2026, Long Vuong
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "ekf_vio/ekf.hpp"
+#include "ekf_vio/schmidt_msckf.hpp"
 #include "ekf_vio/stereo_tracker.hpp"
 
 #include <cv_bridge/cv_bridge.hpp>
@@ -16,6 +16,7 @@
 #include <sensor_msgs/msg/imu.hpp>
 #include <tf2_ros/transform_broadcaster.h>
 
+#include <array>
 #include <functional>
 
 namespace ekf_vio {
@@ -43,6 +44,10 @@ class VIONode : public rclcpp::Node {
     this->declare_parameter("noise.sigma_accel_bias", 3.0000e-5);
     this->declare_parameter("noise.sigma_pixel", 1.5);
 
+    // Sliding window
+    this->declare_parameter("estimator.max_clones", 11);
+    this->declare_parameter("estimator.min_track_length", 3);
+
     // ----------------------------------------------------------------
     // Build camera & noise configs
     // ----------------------------------------------------------------
@@ -62,17 +67,20 @@ class VIONode : public rclcpp::Node {
     }
     cam.T_cam_imu = Sophus::SE3d(T_mat);
 
-    EKF::NoiseParams noise;
-    noise.sigma_gyro = this->get_parameter("noise.sigma_gyro").as_double();
-    noise.sigma_accel = this->get_parameter("noise.sigma_accel").as_double();
-    noise.sigma_gyro_bias = this->get_parameter("noise.sigma_gyro_bias").as_double();
-    noise.sigma_accel_bias = this->get_parameter("noise.sigma_accel_bias").as_double();
-    noise.sigma_pixel = this->get_parameter("noise.sigma_pixel").as_double();
+    SchmidtMsckf::Params params;
+    params.imu.sigma_gyro = this->get_parameter("noise.sigma_gyro").as_double();
+    params.imu.sigma_accel = this->get_parameter("noise.sigma_accel").as_double();
+    params.imu.sigma_gyro_bias = this->get_parameter("noise.sigma_gyro_bias").as_double();
+    params.imu.sigma_accel_bias = this->get_parameter("noise.sigma_accel_bias").as_double();
+    params.sigma_pixel = this->get_parameter("noise.sigma_pixel").as_double();
+    params.max_clones = static_cast<int>(this->get_parameter("estimator.max_clones").as_int());
+    params.min_track_length =
+        static_cast<int>(this->get_parameter("estimator.min_track_length").as_int());
 
     // ----------------------------------------------------------------
-    // Initialise EKF and tracker
+    // Initialise estimator and tracker
     // ----------------------------------------------------------------
-    ekf_ = std::make_unique<EKF>(cam, noise);
+    estimator_ = std::make_unique<SchmidtMsckf>(cam, params);
     tracker_ = std::make_unique<StereoTracker>(cam, StereoTracker::Params());
 
     // ----------------------------------------------------------------
@@ -107,7 +115,7 @@ class VIONode : public rclcpp::Node {
 
  private:
   // ----------------------------------------------------------------
-  // IMU callback — runs the EKF predict step
+  // IMU callback — runs the estimator predict step
   // ----------------------------------------------------------------
   void imuCallback(const sensor_msgs::msg::Imu::ConstSharedPtr& msg) {
     const double t = msg->header.stamp.sec + (msg->header.stamp.nanosec * 1e-9);
@@ -130,14 +138,14 @@ class VIONode : public rclcpp::Node {
       return;
     }
 
-    ekf_->predict(imu, dt);
+    estimator_->predict(imu, dt);
     last_imu_time_ = t;
 
     publishOdometry(msg->header.stamp);
   }
 
   // ----------------------------------------------------------------
-  // Stereo callback — runs tracker + EKF update
+  // Stereo callback — runs tracker + MSCKF update
   // ----------------------------------------------------------------
   void stereoCallback(const sensor_msgs::msg::Image::ConstSharedPtr& left_msg,
                       const sensor_msgs::msg::Image::ConstSharedPtr& right_msg) {
@@ -157,17 +165,19 @@ class VIONode : public rclcpp::Node {
       initAttitude();
       initialized_ = true;
       last_imu_time_ = left_msg->header.stamp.sec + left_msg->header.stamp.nanosec * 1e-9;
-      RCLCPP_INFO(this->get_logger(), "EKF-VIO initialised.");
+      RCLCPP_INFO(this->get_logger(), "Schmidt-MSCKF initialised.");
     }
 
     const auto features = tracker_->track(left, right);
 
     if (features.empty()) {
       RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000, "No features tracked.");
-      return;
     }
 
-    ekf_->update(features);
+    // Called on every frame, even with no features: the update clones the
+    // current pose and processes tracks that ended, so skipping a frame would
+    // drop those tracks' constraints.
+    estimator_->update(features);
     RCLCPP_DEBUG(this->get_logger(), "Updated with %zu features.", features.size());
   }
 
@@ -178,15 +188,22 @@ class VIONode : public rclcpp::Node {
   void initAttitude() {
     // Default: assume camera starts level, z-axis up
     // In practice: average first N IMU readings and align gravity
-    ekf_->state().T_wb = Sophus::SE3d();
-    ekf_->state().v = Eigen::Vector3d::Zero();
+    ImuState x0;  // identity pose, zero velocity and biases
+    Mat15 P0 = Mat15::Zero();
+    P0.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity() * 1e-6;    // world origin is the start
+    P0.block<3, 3>(3, 3) = Eigen::Matrix3d::Identity() * 1e-2;    // ~0.1 m/s
+    P0.block<3, 3>(6, 6) = Eigen::Matrix3d::Identity() * 1e-3;    // ~1.8 deg
+    P0.block<3, 3>(9, 9) = Eigen::Matrix3d::Identity() * 1e-4;    // ~0.01 rad/s
+    P0.block<3, 3>(12, 12) = Eigen::Matrix3d::Identity() * 1e-2;  // ~0.1 m/s^2
+    estimator_->initialize(x0, P0);
   }
 
   // ----------------------------------------------------------------
   // Publish nav_msgs/Odometry + TF
   // ----------------------------------------------------------------
   void publishOdometry(const rclcpp::Time& stamp) {
-    const State& s = ekf_->state();
+    const ImuState& s = estimator_->state();
+    const Mat15 P = estimator_->imuCovariance();
     const auto& pos = s.T_wb.translation();
     const auto& quat = s.T_wb.unit_quaternion();
 
@@ -207,10 +224,12 @@ class VIONode : public rclcpp::Node {
     odom.twist.twist.linear.y = s.v.y();
     odom.twist.twist.linear.z = s.v.z();
 
-    // Copy pose covariance (top-left 6×6 of 15×15 error-state cov)
-    for (int r = 0; r < 6; ++r) {
-      for (int c = 0; c < 6; ++c) {
-        odom.pose.covariance[(r * 6) + c] = s.P(r, c);
+    // Pose covariance in ROS order [x y z rx ry rz]: error-state indices are
+    // δp = 0..2 and δθ = 6..8 (3..5 is velocity).
+    constexpr std::array<int, 6> kPoseIdx{0, 1, 2, 6, 7, 8};
+    for (std::size_t r = 0; r < 6; ++r) {
+      for (std::size_t c = 0; c < 6; ++c) {
+        odom.pose.covariance[(r * 6) + c] = P(kPoseIdx[r], kPoseIdx[c]);
       }
     }
 
@@ -228,7 +247,7 @@ class VIONode : public rclcpp::Node {
   }
 
   // ----------------------------------------------------------------
-  std::unique_ptr<EKF> ekf_;
+  std::unique_ptr<SchmidtMsckf> estimator_;
   std::unique_ptr<StereoTracker> tracker_;
 
   rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;

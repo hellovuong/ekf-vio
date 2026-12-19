@@ -20,7 +20,7 @@
 //  Usage: sim_nees [runs=50] [duration_s=30] [out.csv] [sigma_pixel=1.0]
 // ===========================================================================
 
-#include "ekf_vio/ekf_rk4.hpp"
+#include "ekf_vio/schmidt_msckf.hpp"
 #include "ekf_vio/types.hpp"
 
 #include "vio_simulator.hpp"
@@ -70,13 +70,13 @@ int main(int argc, char** argv) {
   for (int r = 0; r < runs; ++r) {
     sim::VioSimulator simu(cfg, sim::defaultCamera(), 2000U + static_cast<unsigned>(r));
 
-    EKFRk4::NoiseParams np;
-    np.sigma_gyro = cfg.sigma_gyro;
-    np.sigma_accel = cfg.sigma_accel;
-    np.sigma_gyro_bias = cfg.sigma_gyro_bias;
-    np.sigma_accel_bias = cfg.sigma_accel_bias;
-    np.sigma_pixel = cfg.sigma_pixel;
-    EKFRk4 filter(simu.camera(), np);
+    SchmidtMsckf::Params params;
+    params.imu = {.sigma_gyro = cfg.sigma_gyro,
+                  .sigma_accel = cfg.sigma_accel,
+                  .sigma_gyro_bias = cfg.sigma_gyro_bias,
+                  .sigma_accel_bias = cfg.sigma_accel_bias};
+    params.sigma_pixel = cfg.sigma_pixel;
+    SchmidtMsckf filter(simu.camera(), params);
 
     std::mt19937 rng(99U + static_cast<unsigned>(r));
     std::normal_distribution<double> n(0.0, 1.0);
@@ -85,14 +85,15 @@ int main(int argc, char** argv) {
       z(i) = n(rng);
     const Eigen::Matrix<double, 15, 1> e0 = L0.matrixL() * z;
 
+    // Estimate = truth ⊞ (−e0), so the initial error is e0 ~ N(0, P0)
     const ImuState truth0 = simu.truth(0.0);
-    State& s = filter.state();
-    s.T_wb = Sophus::SE3d(truth0.T_wb.so3() * Sophus::SO3d::exp(-e0.segment<3>(6)),
-                          truth0.T_wb.translation() - e0.segment<3>(0));
-    s.v = truth0.v - e0.segment<3>(3);
-    s.b_g = truth0.b_g - e0.segment<3>(9);
-    s.b_a = truth0.b_a - e0.segment<3>(12);
-    s.P = P0;
+    ImuState x0;
+    x0.T_wb = Sophus::SE3d(truth0.T_wb.so3() * Sophus::SO3d::exp(-e0.segment<3>(6)),
+                           truth0.T_wb.translation() - e0.segment<3>(0));
+    x0.v = truth0.v - e0.segment<3>(3);
+    x0.b_g = truth0.b_g - e0.segment<3>(9);
+    x0.b_a = truth0.b_a - e0.segment<3>(12);
+    filter.initialize(x0, P0);
 
     (void)simu.imu(0.0);
     int frame = 0;
@@ -105,7 +106,7 @@ int main(int argc, char** argv) {
 
       const ImuState truth = simu.truth(t);
       const auto e = sim::errorState(filter.state(), truth);
-      const Mat15& P = filter.state().P;
+      const Mat15 P = filter.imuCovariance();
       const Eigen::Matrix3d R = filter.state().T_wb.rotationMatrix();
       const double yaw_err = (R * e.segment<3>(6)).z();
       const double yaw_var = (R * P.block<3, 3>(6, 6) * R.transpose())(2, 2);

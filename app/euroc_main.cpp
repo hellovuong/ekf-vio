@@ -14,9 +14,9 @@
 // ============================================================================
 
 #include "ekf_vio/config.hpp"
-#include "ekf_vio/ekf_rk4.hpp"
 #include "ekf_vio/euroc_reader.hpp"
 #include "ekf_vio/logging.hpp"
+#include "ekf_vio/schmidt_msckf.hpp"
 #include "ekf_vio/stereo_rectifier.hpp"
 #include "ekf_vio/stereo_tracker.hpp"
 
@@ -131,7 +131,7 @@ int main(int argc, char** argv) {
   auto cam = makeStereoCamera(rectifier, cfg.camera);
 
   // ── Initialise VIO subsystems ────────────────────────────────────────────
-  EKFRk4 ekf(cam, toNoiseParamsRK4(cfg.imu, cfg.ekf));
+  SchmidtMsckf estimator(cam, toEstimatorParams(cfg.imu, cfg.estimator));
 
   auto tracker_params = toTrackerParams(cfg.tracker);
   if (debug_mode) {
@@ -159,7 +159,7 @@ int main(int argc, char** argv) {
     log->info("── Timing ({} frames) ──────────────────────────────────", stereo_count);
     log->info("  Rectify : {:6.2f} ms/frame", t_rectify_us / n / 1e3);
     log->info("  Track   : {:6.2f} ms/frame", t_track_us / n / 1e3);
-    log->info("  EKF upd : {:6.2f} ms/frame", t_update_us / n / 1e3);
+    log->info("  Update  : {:6.2f} ms/frame", t_update_us / n / 1e3);
     log->info("  Total   : {:6.2f} ms/frame  →  {:.1f} Hz", t_total_us / n / 1e3,
               n * 1e6 / t_total_us);
   };
@@ -188,7 +188,7 @@ int main(int argc, char** argv) {
 
   // ── Async Rerun logging thread ───────────────────────────────────────────
   // The VIO callback packages data and pushes it; the logging thread drains
-  // it asynchronously so Rerun I/O never stalls the EKF.
+  // it asynchronously so Rerun I/O never stalls the estimator.
   constexpr size_t kMaxQueueSize = 8;
   std::queue<RerunLogData> log_queue;
   std::mutex log_mutex;
@@ -301,7 +301,7 @@ int main(int argc, char** argv) {
           last_imu_time = imu.timestamp;
           return;
         }
-        ekf.predict(imu, dt);
+        estimator.predict(imu, dt);
         last_imu_time = imu.timestamp;
       },
 
@@ -315,28 +315,28 @@ int main(int argc, char** argv) {
           // GT pose at an earlier stereo timestamp silently initialises at the
           // wrong time.  Wait until a GT sample lies within 50 ms.
           constexpr double kGtInitMaxDt = 0.05;
+          ImuState x0;
           if (reader.closestGroundTruth(stereo.timestamp, gt, kGtInitMaxDt)) {
-            ekf.state().T_wb = Sophus::SE3d(Sophus::SO3d(gt.q), gt.p);
-            ekf.state().v = gt.v;
-            ekf.state().b_g = gt.b_g;
-            ekf.state().b_a = gt.b_a;
+            x0.T_wb = Sophus::SE3d(Sophus::SO3d(gt.q), gt.p);
+            x0.v = gt.v;
+            x0.b_g = gt.b_g;
+            x0.b_a = gt.b_a;
             log->info("Using ground truth at t={:.6f}s (gt_t={:.6f}s)", stereo.timestamp,
                       gt.timestamp);
           } else if (!reader.groundTruth().empty()) {
             // GT exists but not yet overlapping — keep waiting.
             return;
           } else {
-            ekf.state().T_wb = Sophus::SE3d();
-            ekf.state().v = Eigen::Vector3d::Zero();
             log->info("No ground truth; starting at identity");
           }
           const auto& ic = cfg.initial_covariance;
-          ekf.state().P.setZero();
-          ekf.state().P.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity() * ic.position;
-          ekf.state().P.block<3, 3>(3, 3) = Eigen::Matrix3d::Identity() * ic.velocity;
-          ekf.state().P.block<3, 3>(6, 6) = Eigen::Matrix3d::Identity() * ic.orientation;
-          ekf.state().P.block<3, 3>(9, 9) = Eigen::Matrix3d::Identity() * ic.gyro_bias;
-          ekf.state().P.block<3, 3>(12, 12) = Eigen::Matrix3d::Identity() * ic.accel_bias;
+          Mat15 P0 = Mat15::Zero();
+          P0.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity() * ic.position;
+          P0.block<3, 3>(3, 3) = Eigen::Matrix3d::Identity() * ic.velocity;
+          P0.block<3, 3>(6, 6) = Eigen::Matrix3d::Identity() * ic.orientation;
+          P0.block<3, 3>(9, 9) = Eigen::Matrix3d::Identity() * ic.gyro_bias;
+          P0.block<3, 3>(12, 12) = Eigen::Matrix3d::Identity() * ic.accel_bias;
+          estimator.initialize(x0, P0);
           initialized = true;
           last_imu_time = stereo.timestamp;
           return;
@@ -362,11 +362,11 @@ int main(int argc, char** argv) {
         if (last_imu.timestamp > 0.0 && dt_img > 0.0 && dt_img <= 0.5) {
           ImuData imu_at_image = last_imu;
           imu_at_image.timestamp = stereo.timestamp;
-          ekf.predict(imu_at_image, dt_img);
+          estimator.predict(imu_at_image, dt_img);
           last_imu_time = stereo.timestamp;
         }
 
-        if (!features.empty()) ekf.update(features);
+        estimator.update(features);
         const auto t3 = Clock::now();
 
         t_rectify_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
@@ -375,7 +375,7 @@ int main(int argc, char** argv) {
         t_total_us += std::chrono::duration<double, std::micro>(t3 - t0).count();
 
         ++stereo_count;
-        const State& s = ekf.state();
+        const ImuState& s = estimator.state();
         const auto& p = s.T_wb.translation();
         const auto& q = s.T_wb.unit_quaternion();
         traj_out << std::fixed << std::setprecision(9) << stereo.timestamp << "," << p.x() << ","
@@ -447,7 +447,7 @@ int main(int argc, char** argv) {
 
   print_timing();
 
-  const State& s = ekf.state();
+  const ImuState& s = estimator.state();
   const auto& p_final = s.T_wb.translation();
   if (!initialized) {
     log->error("Never initialised: no ground-truth sample within 50 ms of any stereo frame");

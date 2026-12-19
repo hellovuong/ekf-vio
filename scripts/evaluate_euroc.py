@@ -29,8 +29,13 @@ import numpy as np
 # ---------------------------------------------------------------------------
 
 def quat_to_rot(q):
-    """Quaternion [w,x,y,z] -> 3x3 rotation matrix."""
-    w, x, y, z = q
+    """Quaternion [w,x,y,z] -> 3x3 rotation matrix.
+
+    Normalises first: CSV quaternions are only unit to ~1e-6, and an
+    unnormalised q gives a matrix whose trace can exceed 3, which
+    rot_to_angle() then clips to a zero angle (hiding real errors of ~0.1 deg).
+    """
+    w, x, y, z = np.asarray(q, dtype=float) / np.linalg.norm(q)
     return np.array([
         [1 - 2*(y*y + z*z),     2*(x*y - z*w),     2*(x*z + y*w)],
         [    2*(x*y + z*w), 1 - 2*(x*x + z*z),     2*(y*z - x*w)],

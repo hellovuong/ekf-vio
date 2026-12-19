@@ -13,7 +13,7 @@
 - [State Vector](#state-vector)
 - [Mathematics](#mathematics)
   - [Predict Step — RK4 IMU Integration](#predict-step--rk4-imu-integration)
-  - [Update Step — Stereo Reprojection](#update-step-stereo-reprojection)
+  - [Update Step — MSCKF](#update-step-msckf-stereo-reprojection)
 - [Feature Tracker](#feature-tracker)
 - [Stereo Visual Odometry](#stereo-visual-odometry)
 - [File Layout](#file-layout)
@@ -41,7 +41,9 @@
 
 ---
 
-A filter-based **EKF-VIO** system for a **stereo camera + 6-DOF IMU** rig,
+A filter-based visual-inertial odometry system for a **stereo camera + 6-DOF IMU** rig,
+built on a single estimator: a **Schmidt-MSCKF** (multi-state constraint Kalman filter
+over a sliding window of cloned IMU poses; Schmidt landmarks follow in a later phase),
 written in modern C++20 with Eigen, Sophus, spdlog, and ROS 2.
 
 Includes a standalone **keyframe-based stereo VO** pipeline and offline
@@ -52,71 +54,49 @@ evaluation tools for the [EuRoC MAV dataset](https://projects.asl.ethz.ch/datase
 ## Architecture
 
 ```
-/imu/data  ──► [EKF PREDICT]  @ ~200 Hz
+/imu/data  ──► [IMU PREDICT]  @ ~200 Hz
                      │
 /cam/left  ──► [StereoRectifier] ──► [StereoTracker] ──► triangulated features
 /cam/right          │                       │
                     │              ┌────────┴──────────┐
                     ▼              ▼                    ▼
-              [EKF UPDATE]   [StereoVO]          /vio/odometry
-              (tightly-coupled  (keyframe PnP /
-               reprojection)     3D-3D alignment)
+              [MSCKF UPDATE]  [StereoVO]         /vio/odometry
+              (sliding window,  (keyframe PnP /
+               nullspace proj.)  3D-3D alignment)
 ```
 
 ---
 
 ## Benchmarks
 
-Measured on **EuRoC V1_01_easy** (2911 stereo frames, 29 120 IMU samples)
-running the standalone `euroc_runner` binary (`RelWithDebInfo`, single thread,
-no visualisation).
+Standalone `euroc_runner` (Release, single thread, no visualisation), initialised from
+ground truth, evaluated with `scripts/evaluate_euroc.py` (RPE over 10 frames).
 
-### Runtime — per-stage breakdown
+### Accuracy — Schmidt-MSCKF vs the former EKF
 
-| Stage | ms / frame | Share |
-|---|---|---|
-| Stereo rectification | 0.54 ms | 28 % |
-| Feature tracking (LK + RANSAC + triangulation) | 1.15 ms | 59 % |
-| EKF visual update (sequential Kalman) | 0.26 ms | 13 % |
-| **Total** | **1.96 ms** | — |
-| **Throughput** | **510 Hz** | — |
+| Sequence | Estimator | ATE RMSE | RPE trans | RPE rot |
+|---|---|---|---|---|
+| V1_01_easy | former EKF (RK4) | 0.622 m | 0.056 m | 0.245° |
+| V1_01_easy | **Schmidt-MSCKF** | **0.075 m** | **0.026 m** | 0.267° |
+| V1_02_medium | former EKF (RK4) | 0.316 m | 0.039 m | 0.098° |
+| V1_02_medium | **Schmidt-MSCKF** | **0.116 m** | **0.027 m** | 0.281° |
 
-### Accuracy — EuRoC V1_01_easy
+The former EKF's rotation RPE equals pure gyro integration with the ground-truth gyro
+bias (0.227° and 0.104° on the same pairs): its visual update barely moved the attitude.
+The MSCKF's extra short-horizon rotation error comes from visual corrections, mostly along
+yaw, which first-estimate Jacobians (FEJ) are meant to address.
 
-```
-====================================================
-  EKF-VIO Evaluation Report
-====================================================
+### Runtime — per-stage breakdown (V1_01_easy, cloud VM, 2 runs in parallel)
 
-               Trajectory Statistics
-----------------------------------------------------
-  GT  trajectory length :    58.5617 m
-  Est trajectory length :    58.5617 m
-  Scale factor (Umeyama):   1.000000
+| Stage | ms / frame |
+|---|---|
+| Stereo rectification | 1.72 ms |
+| Feature tracking (LK + RANSAC + triangulation) | 5.99 ms |
+| MSCKF update (11-clone window) | 2.90 ms |
+| **Total** | **10.6 ms (94 Hz)** |
 
-        ATE — Absolute Trajectory Error [m]
-----------------------------------------------------
-  RMSE   :   0.302531
-  Mean   :   0.272811
-  Median :   0.263252
-  Std    :   0.130763
-  Min    :   0.026047
-  Max    :   0.629476
-
-             RPE — Relative Pose Error
-----------------------------------------------------
-  Trans RMSE  :   0.040809 m
-  Trans Mean  :   0.035909 m
-  Trans Median:   0.034126 m
-  Rot   RMSE  :   0.173929 deg
-  Rot   Mean  :   0.132241 deg
-  Rot   Median:   0.127442 deg
-
-                       Drift
-----------------------------------------------------
-  ATE RMSE / GT length :     0.5166 %
-====================================================
-```
+The former EKF update cost 0.26 ms on a faster desktop (total 1.96 ms there); the stage
+shares above are the comparable figure.
 
 ---
 
@@ -176,38 +156,28 @@ interpolation, and all four RK4 stage evaluations.
 
 ---
 
-### Update Step (Stereo Reprojection)
+### Update Step (MSCKF, Stereo Reprojection)
 
-For each tracked feature with 3-D position `p_c` in the left-camera frame:
+Each stereo frame the filter **clones** the current IMU pose into a sliding window
+(state 15 + 6N, N ≤ `max_clones`).  A feature track is used once it ends, or when the
+oldest clone is about to be marginalised:
 
-**Left camera projection:**
-```
-u_l = fx · X/Z + cx
-v_l = fy · Y/Z + cy
-```
+1. **Triangulate** the feature from all in-window observations (inverse-depth Gauss-Newton
+   anchored at the first observation).
+2. **Linearise** each observation `z = [u_l, v_l, u_r]` (rectified stereo, `v_r ≡ v_l`):
+   ```
+   u_l = fx · X/Z + cx,   v_l = fy · Y/Z + cy,   u_r = fx · (X − b)/Z + cx
+   r ≈ H_x δx + H_f δp_f + n
+   ```
+3. **Nullspace projection**: multiply by the left nullspace of `H_f` (Householder QR) so the
+   feature error drops out: `r_o = H_o δx + n_o`.
+4. **χ² gate** (95 %) on `r_oᵀ (H_o P H_oᵀ + σ²I)⁻¹ r_o`.
+5. Stack all accepted tracks, **QR-compress** to at most `dim(x)` rows, then a standard
+   Joseph-form Kalman update; orientation is corrected on the right, `R ← R · Exp(δθ)`.
+6. **Marginalise** the oldest clone when the window is full (delete its rows and columns).
 
-**Right camera projection** (rectified stereo, baseline b):
-```
-u_r = fx · (X - b)/Z + cx
-v_r = v_l                       (epipolar aligned)
-```
-
-**Residual:** `z = [u_l, v_l, u_r]ᵀ - h(x)`  (`v_r` duplicates `v_l` under rectified matching)
-
-**Kalman Update (Joseph form for numerical stability):**
-```
-S = H P Hᵀ + R
-K = P Hᵀ S⁻¹
-δx  = K · z
-P  = (I - KH) P (I - KH)ᵀ + K R Kᵀ
-```
-
-State boxplus (orientation via SO(3) exponential map):
-```
-q  ← expSO3(δθ) ⊗ q
-p  ← p + δp
-v  ← v + δv
-```
+The MSCKF update is equivalent to adding the feature to the state, updating, and
+marginalising it (unit-tested), but its cost does not grow with the number of features.
 
 ---
 
@@ -231,8 +201,7 @@ The `StereoVO` module provides a standalone keyframe-based pipeline:
 4. Keyframe management (spawn new keyframe when tracking ratio drops; keep the old one through a
    single rejected motion, restart from the current frame if rejection persists)
 
-The VO pose can be fused into the EKF via `updateFromPose()` for
-loosely-coupled integration.
+StereoVO is a separate VO-only tool (`euroc_vo_main`); it is not fused into the estimator.
 
 ---
 
@@ -241,27 +210,33 @@ loosely-coupled integration.
 ```
 ekf-vio/
 ├── include/ekf_vio/
-│   ├── types.hpp              # State, ImuData, Feature, StereoCamera structs
+│   ├── types.hpp              # ImuState, ImuData, Feature, StereoCamera structs
 │   ├── math_utils.hpp         # skew(), expSO3(), logSO3(), boxplus() via Sophus
-│   ├── ekf.hpp                # EKF class (predict + update)
+│   ├── imu_propagator.hpp     # RK4 IMU propagation (state, Φ, Q_d)
+│   ├── msckf_math.hpp         # Stereo projection, triangulation, nullspace projection
+│   ├── schmidt_msckf.hpp      # SchmidtMsckf estimator (clones, update, marginalisation)
 │   ├── stereo_tracker.hpp     # LK tracking, triangulation, RANSAC
 │   ├── stereo_vo.hpp          # Keyframe-based stereo VO
 │   ├── stereo_rectifier.hpp   # Stereo rectification from calibration config
 │   ├── euroc_reader.hpp       # EuRoC MAV dataset reader
-│   ├── config.hpp             # YAML config loader (camera, IMU, tracker, VO, EKF)
+│   ├── config.hpp             # YAML config loader (camera, IMU, tracker, VO, estimator)
 │   └── logging.hpp            # Thin spdlog wrapper
 ├── src/
-│   ├── ekf.cpp                # EKF predict + update implementations
+│   ├── imu_propagator.cpp
+│   ├── msckf_math.cpp
+│   ├── schmidt_msckf.cpp
 │   ├── stereo_tracker.cpp     # LK tracking, triangulation, RANSAC
 │   ├── stereo_vo.cpp          # Keyframe VO (PnP / 3D-3D alignment)
 │   ├── stereo_rectifier.cpp   # OpenCV stereo rectification
 │   └── euroc_reader.cpp       # CSV parsing + timeline merge
 ├── app/
 │   ├── vio_node.cpp           # ROS 2 VIO node
-│   ├── euroc_main.cpp         # Standalone EuRoC runner (EKF-VIO; Rerun optional)
+│   ├── euroc_main.cpp         # Standalone EuRoC runner (MSCKF VIO; Rerun optional)
 │   └── euroc_vo_main.cpp      # Standalone EuRoC runner (VO-only)
 ├── test/
-│   ├── ekf_test.cpp           # EKF unit tests (GTest)
+│   ├── imu_propagator_test.cpp
+│   ├── schmidt_msckf_test.cpp # Jacobians, triangulation, MSCKF≡SLAM+marginalise, simulator NEES
+│   ├── sim/                   # Synthetic stereo-VIO simulator + sim_nees tool
 │   ├── stereo_tracker_test.cpp
 │   ├── stereo_vo_test.cpp
 │   └── regression/
@@ -450,7 +425,9 @@ colcon test-result --verbose
 | `sigma_accel` | Trust IMU accel | 2e-3 m/s²/√Hz |
 | `sigma_pixel` | Trust visual measurements | 1.5 px |
 | `max_features` | More = more robust, slower | 200–400 |
-| Initial `P` | Filter convergence speed | Identity × 1e-6 |
+| `max_clones` | Sliding-window length (frames) | 11 |
+| `min_track_length` | Observations before a track is used | 3 |
+| Initial `P` | Match the accuracy of the initial state (GT init → small) | see `initial_covariance` |
 
 Use **Allan variance** plots from `imu_utils` or `kalibr` to get your actual
 IMU noise densities.  All parameters are in `config/euroc.yaml`.
@@ -511,7 +488,8 @@ checkbox to pin new RPE values after an intentional improvement.
 ## Known Limitations & Next Steps
 
 - **No loop closure** — drift accumulates over long runs.  Add a pose-graph backend (e.g. g2o / GTSAM).
-- **Linearisation errors** — For aggressive motion consider an **MSCKF** (multi-state constraint) or **iSAM2**.
+- **Yaw consistency** — the MSCKF has no first-estimate Jacobians yet, so it can gain spurious information along unobservable yaw (V1_02 yaw error 3.3° vs 1.1° for the old EKF). FEJ is phase 3 of the plan.
+- **Update cost** — about 2.9 ms per frame with an 11-clone window; Schmidt landmarks and FEJ come before optimisation.
 - **Initialisation** — Currently sets identity attitude or uses ground truth.  Add a proper static initialiser that averages the first N IMU readings to estimate gravity direction.
 - **Camera-IMU calibration** — Use `kalibr` to get accurate `T_cam_imu` and time-offset.
 - **Rolling shutter** — If your camera has a rolling shutter, add per-row time correction.

@@ -18,7 +18,7 @@ namespace ekf_vio {
 //    P_II ← Φ P_II Φᵀ + Q_d        (IMU block)
 //    P_IX ← Φ P_IX                 (cross-covariance with clones / landmarks)
 //
-//  Integration (unchanged from the former EKFRk4::predict):
+//  Integration (RK4, as used by the former EKFRk4 filter):
 //    - RK4 on (p, v, Φ, Q_d) simultaneously
 //        ṗ = v,  v̇ = R a + g,  Φ̇ = F Φ (Φ(0)=I),  Q̇ = F Q + Q Fᵀ + GQGᵀ (Q(0)=0)
 //    - IMU readings linearly interpolated between the buffered previous

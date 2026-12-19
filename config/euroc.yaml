@@ -42,12 +42,11 @@ imu:
   accel_walk:  3.0e-3       # m/s³/√Hz
   frequency:   200.0        # Hz
 
-# ── EKF tuning ────────────────────────────────────────────────
-ekf:
-  sigma_pixel:          1.5     # reprojection noise (pixels)
-  vo_position_noise:    0.10    # VO pose update σ_p (metres)  [unused after Phase 1]
-  vo_orientation_noise: 0.03    # VO pose update σ_q (radians) [unused after Phase 1]
-  landmark_max_age:     5       # keep landmarks N frames after last observation
+# ── Estimator (Schmidt-MSCKF) ─────────────────────────────────
+estimator:
+  sigma_pixel:      1.5     # measurement noise per component of [u_l, v_l, u_r] (pixels)
+  max_clones:       11      # sliding-window size (cloned IMU poses)
+  min_track_length: 3       # observations needed before a feature track is used
 
 # ── Feature Tracker ───────────────────────────────────────────
 tracker:
@@ -71,10 +70,15 @@ vo:
   max_translation_m: 1.0     # reject motion jump > this (m)
   max_rotation_deg:  20.0    # reject motion jump > this (deg)
 
-# ── Initial Covariance (diagonal blocks) ──────────────────────
+# ── Initial Covariance (diagonal blocks, variances) ───────────
+# The EuRoC runner initialises from the ground-truth state (pose, velocity and
+# biases), so P0 should describe how accurate that state is, not a cold start.
+# Position and yaw are unobservable in VIO: whatever variance they start with
+# stays available for the visual updates to spend, and a loose P0 (1.8 deg)
+# let the first second of updates rotate the estimate by 1-2 deg per frame.
 initial_covariance:
-  position:    1.0e-2    # ~10 cm
-  velocity:    1.0e-2    # ~0.1 m/s
-  orientation: 1.0e-3    # ~1.8 deg
-  gyro_bias:   1.0e-4
-  accel_bias:  1.0e-2
+  position:    1.0e-6    # ~1 mm
+  velocity:    1.0e-4    # ~1 cm/s
+  orientation: 1.0e-6    # ~0.06 deg
+  gyro_bias:   1.0e-6    # ~1e-3 rad/s
+  accel_bias:  1.0e-4    # ~0.01 m/s^2
