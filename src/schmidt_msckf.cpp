@@ -15,7 +15,7 @@
 namespace ekf_vio {
 
 namespace {
-constexpr Eigen::Index kImuDim = 15;
+constexpr Eigen::Index kImuDim = ERR_DIM;
 constexpr Eigen::Index kCloneDim = 6;
 constexpr Eigen::Index kLandmarkDim = 3;
 }  // namespace
@@ -44,7 +44,7 @@ SchmidtMsckf::SchmidtMsckf(StereoCamera cam, const Params& params)
   P_ = Eigen::MatrixXd::Identity(kImuDim, kImuDim) * 1e-6;
 }
 
-void SchmidtMsckf::initialize(const ImuState& x0, const Mat15& P0) {
+void SchmidtMsckf::initialize(const ImuState& x0, const ImuMat& P0) {
   imu_ = x0;
   imu_fej_ = x0;
   P_ = P0;
@@ -81,7 +81,7 @@ void SchmidtMsckf::predict(const ImuData& imu, double dt) {
   }
   // Only the IMU block changes non-symmetrically; the cross terms are written
   // symmetrically above and the clone/landmark blocks are untouched.
-  const Mat15 P_II = P_.topLeftCorner<kImuDim, kImuDim>();
+  const ImuMat P_II = P_.topLeftCorner<kImuDim, kImuDim>();
   P_.topLeftCorner<kImuDim, kImuDim>() = 0.5 * (P_II + P_II.transpose());
 }
 
@@ -524,6 +524,7 @@ void SchmidtMsckf::applyUpdate(const std::vector<TrackResidual>& tracks,
   imu_.T_wb.so3() = imu_.T_wb.so3() * Sophus::SO3d::exp(dx.segment<3>(6));
   imu_.b_g += dx.segment<3>(9);
   imu_.b_a += dx.segment<3>(12);
+  imu_.s_g += dx.segment<3>(15);
   for (int i = 0; i < numClones(); ++i) {
     const Eigen::Index c = kImuDim + (kCloneDim * i);
     auto& T = clones_[static_cast<std::size_t>(i)].T_wb;

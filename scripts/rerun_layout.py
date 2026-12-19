@@ -110,6 +110,7 @@ def layout() -> rrb.Blueprint:
         rrb.Horizontal(
             per_axis("Gyro bias [rad/s]", "gyro_bias"),
             per_axis("Accel bias [m/s2]", "accel_bias"),
+            per_axis("Gyro scale correction [%]", "gyro_scale"),
         ),
         plot("Speed [m/s]", "speed"),
         row_shares=[3, 1],

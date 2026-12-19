@@ -70,6 +70,7 @@ struct InitialCovarianceConfig {
   double orientation;
   double gyro_bias;
   double accel_bias;
+  double gyro_scale;
 };
 
 struct Config {
@@ -156,6 +157,7 @@ inline Config loadConfig(const std::string& path) {
   cfg.initial_covariance.orientation = ic["orientation"].as<double>();
   cfg.initial_covariance.gyro_bias = ic["gyro_bias"].as<double>();
   cfg.initial_covariance.accel_bias = ic["accel_bias"].as<double>();
+  cfg.initial_covariance.gyro_scale = ic["gyro_scale"].as<double>();
 
   return cfg;
 }

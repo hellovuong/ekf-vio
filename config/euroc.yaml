@@ -75,3 +75,4 @@ initial_covariance:
   orientation: 1.0e-5    # ~0.18 deg
   gyro_bias:   1.0e-6    # ~1e-3 rad/s
   accel_bias:  1.0e-4    # ~0.01 m/s^2
+  gyro_scale:  2.5e-5    # 0.5 %, always estimated from zero

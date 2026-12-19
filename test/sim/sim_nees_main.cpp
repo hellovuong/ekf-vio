@@ -59,13 +59,14 @@ int main(int argc, char** argv) {
   const int max_landmarks = argc > 5 ? std::stoi(argv[5]) : SchmidtMsckf::Params{}.max_landmarks;
   const int first_run = argc > 6 ? std::stoi(argv[6]) : 0;
 
-  Mat15 P0 = Mat15::Zero();
+  ImuMat P0 = ImuMat::Zero();
   P0.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity() * 1e-4;
   P0.block<3, 3>(3, 3) = Eigen::Matrix3d::Identity() * 1e-4;
   P0.block<3, 3>(6, 6) = Eigen::Matrix3d::Identity() * 1e-5;
   P0.block<3, 3>(9, 9) = Eigen::Matrix3d::Identity() * 1e-6;
   P0.block<3, 3>(12, 12) = Eigen::Matrix3d::Identity() * 1e-4;
-  const Eigen::LLT<Mat15> L0(P0);
+  P0.block<3, 3>(15, 15) = Eigen::Matrix3d::Identity() * 2.5e-5;
+  const Eigen::LLT<ImuMat> L0(P0);
 
   const int imu_per_cam = static_cast<int>(std::lround(cfg.imu_rate / cfg.cam_rate));
   const double dt = 1.0 / cfg.imu_rate;
@@ -87,10 +88,10 @@ int main(int argc, char** argv) {
 
     std::mt19937 rng(99U + static_cast<unsigned>(r));
     std::normal_distribution<double> n(0.0, 1.0);
-    Eigen::Matrix<double, 15, 1> z;
-    for (int i = 0; i < 15; ++i)
+    ImuVec z;
+    for (int i = 0; i < ERR_DIM; ++i)
       z(i) = n(rng);
-    const Eigen::Matrix<double, 15, 1> e0 = L0.matrixL() * z;
+    const ImuVec e0 = L0.matrixL() * z;
 
     // Estimate = truth ⊞ (−e0), so the initial error is e0 ~ N(0, P0)
     const ImuState truth0 = simu.truth(0.0);
@@ -100,6 +101,7 @@ int main(int argc, char** argv) {
     x0.v = truth0.v - e0.segment<3>(3);
     x0.b_g = truth0.b_g - e0.segment<3>(9);
     x0.b_a = truth0.b_a - e0.segment<3>(12);
+    x0.s_g = truth0.s_g - e0.segment<3>(15);
     filter.initialize(x0, P0);
 
     (void)simu.imu(0.0);
@@ -113,7 +115,7 @@ int main(int argc, char** argv) {
 
       const ImuState truth = simu.truth(t);
       const auto e = sim::errorState(filter.state(), truth);
-      const Mat15 P = filter.imuCovariance();
+      const ImuMat P = filter.imuCovariance();
       const Eigen::Matrix3d R = filter.state().T_wb.rotationMatrix();
       const double yaw_err = (R * e.segment<3>(6)).z();
       const double yaw_var = (R * P.block<3, 3>(6, 6) * R.transpose())(2, 2);

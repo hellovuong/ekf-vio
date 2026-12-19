@@ -154,12 +154,12 @@ void logScalar(const rerun::RecordingStream& rec, std::string_view path, double 
   rec.log(path, rerun::Scalars(value));
 }
 
-double sigma3(const Mat15& P, int i) {
+double sigma3(const ImuMat& P, int i) {
   return 3.0 * std::sqrt(std::max(0.0, P(i, i)));
 }
 
 // eᵀ P⁻¹ e for the 3×3 covariance block starting at i
-double nees(const Mat15& P, int i, const Eigen::Vector3d& e) {
+double nees(const ImuMat& P, int i, const Eigen::Vector3d& e) {
   const Eigen::Matrix3d block = P.block<3, 3>(i, i);
   return e.dot(block.ldlt().solve(e));
 }
@@ -330,6 +330,7 @@ void RerunLogger::logStatic() {
     styleBoundedSeries(rec_, std::format("plots/rotation_error/{}", axis), "error [deg]");
     styleBoundedSeries(rec_, std::format("plots/gyro_bias/{}", axis), "estimate [rad/s]");
     styleBoundedSeries(rec_, std::format("plots/accel_bias/{}", axis), "estimate [m/s2]");
+    styleBoundedSeries(rec_, std::format("plots/gyro_scale/{}", axis), "estimate [%]");
   }
 
   styleBoundedSeries(rec_, "plots/yaw_error", "error [deg]");
@@ -604,7 +605,7 @@ void RerunLogger::logLandmarkOutcomes(const VioFrame& f) {
 // ---------------------------------------------------------------------------
 void RerunLogger::logFilterPlots(const VioFrame& f) {
   const ImuState& x = f.posterior;
-  const Mat15& P = f.covariance;
+  const ImuMat& P = f.covariance;
   const auto bounded = [this](const char* group, const Eigen::Vector3d& value,
                               const Eigen::Vector3d& centre, const Eigen::Vector3d& bound) {
     for (int i = 0; i < 3; ++i) {
@@ -645,6 +646,7 @@ void RerunLogger::logFilterPlots(const VioFrame& f) {
   }
   bounded("gyro_bias", x.b_g, x.b_g, bounds(9));
   bounded("accel_bias", x.b_a, x.b_a, bounds(12));
+  bounded("gyro_scale", x.s_g * 100.0, x.s_g * 100.0, bounds(15) * 100.0);
   logScalar(rec_, "plots/speed/estimate", x.v.norm());
 
   const auto& s = f.update_stats;

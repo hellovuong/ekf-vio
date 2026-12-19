@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased: gyro scale estimation
+
+- The filter estimates a constant scale correction per gyro axis, so the IMU error state
+  has 18 dimensions instead of 15 (`docs/ekf_vio_math.md` §2 and §5.1). There is no option
+  to turn this off.
+- **Config change:** `initial_covariance.gyro_scale` is required.
+- Rerun plot `plots/gyro_scale`.
+
 ## Unreleased: Ninja and faster CI
 
 - **Ninja is the default CMake generator**, set and installed by the Conan profiles. Delete

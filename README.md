@@ -125,8 +125,8 @@ shares above are the comparable figure.
 
 ## State Vector
 
-The filter maintains a **16-dimensional nominal state** and a
-**15-dimensional error state** (used for the covariance matrix):
+The filter maintains a **19-dimensional nominal state** and a
+**18-dimensional error state** (used for the covariance matrix):
 
 | Variable | Symbol | Dim | Description |
 |---|---|---|---|
@@ -135,8 +135,9 @@ The filter maintains a **16-dimensional nominal state** and a
 | Orientation | `q` | 4 | Quaternion, world←body |
 | Gyro bias | `b_g` | 3 | Body frame |
 | Accel bias | `b_a` | 3 | Body frame |
+| Gyro scale correction | `s_g` | 3 | Per axis, constant |
 
-The **error state** δx ∈ ℝ¹⁵ uses a rotation-vector for orientation error
+The **error state** δx ∈ ℝ¹⁸ uses a rotation-vector for orientation error
 (SO(3) parameterisation via Sophus), shrinking the quaternion's 4 DOF down to 3.
 
 ---
@@ -145,11 +146,11 @@ The **error state** δx ∈ ℝ¹⁵ uses a rotation-vector for orientation erro
 
 ### Predict Step — RK4 IMU Integration
 
-The IMU drives the filter at ~200 Hz.  Bias-corrected inputs:
+The IMU drives the filter at ~200 Hz.  Corrected inputs:
 
 ```
-ω_c = ω_meas − b_g        (angular velocity)
-a_c = a_meas − b_a        (specific force)
+ω_c = (1 + s_g) ∘ (ω_meas − b_g)   (angular velocity)
+a_c = a_meas − b_a                 (specific force)
 ```
 
 Continuous-time kinematics (nominal state):
@@ -159,6 +160,7 @@ Continuous-time kinematics (nominal state):
 v̇ = R_wb · a_c + g        (specific force rotated to world + gravity)
 Ṙ = R_wb · [ω_c]×         (rotation ODE on SO(3))
 ḃ_g = 0,  ḃ_a = 0         (random-walk biases, driven by noise only)
+ṡ_g = 0                   (constant gyro scale)
 ```
 
 **4th-order Runge-Kutta** integrates the nominal state (p, v, R), the
@@ -182,7 +184,7 @@ interpolation, and all four RK4 stage evaluations.
 ### Update Step (MSCKF, Stereo Reprojection)
 
 Each stereo frame the filter **clones** the current IMU pose into a sliding window
-(state 15 + 6N, N ≤ `max_clones`).  A feature track is used once it ends, or when the
+(state 18 + 6N, N ≤ `max_clones`).  A feature track is used once it ends, or when the
 oldest clone is about to be marginalised:
 
 1. **Triangulate** the feature from all in-window observations (inverse-depth Gauss-Newton
@@ -441,7 +443,7 @@ The runner also sends a viewer layout (`config/ekf_vio.rbl`) with five tabs:
 | Overview | 3D world (estimated path red, ground truth green, sliding-window clones, 3σ position ellipsoid, Schmidt landmarks with 3σ ellipsoids, stereo points), feature trails, NIS, NEES |
 | Vision | What the tracker did with each point, stereo matches, what the filter did with each finished track and each landmark, points lost by cause, colour legend |
 | Consistency | Position, rotation and yaw error against ground truth with ±3σ, NEES, NIS/dof |
-| State | Gyro and accel bias with ±3σ, speed |
+| State | Gyro and accel bias, gyro scale with ±3σ, speed |
 | Update | Tracks processed/triangulated/accepted, landmarks active/promoted/removed, landmark promotion gap, residual rows, size of each correction, time per stage, dropped frames, the config used |
 
 Add `--debug` for the right image and the outcome of every point, track and landmark (hover

@@ -8,22 +8,24 @@
 namespace ekf_vio {
 
 // ---------------------------------------------------------------------------
-// State vector layout (16-dimensional):
+// State vector layout (19-dimensional):
 //   [0:2]   position       p  (world frame)
 //   [3:5]   velocity       v  (world frame)
 //   [6:9]   quaternion     q  (world←body, stored as [qx,qy,qz,qw])
 //   [10:12] gyro bias      b_g (body frame)
 //   [13:15] accel bias     b_a (body frame)
+//   [16:18] gyro scale     s_g (per axis): ω = (1 + s_g) ∘ (ω_meas − b_g)
 //
-// Error-state / covariance is 15-dimensional (quaternion error = 3D rotation
+// Error-state / covariance is 18-dimensional (quaternion error = 3D rotation
 // vector via the "boxplus" convention, so we lose 1 DOF):
-//   [0:2]   δp, [3:5] δv, [6:8] δθ, [9:11] δb_g, [12:14] δb_a
+//   [0:2]   δp, [3:5] δv, [6:8] δθ, [9:11] δb_g, [12:14] δb_a, [15:17] δs_g
 // ---------------------------------------------------------------------------
 
-constexpr int STATE_DIM = 16;  // full state
-constexpr int ERR_DIM = 15;    // error-state (covariance lives here)
+constexpr int STATE_DIM = 19;  // full state
+constexpr int ERR_DIM = 18;    // error-state (covariance lives here)
 
-using Mat15 = Eigen::Matrix<double, ERR_DIM, ERR_DIM>;
+using ImuMat = Eigen::Matrix<double, ERR_DIM, ERR_DIM>;
+using ImuVec = Eigen::Matrix<double, ERR_DIM, 1>;
 
 // Nominal IMU navigation state (the covariance lives in the estimator)
 struct ImuState {
@@ -31,6 +33,7 @@ struct ImuState {
   Eigen::Vector3d v = Eigen::Vector3d::Zero();    // velocity
   Eigen::Vector3d b_g = Eigen::Vector3d::Zero();  // gyro bias
   Eigen::Vector3d b_a = Eigen::Vector3d::Zero();  // accel bias
+  Eigen::Vector3d s_g = Eigen::Vector3d::Zero();  // gyro scale correction
 };
 
 // IMU measurement bundle

@@ -108,6 +108,7 @@ often too short to see.
 | `yaw_nees` | Yaw error² / variance. Expect about 1 |
 | `nis_per_dof` | Normalised innovation² per degree of freedom. Expect about 1 |
 | `gyro_bias`, `accel_bias` | Estimate with ±3σ, plus ground truth if the dataset has it |
+| `gyro_scale` | Gyro scale correction [%] with ±3σ. It should settle; a steady drift means it absorbs other errors |
 | `speed/{estimate,ground_truth}` | Speed [m/s] |
 | `correction/{position_mm,rotation_mdeg}` | How far the visual update moved the state |
 | `tracker/{output,detected}` | Features passed to the filter, new corners |
@@ -163,8 +164,8 @@ Run step 4 after changing the Rerun version too.
 - The project must also build with `-DWITH_RERUN=OFF`.
 - Images are PNG, because the project's OpenCV is built without a JPEG encoder.
 
-In the covariance, the IMU error state is `[δp, δv, δθ, δb_g, δb_a]` (15), followed by 6 per
-clone and 3 per landmark. Landmark `j` starts at `15 + 6N + 3j`, with `N` clones.
+In the covariance, the IMU error state is `[δp, δv, δθ, δb_g, δb_a, δs_g]` (18), followed by 6 per
+clone and 3 per landmark. Landmark `j` starts at `18 + 6N + 3j`, with `N` clones.
 
 ## Using it from an AI assistant
 
