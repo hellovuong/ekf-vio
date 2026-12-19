@@ -10,7 +10,7 @@
 - Live tracks become Schmidt landmarks as soon as there is room.
 - **Config change:** `estimator.max_clones` is replaced by `max_keyframes`,
   `keyframe_min_overlap`, `keyframe_min_parallax` and `keyframe_max_interval`. An old `max_clones`
-  entry is ignored.
+  entry is ignored, with a warning.
 - TUM-VI rooms 1–3: translation RPE 7–13 % lower, ATE clearly better only in
   room2 (0.109 m instead of 0.137 m). No gain on EuRoC (§10.9). The update takes 0.47 ms instead
   of 0.76 ms.

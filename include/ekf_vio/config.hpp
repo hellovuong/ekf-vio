@@ -9,6 +9,7 @@
  */
 #pragma once
 
+#include "ekf_vio/logging.hpp"
 #include "ekf_vio/schmidt_msckf.hpp"
 #include "ekf_vio/stereo_tracker.hpp"
 
@@ -136,6 +137,12 @@ inline Config loadConfig(const std::string& path) {
   // Estimator (Schmidt-MSCKF)
   const auto& est = root["estimator"];
   cfg.estimator.sigma_pixel = est["sigma_pixel"].as<double>();
+  if (est["max_clones"]) {
+    get_logger()->warn(
+        "{}: estimator.max_clones is ignored. The window is now set by max_keyframes, "
+        "keyframe_min_overlap, keyframe_min_parallax and keyframe_max_interval.",
+        path);
+  }
   if (est["max_keyframes"]) cfg.estimator.max_keyframes = est["max_keyframes"].as<int>();
   if (est["keyframe_min_overlap"])
     cfg.estimator.keyframe_min_overlap = est["keyframe_min_overlap"].as<double>();

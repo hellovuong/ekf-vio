@@ -503,6 +503,14 @@ projection `π(R p + t)` shifts for two reasons. With `R p + t = R (p + Rᵀ t)`
 removes the part due to rotation, which is the same for all depths and says nothing about
 depth. What is left is zero for a pure rotation and about `f ‖t‖ / Z` for a sideways motion.
 
+Limits of the parallax rule:
+
+- It is a prediction from the estimated translation and the stereo depth, not a measured image motion. Drift of
+  the velocity adds to `t_FK` and can create extra keyframes.
+- `f` is `fx` for both image axes. The rectified cameras of TUM-VI and EuRoC have fx ≈ fy.
+- When the camera moves forward, points near the centre of the image hardly shift, so the median stays small.
+  There the field-of-view rule does the work.
+
 When there are more than 5 keyframes, the one that leaves is the one with the smallest share of its
 features visible in the current frame, the oldest of equals. The newest keyframe never leaves,
 because it is the reference of the next decision.

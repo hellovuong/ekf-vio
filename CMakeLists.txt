@@ -171,6 +171,9 @@ if(BUILD_TESTING)
 
   ekf_vio_add_gtest(stereo_tracker_test)
   ekf_vio_add_gtest(euroc_reader_test)
+  ekf_vio_add_gtest(config_test)
+  target_compile_definitions(config_test PRIVATE
+    EKF_VIO_CONFIG_DIR="${CMAKE_CURRENT_SOURCE_DIR}/config")
 
   # Includes a Monte Carlo simulator run: allow for Debug + coverage builds
   ekf_vio_add_gtest(schmidt_msckf_test)

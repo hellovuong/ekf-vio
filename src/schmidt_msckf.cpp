@@ -338,6 +338,9 @@ std::vector<std::pair<int, SchmidtMsckf::Track>> SchmidtMsckf::pairTracks(
     std::ranges::copy_if(track, std::back_inserter(part), [&](const TrackObs& o) {
       return std::ranges::find(regular, o.clone_id) != regular.end();
     });
+    // Two observations may be below min_track_length.  That is fine: the track is still alive and a
+    // missed frame would have ended it, so the tracker followed it through this pair and the two
+    // newest frames, at least four in a row.
     if (part.size() >= 2) out.emplace_back(id, std::move(part));
   }
   std::ranges::sort(out, {}, &std::pair<int, Track>::first);
