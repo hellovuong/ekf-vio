@@ -329,7 +329,7 @@ void StereoTracker::stereoMatchUsingSAD(const cv::Mat& left, const cv::Mat& righ
       const float r_m1 = response.at<float>(0, col - 1);
       const float r_0 = response.at<float>(0, col);
       const float r_p1 = response.at<float>(0, col + 1);
-      const float denom = 2.0f * (r_m1 - 2.0f * r_0 + r_p1);
+      const float denom = 2.0f * (r_m1 - (2.0f * r_0) + r_p1);
       if (std::abs(denom) > 1e-5f) {
         refined_x += (r_m1 - r_p1) / denom;  // NCC: higher is better, same parabola formula
       }

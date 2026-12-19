@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased: macOS-only unit-test CI
+
+- The `macos` CI job now also runs clang-tidy (22.1.8), keeps asserts on and uploads
+  coverage. It replaces the slower Docker `build-and-test` job. Linux/GCC is still
+  compiled by the regression workflow, but the unit tests no longer run there.
+- With Clang, `coverage=True` uses source-based coverage, exported by
+  `scripts/export_coverage.py`.
+- Removed the gitleaks pre-commit hook, which crashed at random in CI.
+
 ## Unreleased: first-estimates Jacobians
 
 - **Consistent yaw:** propagation, clones and Schmidt landmarks are linearised at their

@@ -331,7 +331,7 @@ Options (pass to `conan install` as `-o "&:<option>=<value>"`):
 |---|---|---|
 | `with_rerun` | `True` | Build `euroc_runner` with Rerun. `False` gives a headless build with no Arrow/Rerun |
 | `with_tests` | `True` | Build the GTest suite and `sim_nees` |
-| `coverage` | `False` | gcov instrumentation |
+| `coverage` | `False` | Coverage instrumentation: llvm-cov with Clang (`scripts/export_coverage.py`), gcov with GCC |
 
 For a Debug build of the project, with dependencies still in Release, add
 `-s "&:build_type=Debug"` and use the `conan-debug` presets.
@@ -346,7 +346,7 @@ The Dockerfile (Ubuntu 24.04 + Conan) is multi-stage (`deps` → `build` → `re
 
 | Target | Build type | Use case |
 |--------|-----------|----------|
-| `build` | Debug + coverage | Unit-test CI |
+| `build` | Debug + coverage + clang-tidy | Base of `test` |
 | `release` | Release, no coverage | Regression / benchmarks |
 | `test` | Debug + coverage | Runs GTest suite + lcov |
 | `viz` | Release + Rerun | Linux build with visualization |
@@ -357,7 +357,7 @@ The Dockerfile (Ubuntu 24.04 + Conan) is multi-stage (`deps` → `build` → `re
 docker build -t ekf-vio-dev .
 docker run -it --rm -v $(pwd):/workspace/src/ekf-vio ekf-vio-dev
 
-# Build + test only (same as CI unit-test job)
+# Build + test on Linux (CI runs the tests on macOS)
 docker build --target test -t ekf-vio-test .
 
 # Optimised build for regression / profiling
@@ -515,7 +515,6 @@ pre-commit install
 Hooks run automatically on `git commit` and include:
 - **clang-format** — C/C++ formatting
 - **trailing-whitespace / end-of-file** — whitespace hygiene
-- **gitleaks** — secret scanning
 - **insert-license** — BSD-3-Clause SPDX header enforcement
 
 ### Formatting
@@ -544,12 +543,12 @@ GitHub Actions runs on every push/PR to `main`:
 
 | Workflow | Trigger | What it does |
 |----------|---------|--------------|
-| `ci.yml` | push / PR | `docker build --target test` — builds (Debug + coverage + clang-tidy) and runs GTest suite |
-| `ci.yml` | push / PR | **macos** — native Conan build with Rerun on Apple Silicon, runs ctest |
+| `ci.yml` | push / PR | **macos** — native Conan build with Rerun on Apple Silicon, clang-tidy, ctest with asserts on, coverage to Codecov |
 | `ci.yml` | push / PR | **lint** — all pre-commit hooks |
 | `regression.yml` | push / PR / Monday 03:00 UTC / manual | `docker build --target release` — runs `euroc_runner` on EuRoC sequences, gates on RPE baselines |
 
-Docker layer caching (`type=gha`) keeps subsequent CI runs fast.
+Conan packages (`ci.yml`) and Docker layers (`regression.yml`) are cached between runs.
+Linux/GCC is compiled by `regression.yml` only; the unit tests run on macOS only.
 
 The regression workflow can be triggered manually from the GitHub Actions UI
 ("Run workflow") with an optional sequence selector and an "Update baseline"

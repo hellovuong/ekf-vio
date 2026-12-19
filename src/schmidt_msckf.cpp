@@ -195,7 +195,7 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
     const bool sees_oldest = overflow && track.front().clone_id == oldest_id;
     if (lost || sees_oldest) {
       to_erase.push_back(id);
-      if (static_cast<int>(track.size()) >= params_.min_track_length) {
+      if (std::cmp_greater_equal(track.size(), params_.min_track_length)) {
         to_process.emplace_back(id, !lost);
       } else if (diagnostics_enabled_) {
         diagnostics_.push_back({.feature_id = id,
@@ -312,7 +312,7 @@ bool SchmidtMsckf::trackResidual(const Track& track, int feature_id, bool promot
     obs.push_back({.T_wb = clones_[static_cast<std::size_t>(k)].T_wb, .z = o.z});
     idx.push_back(k);
   }
-  if (static_cast<int>(obs.size()) < params_.min_track_length) return false;
+  if (std::cmp_less(obs.size(), params_.min_track_length)) return false;
 
   diag.outcome = TrackOutcome::kTriangulationFailed;
   Eigen::Vector3d p_f;

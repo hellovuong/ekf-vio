@@ -1,7 +1,7 @@
 # ═══════════════════════════════════════════════════════════════
 # Stage: deps — Ubuntu 24.04 + Conan-managed C++ dependencies
 #
-# Shared by build/test (CI), release (regression) and dev (local).
+# Shared by build/test (local), release (regression CI) and dev (local).
 # CMake itself comes from Conan (tool_requires in the profile); each build
 # step sources build/<cfg>/generators/conanbuild.sh to put it on PATH.
 # Only conanfile.py and the Conan profiles are copied here, so source
@@ -28,7 +28,7 @@ WORKDIR /ws/src/ekf-vio
 COPY conanfile.py ./
 COPY conan/ conan/
 
-# Headless dependency sets used by CI (Rerun/Arrow are built only in the viz stage):
+# Headless dependency sets (Rerun/Arrow are built only in the viz stage):
 #   build/Debug   — project in Debug + coverage, dependencies in Release
 #   build/Release — optimised build for regression / benchmarks
 # The build stages re-run the same `conan install` after copying the sources:
@@ -67,7 +67,7 @@ RUN conan install . $CONAN_RELEASE_ARGS && \
     cmake --build --preset conan-release -j"$(nproc)"
 
 # ═══════════════════════════════════════════════════════════════
-# Stage: test — run unit tests (CI stops here)
+# Stage: test — run unit tests on Linux (CI tests natively on macOS)
 #
 #   docker build --target test .
 # ═══════════════════════════════════════════════════════════════

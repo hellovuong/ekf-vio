@@ -21,7 +21,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # ──────────────────────────────────────────────────────────────────────────────
 option(WITH_RERUN "Build euroc_runner with Rerun visualization" ON)
 option(BUILD_TESTING "Build unit tests" ON)
-option(USE_COVERAGE "Instrument for gcov/lcov coverage" OFF)
+option(USE_COVERAGE "Instrument for coverage (llvm-cov with Clang, gcov with GCC)" OFF)
 option(EKF_VIO_CLANG_TIDY "Run clang-tidy on project targets while compiling" OFF)
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -37,8 +37,14 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
 endif()
 
 if(USE_COVERAGE)
-  add_compile_options(--coverage)
-  add_link_options(--coverage)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    # Source-based coverage: stays line-accurate in optimised builds.
+    add_compile_options(-fprofile-instr-generate -fcoverage-mapping)
+    add_link_options(-fprofile-instr-generate)
+  else()
+    add_compile_options(--coverage)
+    add_link_options(--coverage)
+  endif()
 endif()
 
 if(EKF_VIO_CLANG_TIDY)

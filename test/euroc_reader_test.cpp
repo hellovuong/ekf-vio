@@ -37,7 +37,7 @@ class EurocFixture {
     f << "#timestamp,wx,wy,wz,ax,ay,az\n";
     // 1 ms samples
     for (int i = 0; i < 5; ++i) {
-      const int64_t t_ns = 1'000'000'000LL + i * 1'000'000LL;
+      const int64_t t_ns = 1'000'000'000LL + (i * 1'000'000LL);
       f << t_ns << ",0,0,0,0,0,9.81\n";
     }
   }
