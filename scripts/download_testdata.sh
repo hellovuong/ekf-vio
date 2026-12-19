@@ -2,7 +2,7 @@
 # Copyright (c) 2026, Long Vuong
 # SPDX-License-Identifier: BSD-3-Clause
 #
-# Download EuRoC MAV test sequences for regression testing.
+# Download EuRoC MAV and TUM-VI room sequences for regression testing.
 # Data is cached in ~/.cache/ekf-vio-data to avoid re-downloading on repeated runs.
 #
 # Usage:
@@ -11,6 +11,10 @@
 # Examples:
 #   ./scripts/download_testdata.sh                         # default: V1_01_easy
 #   ./scripts/download_testdata.sh V1_01_easy V1_02_medium
+#   ./scripts/download_testdata.sh tumvi_room1             # also converts it
+#
+# TUM-VI rooms (tumvi_room1 ... tumvi_room6) are 1.7 GB each to download and about
+# 550 MB once converted; the original is deleted. They need numpy, PyYAML and OpenCV.
 #
 # The script prefers trimmed 60-second subsets (~150 MB, hosted on this
 # repo's GitHub Releases as v0-testdata) for CI speed.
@@ -56,6 +60,9 @@ declare -A MIRROR_GROUP_URLS=(
   [vicon_room2]="https://huggingface.co/datasets/GlowBond/EuRoC_MAV_Dataset/resolve/main/vicon_room2.zip"
 )
 
+# TUM-VI 512x512 EuRoC exports, each with an .md5 next to it.
+TUMVI_BASE="https://cdn2.vision.in.tum.de/tumvi/exported/euroc/512_16"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 seq_to_group() {
@@ -71,6 +78,24 @@ SEQUENCES=("${@:-${DEFAULT_SEQUENCES[@]}}")
 
 mkdir -p "$CACHE_DIR"
 
+download_tumvi() {
+  local seq="$1" dest="$2"
+  local name="dataset-${seq#tumvi_}_512_16"
+  local tmp="$CACHE_DIR/_${seq}"
+
+  rm -rf "$tmp"
+  mkdir -p "$tmp"
+  wget -nv --tries=4 -P "$tmp" "$TUMVI_BASE/$name.tar" "$TUMVI_BASE/$name.tar.md5"
+  (cd "$tmp" && md5sum -c "$name.tar.md5")
+  tar -xf "$tmp/$name.tar" -C "$tmp"
+  rm "$tmp/$name.tar"
+  # Convert next to the target, so an interrupted run leaves no partial sequence.
+  python3 "$SCRIPT_DIR/prepare_tumvi.py" --src "$tmp/$name" --dst "$tmp/converted"
+  mkdir -p "$dest"
+  mv "$tmp/converted/mav0" "$dest/mav0"
+  rm -rf "$tmp"
+}
+
 download_sequence() {
   local seq="$1"
   local dest="$CACHE_DIR/$seq"
@@ -81,6 +106,11 @@ download_sequence() {
   fi
 
   echo "[INFO] Downloading $seq ..."
+  if [[ "$seq" == tumvi_* ]]; then
+    download_tumvi "$seq" "$dest"
+    echo "[DONE] $seq -> $dest"
+    return 0
+  fi
   mkdir -p "$dest"
 
   if [[ "$USE_ASL" == "1" ]]; then

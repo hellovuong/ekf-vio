@@ -15,6 +15,51 @@
       "rpe_rot_rmse_deg": 0.28,
       "rpe_rot_tol_deg": 0.15,
       "min_poses": 1000
+    },
+    "tumvi_room1": {
+      "ate_rmse_m": 0.16,
+      "ate_tol_m": 0.05,
+      "rpe_trans_rmse_m": 0.0156,
+      "rpe_trans_tol_m": 0.003,
+      "rpe_rot_rmse_deg": 0.4,
+      "rpe_rot_tol_deg": 0.03,
+      "min_poses": 2200,
+      "ate_start_std_m": 0.02,
+      "ate_start_std_m_tol": 0.03,
+      "rpe_trans_start_std_m": 0.0005,
+      "rpe_trans_start_std_m_tol": 0.001,
+      "rpe_rot_start_std_deg": 0.005,
+      "rpe_rot_start_std_deg_tol": 0.01
+    },
+    "tumvi_room2": {
+      "ate_rmse_m": 0.173,
+      "ate_tol_m": 0.05,
+      "rpe_trans_rmse_m": 0.016,
+      "rpe_trans_tol_m": 0.003,
+      "rpe_rot_rmse_deg": 0.547,
+      "rpe_rot_tol_deg": 0.03,
+      "min_poses": 2200,
+      "ate_start_std_m": 0.02,
+      "ate_start_std_m_tol": 0.03,
+      "rpe_trans_start_std_m": 0.0005,
+      "rpe_trans_start_std_m_tol": 0.001,
+      "rpe_rot_start_std_deg": 0.005,
+      "rpe_rot_start_std_deg_tol": 0.01
+    },
+    "tumvi_room3": {
+      "ate_rmse_m": 0.094,
+      "ate_tol_m": 0.05,
+      "rpe_trans_rmse_m": 0.015,
+      "rpe_trans_tol_m": 0.003,
+      "rpe_rot_rmse_deg": 0.589,
+      "rpe_rot_tol_deg": 0.03,
+      "min_poses": 2200,
+      "ate_start_std_m": 0.02,
+      "ate_start_std_m_tol": 0.03,
+      "rpe_trans_start_std_m": 0.0005,
+      "rpe_trans_start_std_m_tol": 0.001,
+      "rpe_rot_start_std_deg": 0.005,
+      "rpe_rot_start_std_deg_tol": 0.01
     }
   }
 }

@@ -13,7 +13,8 @@ Usage:
 
 Exit codes:
     0  all checks passed
-    1  regression detected (RPE above baseline + tolerance)
+    1  regression detected (RPE, or ATE where a baseline has one, above
+       baseline + tolerance)
     2  bad arguments / file not found
 """
 
@@ -21,6 +22,14 @@ import argparse
 import json
 import sys
 from pathlib import Path
+
+
+# (label, metric in metrics.csv, baseline key, unit); the tolerance is "<key>_tol".
+SPREAD_CHECKS = (
+    ("ATE", "ate_rmse_start_std", "ate_start_std_m", "m"),
+    ("RPE trans", "rpe_trans_rmse_start_std", "rpe_trans_start_std_m", "m"),
+    ("RPE rot", "rpe_rot_rmse_deg_start_std", "rpe_rot_start_std_deg", "deg"),
+)
 
 
 def load_metrics(path: Path) -> dict:
@@ -53,7 +62,7 @@ def main() -> int:
     parser.add_argument("--baselines", required=True, help="Path to baselines.json")
     parser.add_argument("--sequence",  required=True, help="Sequence name key in baselines.json")
     parser.add_argument("--update-baseline", action="store_true",
-                        help="Write the current RPE as the new baseline (use after intentional improvement)")
+                        help="Write the current metrics as the new baseline (use after intentional improvement)")
     args = parser.parse_args()
 
     metrics_path   = Path(args.metrics)
@@ -93,7 +102,8 @@ def main() -> int:
     print(f"  RPE trans RMSE : {rpe_trans:.6f} m")
     print(f"  RPE rot   RMSE : {rpe_rot:.6f} deg")
     if "ate_rmse" in mets:
-        print(f"  ATE RMSE       : {mets['ate_rmse']:.6f} m  (informational)")
+        print(f"  ATE RMSE       : {mets['ate_rmse']:.6f} m"
+              f"{'' if 'ate_rmse_m' in bl else '  (informational)'}")
     if "drift_pct" in mets:
         print(f"  Drift          : {mets['drift_pct']:.4f} %  (informational)")
     print(f"{'─' * 56}")
@@ -118,7 +128,27 @@ def main() -> int:
         "deg",
     )
 
-    # Check 3 — associated pose count (catches early crashes / short runs).
+    # Check 3 — ATE, only for sequences whose baseline stores one
+    if "ate_rmse_m" in bl:
+        if "ate_rmse" not in mets:
+            print("  [FAIL] baseline has ate_rmse_m but metrics.csv has no ate_rmse")
+            failed = True
+        else:
+            failed |= check_metric("ATE RMSE", mets["ate_rmse"],
+                                   bl["ate_rmse_m"], bl["ate_tol_m"], "m")
+
+    # Check 4 — spread over the start frames (run_multistart.py), where stored
+    for name, metric, key, unit in SPREAD_CHECKS:
+        if key not in bl:
+            continue
+        if metric not in mets:
+            print(f"  [FAIL] baseline has {key} but metrics.csv has no {metric}")
+            failed = True
+        else:
+            failed |= check_metric(f"{name} std over starts", mets[metric],
+                                   bl[key], bl[f"{key}_tol"], unit)
+
+    # Check 5 — associated pose count (catches early crashes / short runs).
     # baselines.json stores min_poses; previously it was read but never applied,
     # so a short prefix with a lucky RPE could pass the gate.
     min_poses = bl.get("min_poses", 0)
@@ -146,6 +176,11 @@ def main() -> int:
     if args.update_baseline and not failed:
         bl["rpe_trans_rmse_m"] = round(rpe_trans, 6)
         bl["rpe_rot_rmse_deg"] = round(rpe_rot, 6)
+        if "ate_rmse_m" in bl:
+            bl["ate_rmse_m"] = round(mets["ate_rmse"], 6)
+        for _, metric, key, _ in SPREAD_CHECKS:
+            if key in bl:
+                bl[key] = round(mets[metric], 6)
         with open(baselines_path, "w") as f:
             json.dump(baselines, f, indent=2)
         print(f"[INFO] Baseline updated: {seq}  "

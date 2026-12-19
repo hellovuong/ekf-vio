@@ -398,6 +398,19 @@ writes; the converter checks it against the dataset calibration and refuses to
 run if they disagree. The converted ground truth is sampled at the 20 Hz image
 times, hence `--max-dt 0.06`.
 
+`bash scripts/download_testdata.sh tumvi_room1` downloads a room (1.7 GB) and converts it.
+
+The error depends on the start frame, so compare the mean and spread over several
+starts before judging a filter change. This is what CI gates:
+
+```bash
+python3 scripts/run_multistart.py --runner build/Release/euroc_runner \
+  --data ~/.cache/ekf-vio-data/tumvi_room1 --config config/tumvi_room.yaml \
+  --out results/tumvi_room1
+python3 scripts/check_regression.py --metrics results/tumvi_room1/metrics.csv \
+  --baselines test/regression/baselines.json --sequence tumvi_room1
+```
+
 ### Rerun Visualization
 
 Rerun is the project's visualizer and is built in by default. The runner stays
@@ -546,8 +559,9 @@ GitHub Actions runs on every push/PR to `main`:
 | `ci.yml` | push / PR | **macos** — native Conan build with Rerun on Apple Silicon, clang-tidy, ctest with asserts on, coverage to Codecov |
 | `ci.yml` | push / PR | **lint** — all pre-commit hooks |
 | `regression.yml` | push / PR / Monday 03:00 UTC / manual | `docker build --target release` — runs `euroc_runner` on EuRoC sequences, gates on RPE baselines |
+| `regression.yml` | same | **tumvi** — TUM-VI room1-3 from six start frames each, gates on the mean and standard deviation of ATE and RPE |
 
-Conan packages (`ci.yml`) and Docker layers (`regression.yml`) are cached between runs.
+Conan packages (`ci.yml`) and Docker dependency layers (`regression.yml`) are cached between runs.
 Linux/GCC is compiled by `regression.yml` only; the unit tests run on macOS only.
 
 The regression workflow can be triggered manually from the GitHub Actions UI

@@ -18,6 +18,9 @@ on:
           - ""
           - V1_01_easy
           - V1_02_medium
+          - tumvi_room1
+          - tumvi_room2
+          - tumvi_room3
       update_baseline:
         description: "Update baseline after a passing run"
         required: false
@@ -31,6 +34,7 @@ concurrency:
 
 jobs:
   regression:
+    if: ${{ !startsWith(inputs.sequence, 'tumvi_') }}
     runs-on: ubuntu-24.04
 
     strategy:
@@ -64,6 +68,16 @@ jobs:
       # ── Build via Docker (layers cached between runs) ───────────────────
       - uses: docker/setup-buildx-action@v3
 
+      # Only the dependency layers are cached. The compiled project changes with
+      # every push, and caching it (~150 MB each time) pushes out the test data.
+      - name: Build and cache dependency layers
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: deps
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
       - name: Build euroc_runner image
         uses: docker/build-push-action@v6
         with:
@@ -71,8 +85,6 @@ jobs:
           target: release
           load: true
           tags: ekf-vio:regression
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
 
       # ── Run EKF-VIO on the sequence ─────────────────────────────────────
       - name: Run euroc_runner
@@ -109,6 +121,82 @@ jobs:
 
       # ── Upload results as artifact ───────────────────────────────────────
       # Always upload so failures can be diagnosed from the metrics CSV.
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regression-${{ matrix.sequence }}-${{ github.sha }}
+          path: results/${{ matrix.sequence }}/
+          retention-days: 30
+
+  # ────────────────────────────────────────────────────────────
+  # TUM-VI rooms: the result depends on the start frame, so the
+  # mean and the spread over six starts are gated (ATE and RPE).
+  # ────────────────────────────────────────────────────────────
+  tumvi:
+    if: ${{ !startsWith(inputs.sequence, 'V1_') }}
+    runs-on: ubuntu-24.04
+
+    strategy:
+      fail-fast: false
+      matrix:
+        sequence: ${{ (github.event_name == 'workflow_dispatch' && inputs.sequence != '') && fromJson(format('["{0}"]', inputs.sequence)) || fromJson('["tumvi_room1","tumvi_room2","tumvi_room3"]') }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python packages
+        run: pip install --quiet numpy pyyaml opencv-python-headless
+
+      # Only the converted sequence (~550 MB) is cached, not the 1.7 GB download.
+      - name: Cache converted sequence
+        id: cache-data
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ekf-vio-data/${{ matrix.sequence }}
+          key: tumvi-testdata-v1-${{ matrix.sequence }}-${{ hashFiles('scripts/prepare_tumvi.py') }}
+
+      - name: Download and convert sequence
+        if: steps.cache-data.outputs.cache-hit != 'true'
+        run: bash scripts/download_testdata.sh ${{ matrix.sequence }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      # Reads the dependency layers that the regression job caches.
+      - name: Build euroc_runner image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: release
+          load: true
+          tags: ekf-vio:regression
+          cache-from: type=gha
+
+      # The image and the runner are both Ubuntu 24.04, so the binary runs here.
+      - name: Run euroc_runner from six start frames
+        run: |
+          docker create --name extract ekf-vio:regression
+          docker cp extract:/ws/src/ekf-vio/build/Release/euroc_runner ./euroc_runner
+          docker rm extract
+          python3 scripts/run_multistart.py \
+            --runner ./euroc_runner \
+            --data   ~/.cache/ekf-vio-data/${{ matrix.sequence }} \
+            --config config/tumvi_room.yaml \
+            --out    results/${{ matrix.sequence }} \
+            --jobs   "$(nproc)"
+
+      - name: Check regression
+        run: |
+          python3 scripts/check_regression.py \
+            --metrics   results/${{ matrix.sequence }}/metrics.csv \
+            --baselines test/regression/baselines.json \
+            --sequence  ${{ matrix.sequence }} \
+            ${{ (github.event_name == 'workflow_dispatch' && inputs.update_baseline) && '--update-baseline' || '' }}
+
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4

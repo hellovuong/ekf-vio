@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased: TUM-VI regression gate
+
+- The regression workflow runs TUM-VI room1-3 from six start frames each and gates the
+  mean and the standard deviation of ATE and RPE (`scripts/run_multistart.py`).
+- `download_testdata.sh tumvi_room1` downloads and converts a room.
+- The workflow caches only the Docker dependency layers. Compiled layers from every push
+  had filled the Actions cache.
+
 ## Unreleased: macOS-only unit-test CI
 
 - The `macos` CI job now also runs clang-tidy (22.1.8), keeps asserts on and uploads
