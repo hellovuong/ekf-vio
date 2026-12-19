@@ -69,12 +69,14 @@ class SchmidtMsckf {
   [[nodiscard]] const Eigen::MatrixXd& covariance() const { return P_; }
   [[nodiscard]] Mat15 imuCovariance() const { return P_.topLeftCorner<15, 15>(); }
   [[nodiscard]] int numClones() const { return static_cast<int>(clones_.size()); }
+  // Both throw std::out_of_range for an index outside [0, numClones()) or
+  // [0, numLandmarks()) (a negative index wraps to a huge one).
   [[nodiscard]] Sophus::SE3d clonePose(int i) const {
-    return clones_[static_cast<std::size_t>(i)].T_wb;
+    return clones_.at(static_cast<std::size_t>(i)).T_wb;
   }
   [[nodiscard]] int numLandmarks() const { return static_cast<int>(landmarks_.size()); }
   [[nodiscard]] Eigen::Vector3d landmarkPosition(int j) const {
-    return landmarks_[static_cast<std::size_t>(j)].p_w;
+    return landmarks_.at(static_cast<std::size_t>(j)).p_w;
   }
 
   // Statistics of the last update(), for logging and tests

@@ -196,6 +196,21 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
     }
   }
 
+  // tracks_ is an unordered_map, so its iteration order depends on the standard
+  // library.  Sort, so that the landmark slots and the stacking order do not:
+  // promotion candidates first, longest track first, ties by feature id.
+  // (While a missed frame ends a track, all candidates span the whole window
+  // and have equal length, so the id decides.)  Lost tracks follow, by id.
+  std::ranges::sort(to_process, [this](const auto& a, const auto& b) {
+    if (a.second != b.second) return a.second;
+    if (a.second) {
+      const std::size_t len_a = tracks_.at(a.first).size();
+      const std::size_t len_b = tracks_.at(b.first).size();
+      if (len_a != len_b) return len_a > len_b;
+    }
+    return a.first < b.first;
+  });
+
   // 4. Residuals
   std::vector<TrackResidual> track_res;
   for (const auto& [id, promote] : to_process) {
