@@ -1,0 +1,282 @@
+// Copyright (c) 2026, Long Vuong
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "ekf_vio/imu_propagator.hpp"
+
+#include "ekf_vio/math_utils.hpp"
+#include "ekf_vio/types.hpp"
+
+#include "sim/vio_simulator.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <gtest/gtest.h>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace {
+
+using ekf_vio::ImuData;
+using ekf_vio::ImuPropagator;
+using ekf_vio::ImuState;
+using ekf_vio::Mat15;
+using Vec15 = Eigen::Matrix<double, 15, 1>;
+
+ImuPropagator::NoiseParams defaultNoise() {
+  return {.sigma_gyro = 1.7e-4,
+          .sigma_accel = 2.0e-3,
+          .sigma_gyro_bias = 1.9e-5,
+          .sigma_accel_bias = 3.0e-5};
+}
+
+// x ⊞ δx with the filter's convention (R ← R Exp(δθ))
+ImuState boxplus(const ImuState& x, const Vec15& dx) {
+  ImuState y = x;
+  y.T_wb.translation() += dx.segment<3>(0);
+  y.v += dx.segment<3>(3);
+  y.T_wb.so3() = x.T_wb.so3() * Sophus::SO3d::exp(dx.segment<3>(6));
+  y.b_g += dx.segment<3>(9);
+  y.b_a += dx.segment<3>(12);
+  return y;
+}
+
+// y ⊟ x  (inverse of boxplus)
+Vec15 boxminus(const ImuState& y, const ImuState& x) {
+  return ekf_vio::sim::errorState(x, y);
+}
+
+}  // namespace
+
+// ==========================================================================
+// Basic mechanisation
+// ==========================================================================
+TEST(ImuPropagatorTest, StationaryKeepsPosition) {
+  ImuPropagator prop(defaultNoise());
+  ImuState x;
+  ImuData imu;
+  imu.gyro = Eigen::Vector3d::Zero();
+  imu.accel = Eigen::Vector3d(0.0, 0.0, 9.81);
+  const double dt = 0.005;
+  for (int i = 0; i < 2000; ++i) {
+    imu.timestamp = i * dt;
+    prop.propagate(x, imu, dt);
+  }
+  EXPECT_NEAR(x.T_wb.translation().norm(), 0.0, 1e-9);
+  EXPECT_NEAR(x.v.norm(), 0.0, 1e-9);
+}
+
+TEST(ImuPropagatorTest, FreeFallUnderGravity) {
+  ImuPropagator prop(defaultNoise());
+  ImuState x;
+  x.v = Eigen::Vector3d(1.0, 0.0, 0.0);
+  ImuData imu;
+  imu.gyro = Eigen::Vector3d::Zero();
+  imu.accel = Eigen::Vector3d::Zero();
+  const double dt = 0.005;
+  for (int i = 0; i < 200; ++i) {
+    imu.timestamp = i * dt;
+    prop.propagate(x, imu, dt);
+  }
+  EXPECT_NEAR(x.T_wb.translation().x(), 1.0, 1e-9);
+  EXPECT_NEAR(x.T_wb.translation().z(), -0.5 * 9.81, 1e-9);
+  EXPECT_NEAR(x.v.z(), -9.81, 1e-9);
+}
+
+TEST(ImuPropagatorTest, ConstantAngularVelocity) {
+  ImuPropagator prop(defaultNoise());
+  ImuState x;
+  const double omega_z = 10.0 * M_PI / 180.0;
+  ImuData imu;
+  imu.gyro = Eigen::Vector3d(0.0, 0.0, omega_z);
+  imu.accel = Eigen::Vector3d(0.0, 0.0, 9.81);
+  const double dt = 0.005;
+  for (int i = 0; i < 200; ++i) {
+    imu.timestamp = i * dt;
+    prop.propagate(x, imu, dt);
+  }
+  const Sophus::SO3d R_expected = Sophus::SO3d::rotZ(omega_z * 1.0);
+  EXPECT_NEAR((R_expected.inverse() * x.T_wb.so3()).log().norm(), 0.0, 1e-9);
+}
+
+// After a gap the stale buffered sample must not be interpolated against.
+TEST(ImuPropagatorTest, StalePrevImuAfterGapFallsBackToZOH) {
+  ImuPropagator prop(defaultNoise());
+  ImuState x;
+  ImuData spike;
+  spike.timestamp = 0.0;
+  spike.gyro = Eigen::Vector3d::Zero();
+  spike.accel = Eigen::Vector3d(100.0, 0.0, 9.81);
+  prop.propagate(x, spike, 0.005);
+
+  x = ImuState{};
+  ImuData quiet;
+  quiet.timestamp = 1.0;  // span 1.0 s ≠ dt 0.005 s → buffer is stale
+  quiet.gyro = Eigen::Vector3d::Zero();
+  quiet.accel = Eigen::Vector3d(0.0, 0.0, 9.81);
+  prop.propagate(x, quiet, 0.005);
+  EXPECT_NEAR(x.v.norm(), 0.0, 1e-9);
+}
+
+// Under linear ω(t) the rotation increment is Exp(ω_mid dt), not Exp(ω_end dt).
+TEST(ImuPropagatorTest, OrientationUsesMidpointGyroOnRamp) {
+  ImuPropagator prop(defaultNoise());
+  ImuState x;
+  constexpr double dt = 0.005;
+  ImuData start;
+  start.timestamp = 0.0;
+  start.gyro = Eigen::Vector3d::Zero();
+  start.accel = Eigen::Vector3d(0.0, 0.0, 9.81);
+  prop.propagate(x, start, dt);
+
+  x = ImuState{};
+  ImuData end = start;
+  end.timestamp = dt;
+  end.gyro = Eigen::Vector3d(0.0, 0.0, 2.0);
+  prop.propagate(x, end, dt);
+  const Eigen::Matrix3d R = x.T_wb.rotationMatrix();
+  EXPECT_NEAR(std::atan2(R(1, 0), R(0, 0)), 0.5 * 2.0 * dt, 1e-12);
+}
+
+// Explicit reset() also forces zero-order hold on the next step.
+TEST(ImuPropagatorTest, ResetForgetsBufferedSample) {
+  ImuPropagator prop(defaultNoise());
+  ImuState x;
+  ImuData spike;
+  spike.timestamp = 0.0;
+  spike.gyro = Eigen::Vector3d::Zero();
+  spike.accel = Eigen::Vector3d(100.0, 0.0, 9.81);
+  prop.propagate(x, spike, 0.005);
+  prop.reset();
+
+  x = ImuState{};
+  ImuData quiet = spike;
+  quiet.timestamp = 0.005;  // brackets dt exactly, but the buffer was reset
+  quiet.accel = Eigen::Vector3d(0.0, 0.0, 9.81);
+  prop.propagate(x, quiet, 0.005);
+  EXPECT_NEAR(x.v.norm(), 0.0, 1e-9);
+}
+
+// ==========================================================================
+// Φ is the Jacobian of the propagated error with respect to the initial
+// error:  (x(t; x̂₀ ⊞ δx₀)) ⊟ x(t; x̂₀) ≈ Φ(t,0) δx₀.
+// Checked column by column by central finite differences over 1 s of a
+// realistic simulated IMU stream (Φ(t,0) = Φ_n ⋯ Φ_1).
+// ==========================================================================
+TEST(ImuPropagatorTest, TransitionMatchesFiniteDifference) {
+  const ekf_vio::sim::SimConfig cfg;
+  ekf_vio::sim::VioSimulator sim(cfg, ekf_vio::sim::defaultCamera(), 7U);
+  const double dt = sim.imuDt();
+  const int steps = 200;
+  std::vector<ImuData> stream;
+  stream.reserve(steps + 1);
+  for (int k = 0; k <= steps; ++k)
+    stream.push_back(sim.imu(k * dt));
+
+  const ImuState x0 = sim.truth(0.0);
+
+  auto run = [&](const ImuState& start, Mat15* Phi_total) {
+    ImuPropagator prop(defaultNoise());
+    ImuState x = start;
+    // Prime the buffer so every step interpolates (matches the production path)
+    ImuState scratch = start;
+    prop.propagate(scratch, stream[0], dt);
+    if (Phi_total != nullptr) Phi_total->setIdentity();
+    for (int k = 1; k <= steps; ++k) {
+      const auto tr = prop.propagate(x, stream[static_cast<std::size_t>(k)], dt);
+      if (Phi_total != nullptr) *Phi_total = tr.Phi * *Phi_total;
+    }
+    return x;
+  };
+
+  Mat15 Phi;
+  const ImuState x_nom = run(x0, &Phi);
+
+  Mat15 Phi_fd;
+  constexpr double eps = 1e-6;
+  for (int j = 0; j < 15; ++j) {
+    Vec15 d = Vec15::Zero();
+    d(j) = eps;
+    const ImuState xp = run(boxplus(x0, d), nullptr);
+    const ImuState xm = run(boxplus(x0, -d), nullptr);
+    Phi_fd.col(j) = (boxminus(xp, x_nom) - boxminus(xm, x_nom)) / (2.0 * eps);
+  }
+
+  // Φ is the transition of the continuous linearised dynamics; the nominal
+  // path is a discrete RK4/Exp scheme.  They agree to O(dt²) per unit time.
+  const double err = (Phi - Phi_fd).cwiseAbs().maxCoeff();
+  RecordProperty("max_abs_err", std::to_string(err));
+  EXPECT_LT(err, 1e-4) << "max |Φ − Φ_fd| = " << err << "\nΦ:\n" << Phi << "\nΦ_fd:\n" << Phi_fd;
+}
+
+// ==========================================================================
+// Q_d is a valid covariance: symmetric and positive semi-definite, and for a
+// tiny step Q_d ≈ GQGᵀ dt.
+// ==========================================================================
+TEST(ImuPropagatorTest, ProcessNoiseIsSymmetricPsdAndFirstOrderCorrect) {
+  ImuPropagator prop(defaultNoise());
+  ImuState x;
+  x.T_wb.so3() = Sophus::SO3d::exp(Eigen::Vector3d(0.3, -0.2, 1.0));
+  ImuData imu;
+  imu.timestamp = 0.0;
+  imu.gyro = Eigen::Vector3d(0.1, 0.4, -0.3);
+  imu.accel = Eigen::Vector3d(0.5, -0.2, 9.7);
+  constexpr double dt = 1e-4;
+  const auto tr = prop.propagate(x, imu, dt);
+  EXPECT_LT((tr.Q_d - tr.Q_d.transpose()).cwiseAbs().maxCoeff(), 1e-20);
+  const Eigen::SelfAdjointEigenSolver<Mat15> es(tr.Q_d);
+  EXPECT_GE(es.eigenvalues().minCoeff(), -1e-20);
+  const Mat15 first_order = prop.gqgt() * dt;
+  EXPECT_LT((tr.Q_d - first_order).cwiseAbs().maxCoeff(), 1e-3 * first_order.cwiseAbs().maxCoeff());
+}
+
+// ==========================================================================
+// IMU-only consistency: with no updates, the propagated covariance must
+// describe the actual error.  50 Monte Carlo runs × 5 s on the simulator;
+// the initial error is drawn from P₀.  ANEES of the full 15-dim error at the
+// end must lie in the two-sided 99% band of χ²(50·15)/50 = [13.1, 17.1].
+// ==========================================================================
+TEST(ImuPropagatorTest, ImuOnlyPropagationIsConsistent) {
+  constexpr int runs = 50;
+  constexpr double duration = 5.0;
+  Mat15 P0 = Mat15::Zero();
+  P0.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity() * 1e-4;
+  P0.block<3, 3>(3, 3) = Eigen::Matrix3d::Identity() * 1e-4;
+  P0.block<3, 3>(6, 6) = Eigen::Matrix3d::Identity() * 1e-5;
+  P0.block<3, 3>(9, 9) = Eigen::Matrix3d::Identity() * 1e-6;
+  P0.block<3, 3>(12, 12) = Eigen::Matrix3d::Identity() * 1e-4;
+  const Eigen::LLT<Mat15> L0(P0);
+
+  double nees_sum = 0.0;
+  for (int r = 0; r < runs; ++r) {
+    const ekf_vio::sim::SimConfig cfg;
+    ekf_vio::sim::VioSimulator sim(cfg, ekf_vio::sim::defaultCamera(),
+                                   1000U + static_cast<unsigned>(r));
+    std::mt19937 rng(77U + static_cast<unsigned>(r));
+    std::normal_distribution<double> n(0.0, 1.0);
+    Vec15 z;
+    for (int i = 0; i < 15; ++i)
+      z(i) = n(rng);
+
+    // Estimate = truth ⊟ e₀ with e₀ ~ N(0, P₀), i.e. truth = est ⊞ e₀
+    const ImuState truth0 = sim.truth(0.0);
+    const ImuState est0 = boxplus(truth0, -(L0.matrixL() * z));
+
+    ImuPropagator prop(defaultNoise());
+    ImuState x = est0;
+    Mat15 P = P0;
+    const double dt = sim.imuDt();
+    const int steps = static_cast<int>(duration / dt);
+    (void)sim.imu(0.0);  // sample at t=0 advances the biases like the others
+    for (int k = 1; k <= steps; ++k) {
+      const auto tr = prop.propagate(x, sim.imu(k * dt), dt);
+      P = tr.Phi * P * tr.Phi.transpose() + tr.Q_d;
+    }
+    const ImuState truth = sim.truth(steps * dt);
+    nees_sum += ekf_vio::sim::nees(ekf_vio::sim::errorState(x, truth), P, 0, 15);
+  }
+  const double anees = nees_sum / runs;
+  RecordProperty("anees", std::to_string(anees));
+  EXPECT_GT(anees, 13.1);
+  EXPECT_LT(anees, 17.1);
+}

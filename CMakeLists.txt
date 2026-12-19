@@ -57,6 +57,7 @@ find_package(yaml-cpp REQUIRED)
 add_library(ekf_vio_core
     src/ekf.cpp
     src/ekf_rk4.cpp
+    src/imu_propagator.cpp
     src/stereo_tracker.cpp
     src/stereo_vo.cpp
     src/stereo_rectifier.cpp
@@ -164,6 +165,19 @@ if(BUILD_TESTING)
   target_link_libraries(ekf_test ekf_vio_core)
   target_compile_options(ekf_test PRIVATE ${EKF_VIO_WARN_FLAGS})
   set_target_properties(ekf_test PROPERTIES CXX_CLANG_TIDY "clang-tidy;--warnings-as-errors=*")
+
+  ament_add_gtest(imu_propagator_test test/imu_propagator_test.cpp)
+  target_include_directories(imu_propagator_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test)
+  target_link_libraries(imu_propagator_test ekf_vio_core)
+  target_compile_options(imu_propagator_test PRIVATE ${EKF_VIO_WARN_FLAGS})
+  set_target_properties(imu_propagator_test PROPERTIES CXX_CLANG_TIDY "clang-tidy;--warnings-as-errors=*")
+
+  # Monte Carlo NEES tool on the synthetic simulator (not a test; run by hand)
+  add_executable(sim_nees test/sim/sim_nees_main.cpp)
+  target_include_directories(sim_nees PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test/sim)
+  target_link_libraries(sim_nees PRIVATE ekf_vio_core)
+  target_compile_options(sim_nees PRIVATE ${EKF_VIO_WARN_FLAGS})
+  set_target_properties(sim_nees PROPERTIES CXX_CLANG_TIDY "clang-tidy;--warnings-as-errors=*")
 
   ament_add_gtest(euroc_reader_test test/euroc_reader_test.cpp)
   target_link_libraries(euroc_reader_test ekf_vio_core)

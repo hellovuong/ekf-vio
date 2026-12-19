@@ -1,0 +1,10 @@
+{
+  "_comment": "Consistency baseline on the synthetic simulator: build/sim_nees 50 30 (50 Monte Carlo runs x 30 s, sigma_pixel = 1 px). A consistent filter has ANEES pos ~ 3, ori ~ 3, yaw ~ 1 (95% band for 50 runs: d=3 -> [2.36, 3.72], d=1 -> [0.65, 1.43]).",
+  "EKFRk4": {
+    "commit_note": "phase 0 baseline, before the Schmidt-MSCKF rewrite",
+    "anees_time_avg": { "pos": 1637967.14, "ori": 228409.85, "yaw": 224932.58 },
+    "anees_final":    { "pos": 2763564.03, "ori": 718215.22, "yaw": 707656.44 },
+    "rmse_final":     { "pos_m": 1.508, "ori_deg": 8.246 },
+    "anees_at_first_update": { "t_s": 0.10, "pos": 86.1, "ori": 118.0, "yaw": 39.3 }
+  }
+}

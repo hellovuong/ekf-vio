@@ -15,152 +15,21 @@ namespace ekf_vio {
 using namespace math;
 
 // ---------------------------------------------------------------------------
-EKFRk4::EKFRk4(StereoCamera cam, const NoiseParams& noise) : cam_(std::move(cam)), noise_(noise) {
-  // Same precomputed GQG^T as EKF — rotation-invariant, computed once.
-  gqgt_.setZero();
-  gqgt_.block<3, 3>(3, 3) = Eigen::Matrix3d::Identity() * (noise_.sigma_accel * noise_.sigma_accel);
-  gqgt_.block<3, 3>(6, 6) = Eigen::Matrix3d::Identity() * (noise_.sigma_gyro * noise_.sigma_gyro);
-  gqgt_.block<3, 3>(9, 9) =
-      Eigen::Matrix3d::Identity() * (noise_.sigma_gyro_bias * noise_.sigma_gyro_bias);
-  gqgt_.block<3, 3>(12, 12) =
-      Eigen::Matrix3d::Identity() * (noise_.sigma_accel_bias * noise_.sigma_accel_bias);
-}
+EKFRk4::EKFRk4(StereoCamera cam, const NoiseParams& noise)
+    : cam_(std::move(cam)),
+      noise_(noise),
+      propagator_(ImuPropagator::NoiseParams{.sigma_gyro = noise.sigma_gyro,
+                                             .sigma_accel = noise.sigma_accel,
+                                             .sigma_gyro_bias = noise.sigma_gyro_bias,
+                                             .sigma_accel_bias = noise.sigma_accel_bias}) {}
 
 // ---------------------------------------------------------------------------
-// PREDICT — full RK4 on (state, Φ, Q_d) with IMU midpoint interpolation
+// PREDICT — RK4 mechanisation + (Φ, Q_d) from ImuPropagator
 // ---------------------------------------------------------------------------
 void EKFRk4::predict(const ImuData& imu, double dt) {
-  // ── Invalidate stale buffered IMU ───────────────────────────────────────
-  // Callers (euroc_runner, ROS node) skip predict() when dt<=0 or dt>0.5 but
-  // still advance their clock.  Without this check the next successful step
-  // would midpoint-interpolate against a sample from before the gap, injecting
-  // a large erroneous ω/a over a small dt and corrupting the pose.
-  if (has_prev_imu_) {
-    const double span = imu.timestamp - prev_imu_.timestamp;
-    if (span <= 0.0 || std::abs(span - dt) > 1e-3) {
-      has_prev_imu_ = false;
-    }
-  }
-
-  // ── Bias-corrected start / end / midpoint IMU readings ──────────────────
-  // On the first call (or after a gap) prev_imu_ is unset; fall back to ZOH.
-  const Eigen::Vector3d omega_start = (has_prev_imu_ ? prev_imu_.gyro : imu.gyro) - state_.b_g;
-  const Eigen::Vector3d a_start = (has_prev_imu_ ? prev_imu_.accel : imu.accel) - state_.b_a;
-  const Eigen::Vector3d omega_end = imu.gyro - state_.b_g;
-  const Eigen::Vector3d a_end = imu.accel - state_.b_a;
-  const Eigen::Vector3d omega_mid = 0.5 * (omega_start + omega_end);
-  const Eigen::Vector3d a_mid = 0.5 * (a_start + a_end);
-
-  // ── Initial state ────────────────────────────────────────────────────────
-  const PVQ pvq0{.p = state_.T_wb.translation(), .v = state_.v, .R = state_.T_wb.so3()};
-
-  // Exact midpoint and end rotations via SO3 exp (Lie group integration).
-  // Under linear ω(t) between the buffered start/end samples, ∫ω dt = ω_mid·dt,
-  // so R(t+dt) = R·Exp(ω_mid·dt).  Using ω_end here (ZOH on the end sample)
-  // would ignore the buffered start reading and double the yaw increment on a
-  // gyro ramp — inconsistent with the midpoint IMU model used for v̇ and with
-  // the maplab RK4 reference (stage omegas collapse to ω_mid).
-  const Sophus::SO3d R_mid = pvq0.R * Sophus::SO3d::exp(omega_mid * 0.5 * dt);
-  const Sophus::SO3d R_end = pvq0.R * Sophus::SO3d::exp(omega_mid * dt);
-
-  // ── RK4 initial conditions for matrix ODEs ───────────────────────────────
-  //   Φ(0) = I  →  Φ(dt) = state transition matrix for this step
-  //   P(0) = 0  →  P(dt) = discrete-time process noise Q_d for this step
-  const Eigen::Matrix<double, 15, 15> Phi0 = Eigen::Matrix<double, 15, 15>::Identity();
-  const Eigen::Matrix<double, 15, 15> P0 = Eigen::Matrix<double, 15, 15>::Zero();
-
-  // ── k1: start of interval ────────────────────────────────────────────────
-  const Deriv d1 = evalDeriv(omega_start, a_start, pvq0, Phi0, P0);
-
-  // ── k2: midpoint, first estimate ─────────────────────────────────────────
-  PVQ pvq2;
-  pvq2.p = pvq0.p + 0.5 * dt * d1.dp;
-  pvq2.v = pvq0.v + 0.5 * dt * d1.dv;
-  pvq2.R = R_mid;
-  const Deriv d2 =
-      evalDeriv(omega_mid, a_mid, pvq2, Phi0 + 0.5 * dt * d1.dPhi, P0 + 0.5 * dt * d1.dP);
-
-  // ── k3: midpoint, refined estimate ───────────────────────────────────────
-  PVQ pvq3;
-  pvq3.p = pvq0.p + 0.5 * dt * d2.dp;
-  pvq3.v = pvq0.v + 0.5 * dt * d2.dv;
-  pvq3.R = R_mid;  // same midpoint rotation for k3
-  const Deriv d3 =
-      evalDeriv(omega_mid, a_mid, pvq3, Phi0 + 0.5 * dt * d2.dPhi, P0 + 0.5 * dt * d2.dP);
-
-  // ── k4: end of interval ──────────────────────────────────────────────────
-  PVQ pvq4;
-  pvq4.p = pvq0.p + dt * d3.dp;
-  pvq4.v = pvq0.v + dt * d3.dv;
-  pvq4.R = R_end;
-  const Deriv d4 = evalDeriv(omega_end, a_end, pvq4, Phi0 + dt * d3.dPhi, P0 + dt * d3.dP);
-
-  // ── Weighted sum (RK4 formula) ────────────────────────────────────────────
-  constexpr double k1_6 = 1.0 / 6.0;
-  const Eigen::Matrix<double, 15, 15> dPhi_sum = d1.dPhi + 2.0 * d2.dPhi + 2.0 * d3.dPhi + d4.dPhi;
-  const Eigen::Matrix<double, 15, 15> dP_sum = d1.dP + 2.0 * d2.dP + 2.0 * d3.dP + d4.dP;
-
-  // ── Apply state update ────────────────────────────────────────────────────
-  state_.T_wb.translation() = pvq0.p + dt * k1_6 * (d1.dp + 2.0 * d2.dp + 2.0 * d3.dp + d4.dp);
-  state_.v = pvq0.v + dt * k1_6 * (d1.dv + 2.0 * d2.dv + 2.0 * d3.dv + d4.dv);
-  state_.T_wb.so3() = R_end;  // SO3::exp(omega_mid * dt) under linear ω(t)
-
-  // ── Apply covariance update ───────────────────────────────────────────────
-  //   Φ  = I + (dt/6) · ΣdΦ        (O(dt⁵) accurate)
-  //   Q_d =    (dt/6) · ΣdP        (O(dt⁵) accurate)
-  //   P_new = Φ · P_old · Φ^T + Q_d
-  const Eigen::Matrix<double, 15, 15> Phi = Phi0 + dt * k1_6 * dPhi_sum;
-  const Eigen::Matrix<double, 15, 15> Q_d = dt * k1_6 * dP_sum;
-
-  state_.P = Phi * state_.P * Phi.transpose() + Q_d;
+  const ImuPropagator::Transition tr = propagator_.propagate(state_, imu, dt);
+  state_.P = tr.Phi * state_.P * tr.Phi.transpose() + tr.Q_d;
   state_.P = 0.5 * (state_.P + state_.P.transpose());
-
-  // ── Buffer reading for next step's start-of-interval ────────────────────
-  prev_imu_ = imu;
-  has_prev_imu_ = true;
-}
-
-// ---------------------------------------------------------------------------
-// evalDeriv — one RK4 stage evaluation
-// ---------------------------------------------------------------------------
-EKFRk4::Deriv EKFRk4::evalDeriv(const Eigen::Vector3d& omega_c, const Eigen::Vector3d& a_c,
-                                const PVQ& pvq, const Eigen::Matrix<double, 15, 15>& Phi,
-                                const Eigen::Matrix<double, 15, 15>& P) const {
-  Deriv d;
-
-  // State derivatives
-  d.dp = pvq.v;
-  d.dv = pvq.R.matrix() * a_c + gravity();
-
-  // Continuous-time Jacobian F at this (omega, a, R)
-  Eigen::Matrix<double, 15, 15> F;
-  computeF(omega_c, a_c, pvq.R.matrix(), F);
-
-  // Matrix ODE derivatives
-  d.dPhi = F * Phi;
-  d.dP = F * P + P * F.transpose() + gqgt_;
-
-  return d;
-}
-
-// ---------------------------------------------------------------------------
-// computeF — continuous-time error-state Jacobian (15×15)
-//
-// State order: p(0:3), v(3:6), θ(6:9), b_g(9:12), b_a(12:15)
-//   ṗ  = v                 → F[0:3, 3:6]  = I
-//   v̇  = R·a + g           → F[3:6, 6:9]  = −R·[a]×
-//                            F[3:6,12:15] = −R
-//   θ̇  = ω                 → F[6:9, 6:9]  = −[ω]×
-//                            F[6:9, 9:12] = −I
-// ---------------------------------------------------------------------------
-void EKFRk4::computeF(const Eigen::Vector3d& omega_c, const Eigen::Vector3d& a_c,
-                      const Eigen::Matrix3d& R, Eigen::Matrix<double, 15, 15>& F) const {
-  F.setZero();
-  F.block<3, 3>(0, 3) = Eigen::Matrix3d::Identity();
-  F.block<3, 3>(3, 6) = -R * skew(a_c);
-  F.block<3, 3>(3, 12) = -R;
-  F.block<3, 3>(6, 6) = -skew(omega_c);
-  F.block<3, 3>(6, 9) = -Eigen::Matrix3d::Identity();
 }
 
 // ---------------------------------------------------------------------------

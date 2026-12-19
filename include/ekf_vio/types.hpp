@@ -23,15 +23,19 @@ namespace ekf_vio {
 constexpr int STATE_DIM = 16;  // full state
 constexpr int ERR_DIM = 15;    // error-state (covariance lives here)
 
-struct State {
+using Mat15 = Eigen::Matrix<double, ERR_DIM, ERR_DIM>;
+
+// Nominal IMU navigation state (no covariance)
+struct ImuState {
   Sophus::SE3d T_wb;                              // pose: world←body
   Eigen::Vector3d v = Eigen::Vector3d::Zero();    // velocity
   Eigen::Vector3d b_g = Eigen::Vector3d::Zero();  // gyro bias
   Eigen::Vector3d b_a = Eigen::Vector3d::Zero();  // accel bias
+};
 
+struct State : ImuState {
   // Covariance in error-state space (15×15)
-  Eigen::Matrix<double, ERR_DIM, ERR_DIM> P =
-      Eigen::Matrix<double, ERR_DIM, ERR_DIM>::Identity() * 1e-6;
+  Mat15 P = Mat15::Identity() * 1e-6;
 };
 
 // IMU measurement bundle

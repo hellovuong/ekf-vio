@@ -1,0 +1,70 @@
+// Copyright (c) 2026, Long Vuong
+// SPDX-License-Identifier: BSD-3-Clause
+
+#pragma once
+
+#include "ekf_vio/types.hpp"
+
+namespace ekf_vio {
+
+// ===========================================================================
+//  ImuPropagator — RK4 mechanisation of the IMU nominal state plus the
+//  error-state transition Φ and discrete process noise Q_d for one step.
+//
+//  The propagator owns no covariance.  It integrates (p, v, R) in place and
+//  returns (Φ, Q_d) so the estimator can apply them to whatever covariance
+//  layout it uses:
+//
+//    P_II ← Φ P_II Φᵀ + Q_d        (IMU block)
+//    P_IX ← Φ P_IX                 (cross-covariance with clones / landmarks)
+//
+//  Integration (unchanged from the former EKFRk4::predict):
+//    - RK4 on (p, v, Φ, Q_d) simultaneously
+//        ṗ = v,  v̇ = R a + g,  Φ̇ = F Φ (Φ(0)=I),  Q̇ = F Q + Q Fᵀ + GQGᵀ (Q(0)=0)
+//    - IMU readings linearly interpolated between the buffered previous
+//      sample and the current one; R ← R Exp(ω_mid dt) (exact for linear ω(t))
+//    - falls back to zero-order hold on the first step, or when the buffered
+//      sample does not bracket dt (e.g. after the caller skipped a gap)
+//
+//  Error-state order: [δp, δv, δθ, δb_g, δb_a], with R_true = R̂ Exp(δθ).
+//
+//  Reference: maplab imu_integrator (imu-integrator-inl.h)
+// ===========================================================================
+class ImuPropagator {
+ public:
+  struct NoiseParams {
+    double sigma_gyro = 1.6968e-4;        // rad/s/√Hz
+    double sigma_accel = 2.0000e-3;       // m/s²/√Hz
+    double sigma_gyro_bias = 1.9393e-5;   // rad/s²/√Hz
+    double sigma_accel_bias = 3.0000e-5;  // m/s³/√Hz
+  };
+
+  struct Transition {
+    Mat15 Phi;  // error-state transition over the step
+    Mat15 Q_d;  // discrete process noise accumulated over the step
+  };
+
+  explicit ImuPropagator(const NoiseParams& noise);
+
+  // Integrate the nominal state over dt [s] using the reading `imu` (taken at
+  // the end of the interval) and the buffered previous reading.  Biases are
+  // held constant.  Returns Φ and Q_d for the step.
+  Transition propagate(ImuState& x, const ImuData& imu, double dt);
+
+  // Forget the buffered previous reading (next step uses zero-order hold).
+  void reset() { has_prev_imu_ = false; }
+
+  // Continuous-time error-state Jacobian F (15×15) at rotation R.
+  static Mat15 computeF(const Eigen::Vector3d& omega_c, const Eigen::Vector3d& a_c,
+                        const Eigen::Matrix3d& R);
+
+  // GQGᵀ — constant because every G block is ±I or ±R and R Rᵀ = I.
+  [[nodiscard]] const Mat15& gqgt() const { return gqgt_; }
+
+ private:
+  Mat15 gqgt_;
+  ImuData prev_imu_{};
+  bool has_prev_imu_ = false;
+};
+
+}  // namespace ekf_vio
