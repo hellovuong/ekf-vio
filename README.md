@@ -192,7 +192,7 @@ u_r = fx · (X - b)/Z + cx
 v_r = v_l                       (epipolar aligned)
 ```
 
-**Residual:** `z = [u_l, v_l, u_r, v_r]ᵀ - h(x)`
+**Residual:** `z = [u_l, v_l, u_r]ᵀ - h(x)`  (`v_r` duplicates `v_l` under rectified matching)
 
 **Kalman Update (Joseph form for numerical stability):**
 ```
