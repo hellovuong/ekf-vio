@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "ekf_vio/ekf.hpp"
-#include "ekf_vio/ekf_rk4.hpp"
 
+#include "ekf_vio/ekf_rk4.hpp"
 #include "ekf_vio/math_utils.hpp"
 #include "ekf_vio/types.hpp"
 
@@ -473,6 +473,159 @@ TEST(EKFTest, EmptyFeaturesNoCrash) {
 }
 
 // ==========================================================================
+// Test: EKFRk4 falls back to ZOH when prev IMU does not bracket this step
+//
+// Production path (euroc_runner): predict() is skipped for dt<=0 or dt>0.5
+// while last_imu_time still advances.  Without invalidating the buffered
+// sample, the next successful step midpoint-interpolates a stale high-rate
+// reading over a tiny dt and corrupts velocity/pose.
+// ==========================================================================
+TEST(EKFRk4Test, StalePrevImuAfterGapFallsBackToZOH) {
+  const auto cam = makeCamera();
+  ekf_vio::EKFRk4::NoiseParams noise;
+  noise.sigma_gyro = 1.7e-4;
+  noise.sigma_accel = 2.0e-3;
+  noise.sigma_gyro_bias = 1.9e-5;
+  noise.sigma_accel_bias = 3.0e-5;
+  noise.sigma_pixel = 1.5;
+
+  ekf_vio::EKFRk4 ekf(cam, noise);
+  ekf.state().T_wb = Sophus::SE3d();
+  ekf.state().v = Eigen::Vector3d::Zero();
+  ekf.state().b_g = Eigen::Vector3d::Zero();
+  ekf.state().b_a = Eigen::Vector3d::Zero();
+
+  // Establish prev_imu_ with a huge specific-force reading (not gravity).
+  ekf_vio::ImuData imu_spike;
+  imu_spike.timestamp = 0.0;
+  imu_spike.gyro = Eigen::Vector3d::Zero();
+  imu_spike.accel = Eigen::Vector3d(100.0, 0.0, 9.81);
+  ekf.predict(imu_spike, 0.005);
+
+  // Reset kinematic state so the post-gap step is the only contributor.
+  ekf.state().T_wb = Sophus::SE3d();
+  ekf.state().v = Eigen::Vector3d::Zero();
+
+  // Simulate the runner skipping a long gap (dt>0.5) then resuming with a
+  // quiet IMU over a normal 5 ms step.  Timestamp span (1.0s) disagrees with
+  // dt (0.005s) — stale buffer must be ignored.
+  ekf_vio::ImuData imu_quiet;
+  imu_quiet.timestamp = 1.0;
+  imu_quiet.gyro = Eigen::Vector3d::Zero();
+  imu_quiet.accel = Eigen::Vector3d(0.0, 0.0, 9.81);
+  ekf.predict(imu_quiet, 0.005);
+
+  // With ZOH fallback: a=(0,0,9.81) cancels gravity → |v| ≈ 0.
+  // With the bug: a_mid ≈ (50, 0, 9.81) → |v_x| ≈ 50*0.005 = 0.25 m/s.
+  EXPECT_NEAR(ekf.state().v.x(), 0.0, 1e-6);
+  EXPECT_NEAR(ekf.state().v.norm(), 0.0, 1e-4);
+}
+
+// ==========================================================================
+// Test: EKFRk4 orientation uses midpoint gyro under linear ω(t)
+//
+// Production path (euroc_runner → EKFRk4::predict): consecutive IMU samples
+// bracket each step; ω_start comes from the buffered previous reading and
+// ω_end from the current one.  Under linear interpolation, ∫ω dt = ω_mid·dt.
+// Using Exp(ω_end·dt) for the state rotation ignores ω_start and doubles the
+// yaw increment on a pure gyro ramp (ω: 0 → 2 rad/s over dt).
+// ==========================================================================
+TEST(EKFRk4Test, OrientationUsesMidpointGyroOnRamp) {
+  const auto cam = makeCamera();
+  ekf_vio::EKFRk4::NoiseParams noise;
+  noise.sigma_gyro = 1.7e-4;
+  noise.sigma_accel = 2.0e-3;
+  noise.sigma_gyro_bias = 1.9e-5;
+  noise.sigma_accel_bias = 3.0e-5;
+  noise.sigma_pixel = 1.5;
+
+  ekf_vio::EKFRk4 ekf(cam, noise);
+  ekf.state().T_wb = Sophus::SE3d();
+  ekf.state().v = Eigen::Vector3d::Zero();
+  ekf.state().b_g = Eigen::Vector3d::Zero();
+  ekf.state().b_a = Eigen::Vector3d::Zero();
+
+  // Establish prev_imu_ with zero gyro.
+  ekf_vio::ImuData imu_start;
+  imu_start.timestamp = 0.0;
+  imu_start.gyro = Eigen::Vector3d::Zero();
+  imu_start.accel = Eigen::Vector3d(0.0, 0.0, 9.81);
+  ekf.predict(imu_start, 0.005);
+
+  // Reset pose so only the next step contributes to orientation.
+  ekf.state().T_wb = Sophus::SE3d();
+  ekf.state().v = Eigen::Vector3d::Zero();
+
+  constexpr double dt = 0.005;
+  constexpr double omega_z_end = 2.0;  // rad/s
+  ekf_vio::ImuData imu_end;
+  imu_end.timestamp = dt;
+  imu_end.gyro = Eigen::Vector3d(0.0, 0.0, omega_z_end);
+  imu_end.accel = Eigen::Vector3d(0.0, 0.0, 9.81);
+  ekf.predict(imu_end, dt);
+
+  // ω_mid = 1.0 → expected yaw = 0.005 rad.  Bug (ω_end) → 0.01 rad.
+  const double expected_yaw = 0.5 * omega_z_end * dt;
+  const Eigen::Matrix3d R = ekf.state().T_wb.rotationMatrix();
+  const double yaw = std::atan2(R(1, 0), R(0, 0));
+  EXPECT_NEAR(yaw, expected_yaw, 1e-9);
+}
+
+// ==========================================================================
+// Test: sequential update recomputes innovations (no frozen-residual overshoot)
+//
+// With many consistent features and a pure position prior error, freezing the
+// prior innovations and applying them sequentially with shrinking P overshoots
+// the true pose (often by several×).  Recomputing r and H each step must pull
+// the state toward truth without large overshoot past the origin.
+// ==========================================================================
+TEST(EKFTest, SequentialUpdateDoesNotOvershootWithManyFeatures) {
+  const auto cam = makeCamera();
+  ekf_vio::EKF ekf(cam, defaultNoise());
+  ekf.state().T_wb = Sophus::SE3d();
+  ekf.state().v = Eigen::Vector3d::Zero();
+  ekf.state().P = Eigen::Matrix<double, 15, 15>::Identity() * 1e-2;
+
+  auto features = makeSyntheticFeatures(cam, 120);
+  ASSERT_GT(features.size(), 60u);
+
+  ekf.update(features);  // initialise landmarks at identity
+
+  constexpr double kErrorM = 0.10;
+  ekf.state().T_wb.translation() = Eigen::Vector3d(kErrorM, 0.0, 0.0);
+  ekf.state().P = Eigen::Matrix<double, 15, 15>::Identity() * 1e-2;
+
+  ekf.update(features);  // correct toward identity
+
+  const double x = ekf.state().T_wb.translation().x();
+  EXPECT_NEAR(x, 0.0, 0.04) << "should correct most of the " << kErrorM << "m error";
+  EXPECT_GT(x, -0.03) << "frozen-residual sequential update overshoots past truth";
+}
+
+TEST(EKFRk4Test, SequentialUpdateDoesNotOvershootWithManyFeatures) {
+  const auto cam = makeCamera();
+  ekf_vio::EKFRk4 ekf(cam, defaultNoiseRk4());
+  ekf.state().T_wb = Sophus::SE3d();
+  ekf.state().v = Eigen::Vector3d::Zero();
+  ekf.state().P = Eigen::Matrix<double, 15, 15>::Identity() * 1e-2;
+
+  auto features = makeSyntheticFeatures(cam, 120);
+  ASSERT_GT(features.size(), 60u);
+
+  ekf.update(features);
+
+  constexpr double kErrorM = 0.10;
+  ekf.state().T_wb.translation() = Eigen::Vector3d(kErrorM, 0.0, 0.0);
+  ekf.state().P = Eigen::Matrix<double, 15, 15>::Identity() * 1e-2;
+
+  ekf.update(features);
+
+  const double x = ekf.state().T_wb.translation().x();
+  EXPECT_NEAR(x, 0.0, 0.04);
+  EXPECT_GT(x, -0.03);
+}
+
+// ==========================================================================
 // Test: gated-out measurements must not overwrite landmark world positions.
 //
 // Trigger: one inlier keeps the update path alive while a second known track
@@ -560,13 +713,14 @@ TEST(EKFTest, PrunesLandmarksWhenAllFeaturesAreNew) {
   // Repeated all-new-ID frames: inserts keep happening, but aged seeds must
   // be pruned even though M==0 causes an early return from the update body.
   for (int frame = 0; frame < 6; ++frame) {
-    auto fresh = makeSyntheticFeatures(cam, 40, /*base_id=*/1000 + frame * 100, /*seed=*/100u + frame);
+    auto fresh =
+        makeSyntheticFeatures(cam, 40, /*base_id=*/1000 + frame * 100, /*seed=*/100u + frame);
     ekf.update(fresh);
   }
 
-  // Seeded landmarks (age > max_age) must be gone; map stays bounded by the
-  // recent all-new inserts only (≤ 6 frames × ~40 features).
-  EXPECT_LT(ekf.landmarkCount(), seeded + 6u * 40u);
+  // Seeded landmarks (age > max_age) must be gone.  Only frames with age
+  // 0..max_age survive, so the map holds at most (max_age + 1) × 40 landmarks.
+  EXPECT_LE(ekf.landmarkCount(), 3u * 40u);
   Eigen::Vector3d unused;
   EXPECT_FALSE(ekf.landmarkWorld(seed.front().id, unused));
 }

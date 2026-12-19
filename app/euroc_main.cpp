@@ -144,6 +144,7 @@ int main(int argc, char** argv) {
 
   bool initialized = false;
   double last_imu_time = 0.0;
+  ImuData last_imu{};
   int stereo_count = 0;
 
   // ── Per-stage timing accumulators (microseconds) ─────────────────────────
@@ -290,6 +291,7 @@ int main(int argc, char** argv) {
   // ── Replay ───────────────────────────────────────────────────────────────
   reader.replay(
       [&](const ImuData& imu) {
+        last_imu = imu;
         if (!initialized) {
           last_imu_time = imu.timestamp;
           return;
@@ -309,12 +311,20 @@ int main(int argc, char** argv) {
         // ── Initialisation ───────────────────────────────────────────────
         if (!initialized) {
           GroundTruth gt;
-          if (reader.closestGroundTruth(stereo.timestamp, gt)) {
+          // EuRoC GT often starts 1–2 s after the cameras.  Adopting the first
+          // GT pose at an earlier stereo timestamp silently initialises at the
+          // wrong time.  Wait until a GT sample lies within 50 ms.
+          constexpr double kGtInitMaxDt = 0.05;
+          if (reader.closestGroundTruth(stereo.timestamp, gt, kGtInitMaxDt)) {
             ekf.state().T_wb = Sophus::SE3d(Sophus::SO3d(gt.q), gt.p);
             ekf.state().v = gt.v;
             ekf.state().b_g = gt.b_g;
             ekf.state().b_a = gt.b_a;
-            log->info("Using ground truth at t={:.6f}s", stereo.timestamp);
+            log->info("Using ground truth at t={:.6f}s (gt_t={:.6f}s)", stereo.timestamp,
+                      gt.timestamp);
+          } else if (!reader.groundTruth().empty()) {
+            // GT exists but not yet overlapping — keep waiting.
+            return;
           } else {
             ekf.state().T_wb = Sophus::SE3d();
             ekf.state().v = Eigen::Vector3d::Zero();
@@ -342,6 +352,19 @@ int main(int argc, char** argv) {
 
         const auto features = tracker.track(rect_left, rect_right);
         const auto t2 = Clock::now();
+
+        // Propagate from the last IMU sample to the image timestamp, holding the
+        // last reading (ZOH).  Images fall between IMU samples, so without this the
+        // update compares pixels taken at t_img with a pose that is on average half
+        // an IMU period old: an attitude error of |ω|·(t_img − t_imu).
+        // last_imu.timestamp is 0 until the first IMU sample arrives.
+        const double dt_img = stereo.timestamp - last_imu_time;
+        if (last_imu.timestamp > 0.0 && dt_img > 0.0 && dt_img <= 0.5) {
+          ImuData imu_at_image = last_imu;
+          imu_at_image.timestamp = stereo.timestamp;
+          ekf.predict(imu_at_image, dt_img);
+          last_imu_time = stereo.timestamp;
+        }
 
         if (!features.empty()) ekf.update(features);
         const auto t3 = Clock::now();
@@ -426,6 +449,10 @@ int main(int argc, char** argv) {
 
   const State& s = ekf.state();
   const auto& p_final = s.T_wb.translation();
+  if (!initialized) {
+    log->error("Never initialised: no ground-truth sample within 50 ms of any stereo frame");
+    return 1;
+  }
   log->info("=== Done ===");
   log->info("Processed {} stereo frames, {} IMU samples", stereo_count, reader.numImu());
   log->info("Final pos: ({:.3f}, {:.3f}, {:.3f})", p_final.x(), p_final.y(), p_final.z());

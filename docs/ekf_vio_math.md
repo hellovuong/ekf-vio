@@ -220,8 +220,16 @@ Exact intermediate rotations are pre-computed via SO(3) exponential (no linearis
 
 ```
 R_mid = R₀ · Exp(ω_mid · ½·dt)
-R_end = R₀ · Exp(ω_end · dt)
+R_end = R₀ · Exp(ω_mid · dt)
 ```
+
+Under linear ω(t), `∫₀^dt ω dt = ½·(ω_start + ω_end)·dt = ω_mid·dt`, so the full step uses the
+midpoint rate.  The neglected Magnus commutator term is `(dt²/12)·[ω_start × ω_end]`, i.e. O(dt³).
+
+**Image-time propagation.**  Images fall between IMU samples.  Before each visual update the runner
+propagates once more from the last IMU sample to the image timestamp, holding that sample (ZOH).
+Skipping this leaves an attitude error of `|ω|·(t_img − t_imu)` in the innovation, with
+`t_img − t_imu` uniform in `[0, dt_imu)`, so `½·dt_imu` on average.
 
 ### 4.2 RK4 Stage Evaluation
 
@@ -384,27 +392,31 @@ Y = (v_l − cy)·Z / fy
 
 ### 9.1 Observation model
 
-Each tracked landmark with world position `p_w` produces a 4D measurement:
+Each tracked landmark with world position `p_w` produces a 3D measurement:
 
 ```
-z_i = [u_l, v_l, u_r, v_r]ᵀ              (observed stereo pixels)
+z_i = [u_l, v_l, u_r]ᵀ                   (observed stereo pixels)
 ẑ_i = π(T_cam_imu · T_wb⁻¹ · p_w)        (predicted stereo pixels)
 
-r_i = z_i − ẑ_i ∈ ℝ⁴                    (innovation / residual)
+r_i = z_i − ẑ_i ∈ ℝ³                    (innovation / residual)
 ```
 
-### 9.2 Measurement Jacobian H_i (4×15)
+`v_r` is left out: ZNCC matching searches along the row `v_l`, so `v_r = v_l` exactly and carries no
+new information.  Using it as an independent row would count `v_l` twice, i.e. halve its variance to
+`σ²/2` and make the filter over-confident.  LK stereo does measure `v_r`; dropping it there is
+conservative.
+
+### 9.2 Measurement Jacobian H_i (3×15)
 
 By the chain rule: `∂z/∂δx = (∂π/∂p_c) · (∂p_c/∂δx)`
 
-**Projection Jacobians** `∂π/∂p_c` (2×3 each):
+**Projection Jacobians** `∂π/∂p_c` (2×3 left, 1×3 right):
 
 ```
 J_l = [ fx/z    0    −fx·x/z² ]    (left camera)
       [  0     fy/z  −fy·y/z² ]
 
-J_r = [ fx/z    0    −fx·(x−b)/z² ]   (right camera; only x-column differs)
-      [  0     fy/z  −fy·y/z²     ]
+J_ur = [ fx/z   0    −fx·(x−b)/z² ]   (right camera, u row only)
 ```
 
 **Pose-to-point Jacobians** `∂p_c/∂δx`:
@@ -428,11 +440,11 @@ p_c = R_ci·(R_wb·Exp(δθ))ᵀ·(p_w − t_wb)
 
 Therefore `∂p_c/∂δθ = R_ci·[p_imu]×`.
 
-**Full H_i (4×15)** — non-zero only at position (cols 0:3) and orientation (cols 6:9):
+**Full H_i (3×15)** — non-zero only at position (cols 0:3) and orientation (cols 6:9):
 
 ```
-H_i = [ J_l·(∂p_c/∂δp)   0   J_l·(∂p_c/∂δθ)   0   0 ]   ← left  rows 0:2
-      [ J_r·(∂p_c/∂δp)   0   J_r·(∂p_c/∂δθ)   0   0 ]   ← right rows 2:4
+H_i = [ J_l ·(∂p_c/∂δp)   0   J_l ·(∂p_c/∂δθ)   0   0 ]   ← left    rows 0:2
+      [ J_ur·(∂p_c/∂δp)   0   J_ur·(∂p_c/∂δθ)   0   0 ]   ← right u row  2
 ```
 
 ### 9.3 Outlier Gating (three stages)
@@ -455,9 +467,9 @@ chi-squared test. This hard gate catches them unconditionally first.
 
 **Gate 3 — Mahalanobis distance:**
 ```
-S_i  = H_i · P · H_iᵀ + R_i      (4×4 innovation covariance)
-d²   = r_iᵀ · S_i⁻¹ · r_i        (chi-squared distributed with 4 DOF)
-Accept if d² < χ²(4, 0.99) = 9.488
+S_i  = H_i · P · H_iᵀ + R_i      (3×3 innovation covariance)
+d²   = r_iᵀ · S_i⁻¹ · r_i        (chi-squared distributed with 3 DOF)
+Accept if d² < χ²(3, 0.95) = 7.815
 ```
 
 ### 9.4 Sequential Kalman Update
@@ -466,18 +478,32 @@ Measurements are fused **one at a time**, not batched. For N = 200 features:
 
 | Approach | Matrix size | Cost |
 |----------|-------------|------|
-| Batch | 4N × 4N inversion | O((4N)³) ≈ 512M FLOP |
-| Sequential | 4×4 Cholesky × N | O(N·15²) ≈ 2M FLOP |
+| Batch | 3N × 3N inversion | O((3N)³) ≈ 216M FLOP |
+| Sequential | 3×3 Cholesky × N | O(N·15²) ≈ 2M FLOP |
 
-**Critical:** state and P must be updated after **each** measurement, not accumulated.
-If corrections are deferred, P shrinks after the first step but later residuals were
-computed at the prior — early features dominate and later measurements are ignored.
+**Critical:** the innovation must be recomputed at the current state before **each** measurement.
+Sequential fusion equals the batch update only with
+
+```
+r_k = z_k − h(x_{k−1})  ≈  (z_k − h(x_0)) − H_k · Σ_{j<k} dx_j
+```
+
+Reusing the prior innovation `z_k − h(x_0)` applies the same error again for every feature.  For N
+identical scalar measurements (H = 1, prior variance P, noise R) the gains are `P/(R + kP)`, so the
+total correction is
+
+```
+r · Σ_{k=1..N} P/(R + k·P)  ~  r · ln(1 + N·P/R)      (unbounded in N: overshoots)
+```
+
+whereas the correct one is `r · N·P/(R + N·P) < r`.
 
 **Per-measurement step:**
 
 ```
-S_k  = H_k · P · H_kᵀ + R              (4×4 innovation covariance)
-K_k  = P · H_kᵀ · S_k⁻¹               (15×4 Kalman gain)
+r_k  = z_k − h(x), H_k = ∂h/∂δx        (re-evaluated at the current state)
+S_k  = H_k · P · H_kᵀ + R              (3×3 innovation covariance)
+K_k  = P · H_kᵀ · S_k⁻¹               (15×3 Kalman gain)
 dx_k = K_k · r_k                        (15×1 state correction)
 ```
 
@@ -504,7 +530,7 @@ term compensates for round-off in `(I−KH)`.
 ### 9.5 Measurement Noise
 
 ```
-R_i = σ_pixel² · I₄    (isotropic, same noise for all 4 pixel observations)
+R_i = σ_pixel² · I₃    (isotropic, same noise for all 3 pixel observations)
 ```
 
 Typical value: `σ_pixel = 1.5 px`.
