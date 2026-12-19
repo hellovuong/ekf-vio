@@ -52,7 +52,4 @@ class StereoRectifier {
 /// Use this for VIO (needs cam↔IMU extrinsic).
 StereoCamera makeStereoCamera(const StereoRectifier& rect, const CameraConfig& ccfg);
 
-/// Build StereoCamera with identity T_cam_imu (VO-only mode, no IMU).
-StereoCamera makeStereoCamera(const StereoRectifier& rect);
-
 }  // namespace ekf_vio

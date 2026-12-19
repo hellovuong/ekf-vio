@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased: remove stereo VO
+
+- Removed the standalone keyframe stereo VO tool: `StereoVO`
+  (`stereo_vo.{hpp,cpp}`), `euroc_vo_runner` (`app/euroc_vo_main.cpp`), its tests,
+  `scripts/compare_vo_vio.py`, the `vo:` config section (`VoConfig`, `toVoParams`)
+  and the VO-only `makeStereoCamera(rect)` overload. It was never fused into the
+  estimator; `euroc_runner` (Schmidt-MSCKF) is the only pipeline. Existing configs
+  that still have a `vo:` section keep loading, because the loader ignores it.
+
 ## Unreleased: drop ROS, Conan + native macOS, Rerun by default
 
 - **No ROS dependency.** Removed the untested ROS 2 node (`app/vio_node.cpp`,

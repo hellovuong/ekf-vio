@@ -74,7 +74,6 @@ add_library(ekf_vio_core
     src/msckf_math.cpp
     src/schmidt_msckf.cpp
     src/stereo_tracker.cpp
-    src/stereo_vo.cpp
     src/stereo_rectifier.cpp
     src/euroc_reader.cpp
 )
@@ -94,7 +93,7 @@ target_link_libraries(ekf_vio_core PUBLIC
 ekf_vio_target_defaults(ekf_vio_core)
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Executables: euroc_runner (EKF-VIO) and euroc_vo_runner (stereo VO only)
+# Executable: euroc_runner (Schmidt-MSCKF VIO)
 # ──────────────────────────────────────────────────────────────────────────────
 add_executable(euroc_runner app/euroc_main.cpp)
 target_link_libraries(euroc_runner PRIVATE ekf_vio_core)
@@ -104,9 +103,6 @@ else()
   ekf_vio_target_defaults(euroc_runner)
 endif()
 
-add_executable(euroc_vo_runner app/euroc_vo_main.cpp)
-target_link_libraries(euroc_vo_runner PRIVATE ekf_vio_core)
-ekf_vio_target_defaults(euroc_vo_runner)
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Rerun visualization (default ON)
@@ -138,7 +134,7 @@ endif()
 # Install
 # ──────────────────────────────────────────────────────────────────────────────
 include(GNUInstallDirs)
-install(TARGETS ekf_vio_core euroc_runner euroc_vo_runner
+install(TARGETS ekf_vio_core euroc_runner
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
@@ -163,7 +159,6 @@ if(BUILD_TESTING)
   endfunction()
 
   ekf_vio_add_gtest(stereo_tracker_test)
-  ekf_vio_add_gtest(stereo_vo_test)
   ekf_vio_add_gtest(euroc_reader_test)
 
   # Includes a Monte Carlo simulator run: allow for Debug + coverage builds

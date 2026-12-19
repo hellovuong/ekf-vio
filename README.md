@@ -15,7 +15,6 @@
   - [Predict Step — RK4 IMU Integration](#predict-step--rk4-imu-integration)
   - [Update Step — MSCKF](#update-step-msckf-stereo-reprojection)
 - [Feature Tracker](#feature-tracker)
-- [Stereo Visual Odometry](#stereo-visual-odometry)
 - [File Layout](#file-layout)
 - [Dependencies](#dependencies)
 - [Building](#building)
@@ -55,15 +54,16 @@ evaluation tools for the [EuRoC MAV dataset](https://projects.asl.ethz.ch/datase
 ## Architecture
 
 ```
-/imu/data  ──► [IMU PREDICT]  @ ~200 Hz
-                     │
-/cam/left  ──► [StereoRectifier] ──► [StereoTracker] ──► triangulated features
-/cam/right          │                       │
-                    │              ┌────────┴──────────┐
-                    ▼              ▼                    ▼
-              [MSCKF UPDATE]  [StereoVO]         /vio/odometry
-              (sliding window,  (keyframe PnP /
-               nullspace proj.)  3D-3D alignment)
+IMU      ──► [IMU PREDICT]  @ ~200 Hz
+                   │
+stereo   ──► [StereoRectifier] ──► [StereoTracker] ──► tracked + triangulated features
+images             │                                         │
+                   ▼                                         ▼
+             [MSCKF UPDATE] ◄────────────────────────────────┘
+             (sliding window, nullspace projection)
+                   │
+                   ▼
+             pose → euroc_traj.csv, Rerun
 ```
 
 ---
@@ -197,19 +197,6 @@ The `StereoTracker` uses:
 
 ---
 
-## Stereo Visual Odometry
-
-The `StereoVO` module provides a standalone keyframe-based pipeline:
-1. Match tracked features against keyframe landmarks by persistent ID
-2. Estimate motion via **3D-3D SVD alignment** (Horn's method) with RANSAC
-3. Motion sanity check (reject implausible translation/rotation jumps)
-4. Keyframe management (spawn new keyframe when tracking ratio drops; keep the old one through a
-   single rejected motion, restart from the current frame if rejection persists)
-
-StereoVO is a separate VO-only tool (`euroc_vo_main`); it is not fused into the estimator.
-
----
-
 ## File Layout
 
 ```
@@ -221,7 +208,6 @@ ekf-vio/
 │   ├── msckf_math.hpp         # Stereo projection, triangulation, nullspace projection
 │   ├── schmidt_msckf.hpp      # SchmidtMsckf estimator (clones, update, marginalisation)
 │   ├── stereo_tracker.hpp     # LK tracking, triangulation, RANSAC
-│   ├── stereo_vo.hpp          # Keyframe-based stereo VO
 │   ├── stereo_rectifier.hpp   # Stereo rectification from calibration config
 │   ├── euroc_reader.hpp       # EuRoC MAV dataset reader
 │   ├── config.hpp             # YAML config loader (camera, IMU, tracker, VO, estimator)
@@ -231,18 +217,15 @@ ekf-vio/
 │   ├── msckf_math.cpp
 │   ├── schmidt_msckf.cpp
 │   ├── stereo_tracker.cpp     # LK tracking, triangulation, RANSAC
-│   ├── stereo_vo.cpp          # Keyframe VO (PnP / 3D-3D alignment)
 │   ├── stereo_rectifier.cpp   # OpenCV stereo rectification
 │   └── euroc_reader.cpp       # CSV parsing + timeline merge
 ├── app/
-│   ├── euroc_main.cpp         # EuRoC runner (MSCKF VIO, Rerun visualization)
-│   └── euroc_vo_main.cpp      # Standalone EuRoC runner (VO-only)
+│   └── euroc_main.cpp         # EuRoC runner (MSCKF VIO, Rerun visualization)
 ├── test/
 │   ├── imu_propagator_test.cpp
 │   ├── schmidt_msckf_test.cpp # Jacobians, triangulation, MSCKF≡SLAM+marginalise, simulator NEES
 │   ├── sim/                   # Synthetic stereo-VIO simulator + sim_nees tool
 │   ├── stereo_tracker_test.cpp
-│   ├── stereo_vo_test.cpp
 │   └── regression/
 │       └── baselines.json     # RPE regression thresholds per sequence
 ├── config/
@@ -254,7 +237,6 @@ ekf-vio/
 │   ├── check_regression.py    # RPE regression gate (used by CI)
 │   ├── download_testdata.sh   # Download EuRoC sequences for regression CI
 │   ├── prepare_tumvi.py       # Convert TUM-VI (fisheye) to euroc_runner input
-│   ├── compare_vo_vio.py      # Compare VO vs VIO trajectories
 │   └── vio_observer.py        # Live CPU/RSS monitor for a running VIO process
 ├── docs/
 │   ├── ekf_vio_math.md        # Complete mathematical reference
@@ -312,7 +294,7 @@ cmake --build --preset conan-release -j
 ctest --preset conan-release --output-on-failure
 ```
 
-Binaries land in `build/Release/` (`euroc_runner`, `euroc_vo_runner`, tests).
+Binaries land in `build/Release/` (`euroc_runner`, `sim_nees`, tests).
 
 Options (pass to `conan install` as `-o "&:<option>=<value>"`):
 
@@ -362,12 +344,9 @@ docker build --target release -t ekf-vio:release .
 ```bash
 # MSCKF VIO (IMU + stereo), headless
 ./build/Release/euroc_runner /path/to/MH_01_easy config/euroc.yaml
-
-# VO-only (stereo, no IMU)
-./build/Release/euroc_vo_runner /path/to/MH_01_easy config/euroc.yaml
 ```
 
-Both runners output `euroc_traj.csv` for evaluation.
+The runner writes `euroc_traj.csv` for evaluation.
 
 ### TUM-VI room sequences
 
@@ -443,9 +422,6 @@ python3 scripts/check_regression.py \
     --metrics results/V1_01_easy/metrics.csv \
     --baselines test/regression/baselines.json \
     --sequence V1_01_easy
-
-# Compare VO vs VIO
-python3 scripts/compare_vo_vio.py vo_traj.csv vio_traj.csv gt_data.csv
 ```
 
 ---
