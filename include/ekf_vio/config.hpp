@@ -11,7 +11,6 @@
 
 #include "ekf_vio/schmidt_msckf.hpp"
 #include "ekf_vio/stereo_tracker.hpp"
-#include "ekf_vio/stereo_vo.hpp"
 
 #include <Eigen/Dense>
 #include <yaml-cpp/yaml.h>
@@ -64,15 +63,6 @@ struct TrackerConfig {
   double epipolar_thresh_px = 3.0;
 };
 
-struct VoConfig {
-  int min_pnp_points;
-  double pnp_reproj_thresh;
-  double kf_tracked_ratio;
-  int kf_min_tracked;
-  double max_translation_m;
-  double max_rotation_deg;
-};
-
 struct InitialCovarianceConfig {
   double position;
   double velocity;
@@ -86,7 +76,6 @@ struct Config {
   ImuConfig imu;
   EstimatorConfig estimator;
   TrackerConfig tracker;
-  VoConfig vo;
   InitialCovarianceConfig initial_covariance;
 };
 
@@ -158,15 +147,6 @@ inline Config loadConfig(const std::string& path) {
   if (tr["epipolar_thresh_px"])
     cfg.tracker.epipolar_thresh_px = tr["epipolar_thresh_px"].as<double>();
 
-  // VO
-  const auto& vo = root["vo"];
-  cfg.vo.min_pnp_points = vo["min_pnp_points"].as<int>();
-  cfg.vo.pnp_reproj_thresh = vo["pnp_reproj_thresh"].as<double>();
-  cfg.vo.kf_tracked_ratio = vo["kf_tracked_ratio"].as<double>();
-  cfg.vo.kf_min_tracked = vo["kf_min_tracked"].as<int>();
-  cfg.vo.max_translation_m = vo["max_translation_m"].as<double>();
-  cfg.vo.max_rotation_deg = vo["max_rotation_deg"].as<double>();
-
   // Initial covariance
   const auto& ic = root["initial_covariance"];
   cfg.initial_covariance.position = ic["position"].as<double>();
@@ -192,17 +172,6 @@ inline StereoTracker::Params toTrackerParams(const TrackerConfig& tc) {
   p.use_lk_stereo = tc.use_lk_stereo;
   p.ransac_thresh_px = tc.ransac_thresh_px;
   p.epipolar_thresh_px = tc.epipolar_thresh_px;
-  return p;
-}
-
-inline StereoVO::Params toVoParams(const VoConfig& vc) {
-  StereoVO::Params p;
-  p.min_pnp_points = vc.min_pnp_points;
-  p.pnp_reproj_thresh = vc.pnp_reproj_thresh;
-  p.kf_tracked_ratio = vc.kf_tracked_ratio;
-  p.kf_min_tracked = vc.kf_min_tracked;
-  p.max_translation_m = vc.max_translation_m;
-  p.max_rotation_deg = vc.max_rotation_deg;
   return p;
 }
 

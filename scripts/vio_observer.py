@@ -21,7 +21,6 @@ import time
 VIO_PROC_NAMES = [
     "vio_main",
     "euroc_runner",
-    "euroc_vo_runner",
 ]
 
 # ── ANSI helpers ─────────────────────────────────────────────────────────────
