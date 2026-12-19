@@ -325,7 +325,7 @@ only replaces the θ column, so both are unchanged.
 
 | Case | position | orientation | yaw | `s_g` NEES (z, at the end, expect 1) |
 |---|---|---|---|---|
-| 50 × 300 s, random scale, σ 0.5 % | 2.95 | 2.96 | 0.91 | 1.17 |
+| 50 × 300 s, no scale error, initial estimate off by 0.5 % (1σ) | 2.95 | 2.96 | 0.91 | 1.17 |
 | 50 × 300 s, 0.14 % on z | 2.98 | 2.90 | 0.86 | 1.21 |
 | 20 × 100 s, 0.14 % on z, yaw rate changes sign: without `s_g` | 4.53 | 5.28 | 1.79 | – |
 | the same, with `s_g` | 3.15 | 3.05 | 1.00 | 1.24 |
