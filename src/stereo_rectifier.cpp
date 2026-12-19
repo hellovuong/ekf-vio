@@ -88,15 +88,4 @@ StereoCamera makeStereoCamera(const StereoRectifier& rect, const CameraConfig& c
   return cam;
 }
 
-StereoCamera makeStereoCamera(const StereoRectifier& rect) {
-  StereoCamera cam;
-  cam.fx = rect.fx();
-  cam.fy = rect.fy();
-  cam.cx = rect.cx();
-  cam.cy = rect.cy();
-  cam.baseline = rect.baseline();
-  cam.T_cam_imu = Sophus::SE3d();
-  return cam;
-}
-
 }  // namespace ekf_vio
