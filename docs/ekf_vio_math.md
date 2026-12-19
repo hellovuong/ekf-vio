@@ -456,7 +456,7 @@ Y = (v_l − cy)·Z / fy
 
 ---
 
-## 9. Sliding Window — Stochastic Cloning
+## 9. Keyframe Window — Stochastic Cloning
 
 The estimator state is the IMU error state, N cloned IMU poses and M Schmidt landmarks
 (section 10.6):
@@ -478,8 +478,57 @@ which encodes perfect correlation between the new clone and the current pose.
 **Propagation** only touches the IMU block and its cross terms:
 `P_II ← Φ P_II Φᵀ + Q_d`, `P_IC ← Φ P_IC`; clone rows are unchanged.
 
-**Marginalisation** of the oldest clone deletes its 6 rows and columns. This is exact
-for a Gaussian: the marginal of a joint Gaussian is the sub-block of its covariance.
+**Marginalisation** of a clone deletes its 6 rows and columns. This is exact for a
+Gaussian, for any clone and not only the oldest: the marginal of a joint Gaussian is the
+sub-block of its covariance. The clones that stay keep their first estimates (section 10.7).
+
+### 9.1 Which frames stay
+
+Every stereo frame is cloned. The window holds
+
+- up to `max_keyframes` = 5 **keyframes**, which give the baseline and the overlap of views;
+- the **2 newest frames**, which tie the current pose to the one before it in every frame.
+
+A frame is judged when it leaves the two newest. With `K` the last keyframe and `F` the frame, it
+becomes a keyframe if one of these holds:
+
+| Rule | Condition | Purpose |
+|---|---|---|
+| field of view | share of the features of K that F also sees < 0.7 | keep enough common features between keyframes |
+| parallax | median of `f ‖π(p + R_FKᵀ t_FK) − π(p)‖` > 10 px | enough baseline to constrain depth |
+| time | `t_F − t_K` > 1 s | bound the age of the reference |
+
+`p` is the stereo point of a feature in the camera of K, and `T_FK` the pose of K in F. The
+projection `π(R p + t)` shifts for two reasons. With `R p + t = R (p + Rᵀ t)`, dropping the leading R
+removes the part due to rotation, which is the same for all depths and says nothing about
+depth. What is left is zero for a pure rotation and about `f ‖t‖ / Z` for a sideways motion.
+
+When there are more than 5 keyframes, the one that leaves is the one with the smallest share of its
+features visible in the current frame, the oldest of equals. The newest keyframe never leaves,
+because it is the reference of the next decision.
+
+### 9.2 Frames that are not keyframes
+
+Their measurements are used before they leave. A track of `k` stereo observations gives `3k − 3`
+rows after its point is projected out, so one frame alone gives none. An ordinary frame therefore
+waits for the next one, and both leave together. Each live track that both have seen gives a
+3-row residual from these two observations, which are then deleted from the track. So after an
+update the window has at most 5 + 2 + 1 clones; the extra one is a frame that waits.
+
+**Nothing is used twice.** Split the observations of one track into the set A of the pair and the rest B.
+Their noise is independent, and each set is multiplied by the left nullspace of its own `H_f`:
+
+```
+r_A° = N_Aᵀ H_xA δx + N_Aᵀ n_A,     r_B° = N_Bᵀ H_xB δx + N_Bᵀ n_B,     E[n_A n_Bᵀ] = 0
+```
+
+Each residual is free of the point error and each measurement is in exactly one of them. The price is
+information: the joint projection has `3(a + b) − 3` rows, the two together `3(a + b) − 6`. The three
+missing rows say that A and B see the same point. This is a loss, not an inconsistency.
+
+**Why the short-term part is needed.** A keyframe leaves only when a new one comes. While the camera stands
+still, no track ends and no keyframe leaves. Without the pairs the filter then had no update for the
+first 4 s of room3 and drifted 0.8 m on the IMU alone.
 
 ---
 
@@ -540,8 +589,10 @@ P ← P − K (P Hᵀ)ᵀ,  then  P ← ½(P + Pᵀ)
 
 ### 10.5 When tracks are used
 
-A track is processed when it is lost, or when its first observation is on the clone about
-to be marginalised; it needs at least `min_track_length` in-window observations.
+A track is processed when it is lost, when a keyframe that has seen it is about to be
+marginalised, or when it is promoted to a landmark (section 10.6). It needs at least
+`min_track_length` in-window observations. Pairs of ordinary frames add a 3-row residual for each
+live track that both have seen (section 9.2).
 
 ### 10.6 Schmidt landmarks
 
@@ -549,9 +600,10 @@ The full state is `x = [x_I | clones | f_1 … f_M]`. The IMU state and clones a
 *active* states A; landmarks are *consider* states L (Schmidt-Kalman filter). Clones are
 inserted before the landmark block, landmarks are appended after it.
 
-**Promotion (delayed initialisation).** A track that is still tracked when its oldest
-clone leaves the window outlives the window. If fewer than `max_landmarks` landmarks exist,
-it becomes one. With the Householder QR of its stacked `H_f`,
+**Promotion (delayed initialisation).** As long as there are fewer than `max_landmarks`
+landmarks, live tracks become landmarks: first those that a leaving keyframe has seen, then the
+longest ones with at least `min_track_length` observations. A landmark gives a residual in every
+frame, while a track has to wait. With the Householder QR of its stacked `H_f`,
 
 ```
 Qᵀ r = [ r_1 ]  = [ H_x1 ] δx + [ R_f ] δp_f + [ n_1 ]
@@ -724,10 +776,48 @@ Larger noise settings do not replace a better model. Three times the gyro noise 
 between 11 % better and 7 % worse (one run per room). It would make the filter underconfident where its
 model holds, as in the simulator.
 
-**Next candidate: keyframe-based cloning.** Clones further apart in time would make the
-observations of a track less correlated, which is closer to what the filter assumes, and would give
-a longer baseline. The small effect of correlated noise in the simulator makes the gain uncertain,
-so it needs a trial first.
+### 10.9 Effect of the keyframe window
+
+TUM-VI rooms 1–3, mean over six start frames. "Before" is a window of the 11 newest frames.
+ATE and RPE as in CI; NEES is the median over time, and a consistent filter has about 2.4 for position and 0.45
+for yaw.
+
+| Room | Window | ATE | RPE, translation | RPE, rotation | position NEES | yaw NEES | yaw outside 3σ |
+|---|---|---|---|---|---|---|---|
+| room1 | before | 0.142 m | 0.0141 m | 0.382° | 92 | 4.6 | 13 % |
+| room1 | keyframes | 0.137 m | 0.0131 m | 0.371° | 89 | 2.3 | 6 % |
+| room2 | before | 0.137 m | 0.0142 m | 0.521° | 93 | 2.0 | 5 % |
+| room2 | keyframes | 0.109 m | 0.0129 m | 0.515° | 74 | 9.5 | 42 % |
+| room3 | before | 0.064 m | 0.0122 m | 0.557° | 8.3 | 2.3 | 14 % |
+| room3 | keyframes | 0.066 m | 0.0105 m | 0.540° | 9.4 | 1.4 | 1 % |
+
+Translation RPE improves by 7–13 % in every room. ATE improves in rooms 1 and 2 and is 3 % worse in room3.
+There are 7–12 keyframes per second, the window covers 0.5–0.8 s instead of 0.5 s, and parallax is the most frequent
+rule (77–94 % of the keyframes). The time rule almost never fires while moving. An update takes
+0.47 ms instead of 0.76 ms, because there are 7 or 8 clones instead of 11.
+
+**What gives the gain.** Earlier landmarks alone, with 11 clones, improve RPE by 2–8 % but
+not ATE. Widening the plain window to 17 clones (0.8 s, room2, one run) made ATE and RPE worse
+(0.140 m, 0.0180 m). So at least in room2 the better ATE comes from which frames are kept, not from the longer time span.
+
+**Thresholds** (one start frame per room, prototype). ATE / yaw NEES:
+
+| Rule | room1 | room2 | room3 |
+|---|---|---|---|
+| **overlap 0.7, parallax 10 px** | 0.134 / 2.4 | 0.109 / 11.0 | 0.063 / 0.4 |
+| overlap 0.7, parallax 20 px | 0.147 / 2.3 | 0.102 / 18.1 | 0.074 / 0.5 |
+| overlap 0.5, parallax 40 px | 0.142 / 3.4 | 0.110 / 15.6 | 0.071 / 0.6 |
+| overlap 0.7 only | 0.149 / 1.0 | 0.101 / 20.3 | 0.082 / 0.3 |
+
+**Known limitation: yaw in room2.** The yaw error grows to about 3° while the filter claims 1°. The
+keyframes are not the cause: a plain window of 17 clones, which covers the same 0.8 s, has the same
+yaw NEES (11.8, against 1.6 with 11 clones and 11.0 with keyframes). With the accelerometer scales
+corrected as in section 10.8 it drops from 11.0 to 5.9, so part of it is an error of the IMU model
+that a longer window exposes. The rest is not explained. Changes of exposure are not the cause: the
+yaw error changes as much near them as elsewhere (0.164° and 0.165° rms per 0.5 s).
+
+In the simulator, where the model holds, the filter stays consistent: 50 runs of 300 s with a 0.14 %
+gyro scale error on z give position / orientation / yaw NEES 3.36 / 3.12 / 1.04, and 0.88 for the z scale (expected 3 / 3 / 1 / 1).
 
 ---
 

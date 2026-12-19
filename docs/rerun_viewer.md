@@ -63,7 +63,7 @@ There are two timelines: `stable_time` (dataset time) and `frame` (stereo frame 
 | Entity | Content |
 |---|---|
 | `world/est_trajectory`, `world/gt_trajectory` | Estimate (red), ground truth (green) |
-| `world/clones` | Poses in the sliding window |
+| `world/clones` | Poses in the window: keyframes, the 2 newest frames, and one that may wait to leave |
 | `world/position_3sigma` | 3σ ellipsoid of the current position |
 | `world/landmarks`, `world/landmarks/sigma3` | Schmidt landmarks and their 3σ ellipsoids (cyan) |
 | `world/stereo_points` | Tracker's triangulated points of this frame. Not filter states |

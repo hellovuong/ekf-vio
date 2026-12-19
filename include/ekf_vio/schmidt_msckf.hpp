@@ -10,12 +10,14 @@
 #include <cstdint>
 #include <deque>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace ekf_vio {
 
 // ===========================================================================
-//  SchmidtMsckf — sliding-window visual-inertial estimator (MSCKF) with
+//  SchmidtMsckf — keyframe-window visual-inertial estimator (MSCKF) with
 //  Schmidt ("consider") landmarks.
 //
 //  State:  x = [x_I; π_1 … π_N; f_1 … f_M]
@@ -33,27 +35,42 @@ namespace ekf_vio {
 //    2. sort observations: features that are landmarks give a 3-row residual
 //       against the new clone; the rest are appended to feature tracks
 //    3. marginalise landmarks that were not seen (delete rows/columns)
-//    4. process tracks that ended this frame, plus tracks seen by the clone
-//       about to leave the window: triangulate, linearise, split by the QR of
-//       H_f, χ²-gate the nullspace rows.  A track that is still being tracked
-//       when its oldest clone leaves is promoted to a landmark (if under the
-//       cap) by delayed initialisation from the top QR rows.
-//    5. stack, QR-compress, one Schmidt update (K_L = 0)
-//    6. marginalise the oldest clone if the window is over size
+//    4. plan the window: judge the frame that leaves the two newest, and pick
+//       the clones that leave the window this frame
+//    5. process tracks that ended this frame, plus tracks seen by a keyframe
+//       about to leave: triangulate, linearise, split by the QR of H_f,
+//       χ²-gate the nullspace rows.  Live tracks fill free landmark slots by
+//       delayed initialisation from the top QR rows.  Pairs of ordinary frames
+//       about to leave give a residual of their own.
+//    6. stack, QR-compress, one Schmidt update (K_L = 0)
+//    7. marginalise the clones picked in step 4
+//
+//  Window = up to max_keyframes keyframes + the kRecentFrames newest frames.
+//  Keyframes give the long baseline; the newest frames give a correction at
+//  every frame, also when the camera stands still.  An ordinary frame leaves
+//  together with the next one (a pair), so one more clone may be waiting.
 // ===========================================================================
 class SchmidtMsckf {
  public:
   struct Params {
     ImuPropagator::NoiseParams imu;
     double sigma_pixel = 1.5;  // px, per component of [u_l, v_l, u_r]
-    int max_clones = 11;       // sliding-window size N
-    int min_track_length = 3;  // observations (from distinct clones) to use a track
-    int max_landmarks = 20;    // Schmidt landmark cap M; 0 = MSCKF window only
+    int max_keyframes = 5;     // keyframes in the window, besides the newest frames
+    // A frame becomes a keyframe if any of these holds against the last keyframe
+    double keyframe_min_overlap = 0.7;    // share of its features still tracked is below this
+    double keyframe_min_parallax = 10.0;  // px, median parallax without rotation is above this
+    double keyframe_max_interval = 1.0;   // s, it is older than this
+    int min_track_length = 3;             // observations (from distinct clones) to use a track
+    int max_landmarks = 20;               // Schmidt landmark cap M; 0 = MSCKF window only
     msckf::TriangulationParams triangulation;
   };
 
-  // Throws std::invalid_argument if min_track_length < 2, max_clones < 2,
-  // max_landmarks < 0 or sigma_pixel <= 0.
+  // Newest frames, always in the window
+  static constexpr int kRecentFrames = 2;
+
+  // Throws std::invalid_argument if min_track_length < 2, max_keyframes < 1,
+  // max_landmarks < 0, sigma_pixel <= 0, keyframe_min_overlap outside [0, 1],
+  // keyframe_min_parallax <= 0 or keyframe_max_interval <= 0.
   SchmidtMsckf(StereoCamera cam, const Params& params);
 
   // Set the initial IMU state and its 18×18 covariance; clears the window.
@@ -75,13 +92,32 @@ class SchmidtMsckf {
   [[nodiscard]] Sophus::SE3d clonePose(int i) const {
     return clones_.at(static_cast<std::size_t>(i)).T_wb;
   }
+  // Frame number of clone i (0 = first frame); increasing in i
+  [[nodiscard]] int cloneId(int i) const { return clones_.at(static_cast<std::size_t>(i)).id; }
+  [[nodiscard]] bool isKeyframe(int i) const {
+    return clones_.at(static_cast<std::size_t>(i)).keyframe;
+  }
+  [[nodiscard]] int numKeyframes() const;
+  // Time between the oldest and the newest clone [s]
+  [[nodiscard]] double windowSpan() const {
+    return clones_.empty() ? 0.0 : clones_.back().time - clones_.front().time;
+  }
   [[nodiscard]] int numLandmarks() const { return static_cast<int>(landmarks_.size()); }
   [[nodiscard]] Eigen::Vector3d landmarkPosition(int j) const {
     return landmarks_.at(static_cast<std::size_t>(j)).p_w;
   }
 
+  // Why the frame judged in the last update() became a keyframe; none set = it did not
+  struct KeyframeReason {
+    bool overlap = false;
+    bool parallax = false;
+    bool interval = false;
+    [[nodiscard]] bool any() const { return overlap || parallax || interval; }
+  };
+
   // Statistics of the last update(), for logging and tests
   struct UpdateStats {
+    KeyframeReason keyframe;
     int tracks_processed = 0;  // tracks considered for an update
     int tracks_triangulated = 0;
     int tracks_accepted = 0;  // passed the χ² gate
@@ -98,7 +134,7 @@ class SchmidtMsckf {
   };
   [[nodiscard]] const UpdateStats& lastStats() const { return stats_; }
 
-  // What happened to one finished feature track in the last update()
+  // What happened to one processed feature track in the last update()
   enum class TrackOutcome : std::uint8_t {
     kAccepted,             // used in the filter update
     kTooShort,             // fewer than min_track_length observations
@@ -142,6 +178,9 @@ class SchmidtMsckf {
     int id = 0;  // monotonically increasing frame id
     Sophus::SE3d T_wb;
     Sophus::SE3d T_fej;  // first estimate, the linearisation point of its Jacobians
+    double time = 0.0;   // [s] since initialize()
+    bool keyframe = false;
+    std::unordered_map<int, Eigen::Vector3d> points;  // feature id → stereo point p_c
   };
   struct TrackObs {
     int clone_id = 0;
@@ -153,6 +192,15 @@ class SchmidtMsckf {
     int feature_id = 0;
     Eigen::Vector3d p_w;    // fixed: Schmidt states are never corrected
     Eigen::Vector3d p_fej;  // point its initial Jacobians were evaluated at
+  };
+  // What the window management of one frame will do
+  struct WindowPlan {
+    int keyframe = -1;         // id of the keyframe to marginalise, −1 = none
+    std::vector<int> regular;  // ids of the ordinary frames to marginalise
+  };
+  struct TrackTask {
+    int feature_id = 0;
+    bool live = false;  // still tracked, so it may become a landmark
   };
   // Nullspace residual of one track, over the clone columns (rows × 6N)
   struct TrackResidual {
@@ -174,10 +222,23 @@ class SchmidtMsckf {
   [[nodiscard]] Eigen::Index landmarkCol(int j) const;  // first column of landmark j
 
   void augmentClone();
+
+  // Keyframe selection and window management (clones_.back() is the current frame)
+  [[nodiscard]] KeyframeReason judgeKeyframe(const Clone& frame, const Clone& last_keyframe) const;
+  [[nodiscard]] int leastCovisibleKeyframe() const;  // clone id; never the newest keyframe
+  WindowPlan planWindow();
+  // Tracks to use now and the ids whose tracks end, sorted for reproducibility
+  [[nodiscard]] std::pair<std::vector<TrackTask>, std::vector<int>> selectTracks(
+      const std::unordered_set<int>& seen, const WindowPlan& plan);
+  // The part of each remaining track seen by at least two of the leaving ordinary frames
+  [[nodiscard]] std::vector<std::pair<int, Track>> pairTracks(
+      const std::vector<int>& used, const std::vector<int>& regular) const;
+  void marginalizeClone(int clone_id);
+
   // Nullspace residual of one track (clone columns); false if rejected.  With
   // promote, a track that passes is also added as a Schmidt landmark.
   // diag receives the outcome.
-  bool trackResidual(const Track& track, int feature_id, bool promote, TrackResidual& res,
+  bool trackResidual(const Track& track, int min_observations, bool promote, TrackResidual& res,
                      TrackDiagnostic& diag);
   // 3-row residual of landmark j seen from the newest clone; false if rejected.
   // diag receives the outcome.
@@ -190,7 +251,6 @@ class SchmidtMsckf {
   void insertBlock(Eigen::Index pos, const Eigen::MatrixXd& C, const Eigen::MatrixXd& D);
   void removeBlock(Eigen::Index pos, Eigen::Index size);
   void removeLandmark(int j);
-  void marginalizeOldestClone();
 
   StereoCamera cam_;
   Params params_;
@@ -207,6 +267,7 @@ class SchmidtMsckf {
   std::vector<Landmark> landmarks_;
   std::unordered_map<int, int> landmark_of_feature_;  // feature id → landmark index
   int next_clone_id_ = 0;
+  double time_ = 0.0;  // [s] since initialize()
   UpdateStats stats_;
   bool diagnostics_enabled_ = false;
   std::vector<TrackDiagnostic> diagnostics_;

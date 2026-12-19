@@ -46,7 +46,10 @@ imu:
 # ── Estimator (Schmidt-MSCKF) ─────────────────────────────────
 estimator:
   sigma_pixel:      1.5     # measurement noise per component of [u_l, v_l, u_r] (pixels)
-  max_clones:       11      # sliding-window size (cloned IMU poses)
+  max_keyframes:    5       # keyframes in the window, besides the 2 newest frames
+  keyframe_min_overlap:  0.7   # new keyframe when fewer of the last one's features are tracked
+  keyframe_min_parallax: 10.0  # new keyframe above this median parallax, rotation removed (px)
+  keyframe_max_interval: 1.0   # new keyframe at least this often (s)
   min_track_length: 3       # observations needed before a feature track is used
   max_landmarks:    20      # Schmidt landmarks (tracks that outlive the window); 0 = window only
 
