@@ -220,8 +220,16 @@ Exact intermediate rotations are pre-computed via SO(3) exponential (no linearis
 
 ```
 R_mid = R₀ · Exp(ω_mid · ½·dt)
-R_end = R₀ · Exp(ω_end · dt)
+R_end = R₀ · Exp(ω_mid · dt)
 ```
+
+Under linear ω(t), `∫₀^dt ω dt = ½·(ω_start + ω_end)·dt = ω_mid·dt`, so the full step uses the
+midpoint rate.  The neglected Magnus commutator term is `(dt²/12)·[ω_start × ω_end]`, i.e. O(dt³).
+
+**Image-time propagation.**  Images fall between IMU samples.  Before each visual update the runner
+propagates once more from the last IMU sample to the image timestamp, holding that sample (ZOH).
+Skipping this leaves an attitude error of `|ω|·(t_img − t_imu)` in the innovation, with
+`t_img − t_imu` uniform in `[0, dt_imu)`, so `½·dt_imu` on average.
 
 ### 4.2 RK4 Stage Evaluation
 
