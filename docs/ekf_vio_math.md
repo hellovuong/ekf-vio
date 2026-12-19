@@ -791,14 +791,28 @@ for yaw.
 | room3 | before | 0.064 m | 0.0122 m | 0.557° | 8.3 | 2.3 | 14 % |
 | room3 | keyframes | 0.066 m | 0.0105 m | 0.540° | 9.4 | 1.4 | 1 % |
 
-Translation RPE improves by 7–13 % in every room. ATE improves in rooms 1 and 2 and is 3 % worse in room3.
+Translation RPE improves by 7–13 % in every room. ATE improves
+clearly only in room2. In room1 the sign depends on the machine, see below.
 There are 7–12 keyframes per second, the window covers 0.5–0.8 s instead of 0.5 s, and parallax is the most frequent
 rule (77–94 % of the keyframes). The time rule almost never fires while moving. An update takes
 0.47 ms instead of 0.76 ms, because there are 7 or 8 clones instead of 11.
 
+The table is from an Apple-silicon Mac. The CI machine (Linux) gives, before → keyframes:
+
+| Sequence | ATE | RPE, translation | RPE, rotation |
+|---|---|---|---|
+| room1 | 0.133 → 0.140 m | 0.0144 → 0.0135 m | 0.385° → 0.373° |
+| room2 | 0.148 → 0.122 m | 0.0144 → 0.0131 m | 0.524° → 0.514° |
+| room3 | 0.063 → 0.063 m | 0.0121 → 0.0104 m | 0.564° → 0.541° |
+| V1_01_easy | – | 0.0246 → 0.0255 m | 0.254° → 0.249° |
+| V1_02_medium | – | 0.0247 → 0.0248 m | 0.200° → 0.234° |
+
+On EuRoC (one run each, thresholds not tuned there) the keyframes bring no gain, and the rotation RPE of
+V1_02 is 17 % worse.
+
 **What gives the gain.** Earlier landmarks alone, with 11 clones, improve RPE by 2–8 % but
 not ATE. Widening the plain window to 17 clones (0.8 s, room2, one run) made ATE and RPE worse
-(0.140 m, 0.0180 m). So at least in room2 the better ATE comes from which frames are kept, not from the longer time span.
+(0.140 m, 0.0180 m). So in room2 the better ATE comes from which frames are kept, not from the longer time span.
 
 **Thresholds** (one start frame per room, prototype). ATE / yaw NEES:
 

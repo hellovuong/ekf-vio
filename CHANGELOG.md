@@ -11,8 +11,9 @@
 - **Config change:** `estimator.max_clones` is replaced by `max_keyframes`,
   `keyframe_min_overlap`, `keyframe_min_parallax` and `keyframe_max_interval`. An old `max_clones`
   entry is ignored.
-- TUM-VI rooms 1–3: translation RPE 7–13 % lower, ATE 0.137 / 0.109 / 0.066 m instead of
-  0.142 / 0.137 / 0.064 m, and the update takes 0.47 ms instead of 0.76 ms.
+- TUM-VI rooms 1–3: translation RPE 7–13 % lower, ATE clearly better only in
+  room2 (0.109 m instead of 0.137 m). No gain on EuRoC (§10.9). The update takes 0.47 ms instead
+  of 0.76 ms.
 - **Known limitation:** the filter is too sure of its yaw in TUM-VI room2 (§10.9).
 
 ## Unreleased: gyro scale estimation
