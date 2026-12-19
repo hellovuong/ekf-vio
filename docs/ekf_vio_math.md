@@ -596,15 +596,27 @@ grows with √t. Scaling `ω_z` by 0, 0.7, 1.4 and 2.1 × 10⁻³ lowers the yaw
 all rooms, and −1.4 × 10⁻³ raises it.
 
 The simulator shows the same direction but a much smaller effect. With a yaw rate that
-changes sign, ±1.4 × 10⁻³ raises the mean yaw NEES from 0.73 to 1.02 and 1.23 (6 runs). With
+changes sign, ±1.4 × 10⁻³ raises the mean yaw NEES from 0.73 to 1.02 and 1.23 (6 runs), and
+without landmarks from 0.84 to 1.06. With
 its default, nearly constant yaw rate nothing changes (0.54 and 0.53), as expected if the gyro
 bias absorbs the error. So scale error alone may not explain the full size on real data.
 
-**Position: several causes.** Pixels projected from the mocap poses, with 0.5 px white
-noise and the corrected IMU, leave a position NEES of 20–25 (54–64 in rooms 1–2 and 9 in room3
-with the real pixels). So tracking error matters in rooms 1–2, but not alone. Accelerometer
-x and y scale errors of 0.4–1.0 % also contribute, mostly in room1; the mocap scale could cause the same fit.
-The remaining part is not explained.
+**Position: only partly explained.** One test replaces the pixels by projections from the mocap
+poses, with the corrected IMU, and adds either the measured tracking errors (control) or 0.5 px
+white noise. Position NEES, one run per room:
+
+| Pixels | room1 | room2 | room3 |
+|---|---|---|---|
+| real | 64 | 54 | 9 |
+| projected + measured errors (control) | 67 | 65 | 11 |
+| projected + white noise | 20 | 21 | 25 |
+
+So the measured tracking errors raise the position NEES about three times in rooms 1–2, but not
+in room3. The 20–25 that is left is not a measured floor: errors of the mocap pose shift all
+projected pixels of a frame together, which the test itself adds. The control does not
+reproduce the yaw of room2 (yaw NEES 7.9 instead of 0.7), so this test says nothing about yaw.
+Accelerometer x and y scale errors of 0.4–1.0 % also contribute, mostly in room1; the mocap
+scale could cause the same fit.
 
 **Ruled out as the main cause.** Gravity tilt of the mocap frame (≤ 0.11°), camera–IMU time offset
 (≤ 0.6 ms), initial covariance (100 times the orientation variance lowers yaw NEES by 25–53 %, position NEES by at most 13 %), and holding the last IMU reading until the image time. AR(1)
