@@ -41,7 +41,8 @@
 
 A filter-based visual-inertial odometry system for a **stereo camera + 6-DOF IMU** rig,
 built on a single estimator: a **Schmidt-MSCKF** (multi-state constraint Kalman filter
-over a sliding window of cloned IMU poses; Schmidt landmarks follow in a later phase),
+over a sliding window of cloned IMU poses, plus Schmidt "consider" landmarks for features
+that outlive the window),
 written in modern C++20 with Eigen, Sophus, OpenCV and spdlog, with
 [Rerun](https://rerun.io) for visualization. It has no ROS dependency and
 builds natively on macOS and Linux; Conan manages the C++ dependencies.
@@ -60,7 +61,7 @@ stereo   ──► [StereoRectifier] ──► [StereoTracker] ──► tracked
 images             │                                         │
                    ▼                                         ▼
              [MSCKF UPDATE] ◄────────────────────────────────┘
-             (sliding window, nullspace projection)
+             (sliding window + Schmidt landmarks)
                    │
                    ▼
              pose → euroc_traj.csv, Rerun
@@ -82,6 +83,21 @@ ground truth, evaluated with `scripts/evaluate_euroc.py` (RPE over 10 frames).
 | V1_02_medium | former EKF (RK4) | 0.316 m | 0.039 m | 0.098° |
 | V1_02_medium | **Schmidt-MSCKF** | **0.117 m** | **0.027 m** | 0.284° |
 
+Schmidt landmarks (phase 2), averaged over five start offsets (0, 5, 10, 15, 20 s),
+because a single run moves ATE by ±30 %:
+
+| Sequence | Landmark cap | ATE RMSE | RPE trans | RPE rot |
+|---|---|---|---|---|
+| V1_01_easy | 0 (window only) | 0.065 m | 0.0275 m | 0.272° |
+| V1_01_easy | **20 (default)** | 0.070 m | **0.0260 m** | **0.261°** |
+| V1_01_easy | 50 | 0.075 m | 0.0253 m | 0.257° |
+| V1_02_medium | 0 (window only) | 0.113 m | 0.0282 m | 0.266° |
+| V1_02_medium | **20 (default)** | 0.110 m | **0.0269 m** | **0.244°** |
+| V1_02_medium | 50 | 0.118 m | 0.0263 m | 0.233° |
+
+Landmarks improve the short-horizon error but not ATE: the tracker cannot re-identify a
+feature once lost, so a landmark lives only about 1.7 s beyond the window.
+
 The former EKF's rotation RPE equals pure gyro integration with the ground-truth gyro
 bias (0.227° and 0.104° on the same pairs): its visual update barely moved the attitude.
 The MSCKF's extra short-horizon rotation error comes from its visual corrections. The
@@ -95,10 +111,12 @@ errors rather than a wrong noise level.
 |---|---|
 | Stereo rectification | 1.7 ms |
 | Feature tracking (LK + RANSAC + triangulation) | 6.0 ms |
-| MSCKF update (11-clone window) | 2.5 ms |
-| **Total** | **10.3 ms (97 Hz)** |
+| MSCKF update (11 clones, ≤ 20 landmarks) | 3.3 ms |
+| **Total** | **11 ms (90 Hz)** |
 
-On an Apple-silicon Mac the update takes 1.05 ms per frame (TUM-VI).
+Without landmarks the update takes 2.5 ms.
+
+On an Apple-silicon Mac the window-only update takes 1.05 ms per frame (TUM-VI).
 
 The former EKF update cost 0.26 ms on a faster desktop (total 1.96 ms there); the stage
 shares above are the comparable figure.
@@ -184,6 +202,16 @@ oldest clone is about to be marginalised:
 The MSCKF update is equivalent to adding the feature to the state, updating, and
 marginalising it (unit-tested), but its cost does not grow with the number of features.
 
+**Schmidt landmarks.** A track that is still alive when its oldest clone leaves the window
+is promoted to a landmark (up to `max_landmarks`). The QR of `H_f` splits its rows into 3
+that define the landmark (`P_fx = −R_f⁻¹H₁P`, `P_ff = R_f⁻¹(H₁PH₁ᵀ + σ²I)R_f⁻ᵀ`) and the
+nullspace rows used as a normal update, so no measurement is used twice. Later
+observations give a 3-row residual against the newest clone. Landmarks are *consider*
+states: their Kalman gain is forced to 0, so their mean never moves, and the covariance
+uses the Joseph form for that gain (`P_AA −= K_A S K_Aᵀ`, `P_AL −= K_A (HP)_L`,
+`P_LL` unchanged). The filter stays consistent while the landmark block costs nothing to
+update. A landmark is marginalised when the tracker loses it or its residual fails the gate.
+
 ---
 
 ## Feature Tracker
@@ -206,7 +234,7 @@ ekf-vio/
 │   ├── math_utils.hpp         # skew(), expSO3(), logSO3(), boxplus() via Sophus
 │   ├── imu_propagator.hpp     # RK4 IMU propagation (state, Φ, Q_d)
 │   ├── msckf_math.hpp         # Stereo projection, triangulation, nullspace projection
-│   ├── schmidt_msckf.hpp      # SchmidtMsckf estimator (clones, update, marginalisation)
+│   ├── schmidt_msckf.hpp      # SchmidtMsckf estimator (clones, Schmidt landmarks, update)
 │   ├── stereo_tracker.hpp     # LK tracking, triangulation, RANSAC
 │   ├── stereo_rectifier.hpp   # Stereo rectification from calibration config
 │   ├── euroc_reader.hpp       # EuRoC MAV dataset reader
@@ -223,7 +251,7 @@ ekf-vio/
 │   └── euroc_main.cpp         # EuRoC runner (MSCKF VIO, Rerun visualization)
 ├── test/
 │   ├── imu_propagator_test.cpp
-│   ├── schmidt_msckf_test.cpp # Jacobians, triangulation, MSCKF≡SLAM+marginalise, simulator NEES
+│   ├── schmidt_msckf_test.cpp # Jacobians, triangulation, MSCKF≡SLAM, Schmidt update, delayed init, NEES
 │   ├── sim/                   # Synthetic stereo-VIO simulator + sim_nees tool
 │   ├── stereo_tracker_test.cpp
 │   └── regression/
@@ -447,6 +475,7 @@ ctest --preset conan-release --output-on-failure
 | `max_features` | More = more robust, slower | 200–400 |
 | `max_clones` | Sliding-window length (frames) | 11 |
 | `min_track_length` | Observations before a track is used | 3 |
+| `max_landmarks` | Schmidt landmarks kept (0 = window only) | 20 |
 | Initial `P` | Match the accuracy of the initial state (GT init → small) | see `initial_covariance` |
 
 Use **Allan variance** plots from `imu_utils` or `kalibr` to get your actual
@@ -513,7 +542,7 @@ checkbox to pin new RPE values after an intentional improvement.
 - **No loop closure** — drift accumulates over long runs.  Add a pose-graph backend (e.g. g2o / GTSAM).
 - **Non-white visual noise** — NIS per dof is about 0.13 on EuRoC while smaller σ diverges, so tracking errors are heavy-tailed and correlated in time. A robust (e.g. Huber) update or better outlier rejection is the likely fix.
 - **No first-estimate Jacobians yet** — FEJ is phase 3 of the plan. In simulation yaw NEES stays near 1 without it, so it is not the main error source today.
-- **Track segments** — long tracks are cut when the oldest clone is marginalised; Schmidt landmarks (phase 2) keep that information.
+- **Short-lived landmarks** — the tracker cannot re-identify a feature once it is lost, so Schmidt landmarks rarely live longer than 2 s and do not reduce long-term drift. Descriptor-based re-identification would let them anchor revisited areas.
 - **Initialisation** — Currently sets identity attitude or uses ground truth.  Add a proper static initialiser that averages the first N IMU readings to estimate gravity direction.
 - **Camera-IMU calibration** — Use `kalibr` to get accurate `T_cam_imu` and time-offset.
 - **Rolling shutter** — If your camera has a rolling shutter, add per-row time correction.

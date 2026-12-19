@@ -390,10 +390,11 @@ Y = (v_l − cy)·Z / fy
 
 ## 9. Sliding Window — Stochastic Cloning
 
-The estimator state is the IMU error state plus N cloned IMU poses:
+The estimator state is the IMU error state, N cloned IMU poses and M Schmidt landmarks
+(section 10.6):
 
 ```
-x = [ x_I (15) | δp_c1, δθ_c1 | … | δp_cN, δθ_cN ]      dim = 15 + 6N
+x = [ x_I (15) | δp_c1, δθ_c1 | … | δp_cN, δθ_cN | δp_f1 … δp_fM ]      dim = 15 + 6N + 3M
 ```
 
 **Cloning** (once per stereo frame). The clone is a copy of the current pose, so with
@@ -473,6 +474,53 @@ P ← P − K (P Hᵀ)ᵀ,  then  P ← ½(P + Pᵀ)
 
 A track is processed when it is lost, or when its first observation is on the clone about
 to be marginalised; it needs at least `min_track_length` in-window observations.
+
+### 10.6 Schmidt landmarks
+
+The full state is `x = [x_I | clones | f_1 … f_M]`. The IMU state and clones are the
+*active* states A; landmarks are *consider* states L (Schmidt-Kalman filter). Clones are
+inserted before the landmark block, landmarks are appended after it.
+
+**Promotion (delayed initialisation).** A track that is still tracked when its oldest
+clone leaves the window outlives the window. If fewer than `max_landmarks` landmarks exist,
+it becomes one. With the Householder QR of its stacked `H_f`,
+
+```
+Qᵀ r = [ r_1 ]  = [ H_x1 ] δx + [ R_f ] δp_f + [ n_1 ]
+       [ r_2 ]    [ H_x2 ]      [  0  ]        [ n_2 ]
+```
+
+`n_1` and `n_2` are independent with covariance σ²I because Q is orthonormal. The top
+rows give `δp_f = R_f⁻¹ (r_1 − H_x1 δx − n_1)`, so the landmark is appended with
+
+```
+p̂_f ← p̂_f + R_f⁻¹ r_1,   P_fx = −R_f⁻¹ H_x1 P,   P_ff = R_f⁻¹ (H_x1 P H_x1ᵀ + σ²I) R_f⁻ᵀ
+```
+
+and the bottom rows `(H_x2, r_2)`, which are exactly the MSCKF nullspace residual, go
+into the update. `n_1` is spent on the landmark and `n_2` on the state, so nothing is
+counted twice. The landmark is inserted before the update so the update sees its
+cross-covariance. Unit test: delayed initialisation followed by an optimal update gives the
+same joint posterior as EKF-SLAM with a flat prior, to 1e-10.
+
+**Observations.** A landmark seen in the current frame gives a 3-row residual against the
+newest clone (which equals the current pose): `H = [H_pose on π_N, H_f on f_j]`, gated with
+χ²₀.₉₅(3). A landmark that fails the gate, or that the tracker lost, is marginalised.
+
+**Schmidt update.** With `K = [K_A; 0]`, `K_A = (P Hᵀ)_A S⁻¹` and `S = H P Hᵀ + σ²I`, the
+Joseph form `(I − KH) P (I − KH)ᵀ + σ² K Kᵀ` expands, block by block, to
+
+```
+P_AA ← P_AA − K_A S K_Aᵀ,     P_AL ← P_AL − K_A (H P)_L,     P_LL ← P_LL
+```
+
+and the landmark means are not changed. Because the Joseph form is the true error
+covariance for any gain, the filter stays consistent. It is suboptimal: P_AA(Schmidt) ⪰
+P_AA(EKF-SLAM). Both properties are unit-tested.
+
+**Cost.** H is sparse (track rows touch the clone columns, each landmark row block touches
+6 + 3 columns), so `P Hᵀ` and `S` are formed block by block. Track rows are QR-compressed
+over the 6N clone columns before they are stacked with landmark rows.
 
 ---
 

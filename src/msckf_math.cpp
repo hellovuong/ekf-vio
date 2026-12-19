@@ -147,14 +147,61 @@ bool triangulate(const StereoCamera& cam, const std::vector<Observation>& obs,
   return true;
 }
 
-void nullspaceProject(Eigen::MatrixXd& H_x, const Eigen::MatrixXd& H_f, Eigen::VectorXd& r) {
+FeatureSplit splitFeature(Eigen::MatrixXd& H_x, const Eigen::MatrixXd& H_f, Eigen::VectorXd& r) {
   const Eigen::Index m = H_f.rows();
   const Eigen::HouseholderQR<Eigen::MatrixXd> qr(H_f);
-  // Qᵀ H_f = [R_f; 0] → rows 3..m of Qᵀ[H_x | r] are the nullspace part.
+  // Qᵀ H_f = [R_f; 0] → rows 0..2 of Qᵀ[H_x | r] pair with R_f, rows 3..m are
+  // the nullspace part.
   const Eigen::MatrixXd QtHx = qr.householderQ().adjoint() * H_x;
   const Eigen::VectorXd Qtr = qr.householderQ().adjoint() * r;
+  FeatureSplit top;
+  top.H_x1 = QtHx.topRows(3);
+  top.R_f = qr.matrixQR().topLeftCorner<3, 3>().triangularView<Eigen::Upper>();
+  top.r_1 = Qtr.head<3>();
   H_x = QtHx.bottomRows(m - 3);
   r = Qtr.tail(m - 3);
+  return top;
+}
+
+void nullspaceProject(Eigen::MatrixXd& H_x, const Eigen::MatrixXd& H_f, Eigen::VectorXd& r) {
+  (void)splitFeature(H_x, H_f, r);
+}
+
+bool schmidtUpdate(Eigen::MatrixXd& P, Eigen::Index n_active, Eigen::Index h0,
+                   const Eigen::MatrixXd& H, const Eigen::VectorXd& r, double sigma2,
+                   Eigen::VectorXd& dx) {
+  const Eigen::Index nh = P.rows() - h0;
+  const Eigen::MatrixXd PHt = P.rightCols(nh) * H.transpose();  // n × m
+  Eigen::MatrixXd S = H * PHt.bottomRows(nh);
+  S.diagonal().array() += sigma2;
+  return schmidtUpdate(P, n_active, PHt, S, r, dx);
+}
+
+bool schmidtUpdate(Eigen::MatrixXd& P, Eigen::Index n_active, const Eigen::MatrixXd& PHt,
+                   const Eigen::MatrixXd& S, const Eigen::VectorXd& r, Eigen::VectorXd& dx) {
+  const Eigen::Index n = P.rows();
+  const Eigen::Index nc = n - n_active;  // consider states
+  const Eigen::LLT<Eigen::MatrixXd> llt(S);
+  if (llt.info() != Eigen::Success) return false;
+
+  // K_A = (P Hᵀ)_A S⁻¹
+  const Eigen::MatrixXd K_A = llt.solve(PHt.topRows(n_active).transpose()).transpose();
+  Eigen::VectorXd dx_new = Eigen::VectorXd::Zero(n);
+  dx_new.head(n_active) = K_A * r;
+  if (!dx_new.allFinite()) return false;
+  dx = std::move(dx_new);
+
+  // (H P)_X = ((P Hᵀ)_X)ᵀ, and K_A S K_Aᵀ = K_A (H P)_A for the optimal K_A
+  P.topLeftCorner(n_active, n_active).noalias() -= K_A * PHt.topRows(n_active).transpose();
+  if (nc > 0) {
+    const Eigen::MatrixXd P_AC =
+        P.topRightCorner(n_active, nc) - (K_A * PHt.bottomRows(nc).transpose());
+    P.topRightCorner(n_active, nc) = P_AC;
+    P.bottomLeftCorner(nc, n_active) = P_AC.transpose();
+  }
+  const Eigen::MatrixXd P_AA = P.topLeftCorner(n_active, n_active);
+  P.topLeftCorner(n_active, n_active) = 0.5 * (P_AA + P_AA.transpose());
+  return true;
 }
 
 void compressMeasurement(Eigen::MatrixXd& H, Eigen::VectorXd& r) {
