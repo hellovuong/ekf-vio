@@ -1,4 +1,4 @@
-# EKF-VIO — Complete Mathematical Reference
+# Schmidt-MSCKF VIO — Mathematical Reference
 
 ---
 
@@ -32,7 +32,7 @@ The architecture is a **tightly-coupled Error-State EKF** (ES-EKF):
 
 The full pose is stored as `Sophus::SE3d T_wb` (world←body).
 
-### Error state (what the EKF linearises over)
+### Error state (what the filter linearises over)
 
 ```
 δx = [δp, δv, δθ, δb_g, δb_a]  ∈ ℝ¹⁵
@@ -388,187 +388,103 @@ Y = (v_l − cy)·Z / fy
 
 ---
 
-## 9. Measurement Update — Stereo Reprojection
+## 9. Sliding Window — Stochastic Cloning
 
-### 9.1 Observation model
-
-Each tracked landmark with world position `p_w` produces a 3D measurement:
+The estimator state is the IMU error state plus N cloned IMU poses:
 
 ```
-z_i = [u_l, v_l, u_r]ᵀ                   (observed stereo pixels)
-ẑ_i = π(T_cam_imu · T_wb⁻¹ · p_w)        (predicted stereo pixels)
-
-r_i = z_i − ẑ_i ∈ ℝ³                    (innovation / residual)
+x = [ x_I (15) | δp_c1, δθ_c1 | … | δp_cN, δθ_cN ]      dim = 15 + 6N
 ```
 
-`v_r` is left out: ZNCC matching searches along the row `v_l`, so `v_r = v_l` exactly and carries no
-new information.  Using it as an independent row would count `v_l` twice, i.e. halve its variance to
-`σ²/2` and make the filter over-confident.  LK stereo does measure `v_r`; dropping it there is
-conservative.
-
-### 9.2 Measurement Jacobian H_i (3×15)
-
-By the chain rule: `∂z/∂δx = (∂π/∂p_c) · (∂p_c/∂δx)`
-
-**Projection Jacobians** `∂π/∂p_c` (2×3 left, 1×3 right):
+**Cloning** (once per stereo frame). The clone is a copy of the current pose, so with
+`J = [I₃ 0 0 0 0 ; 0 0 I₃ 0 0]` (rows δp, δθ of x_I):
 
 ```
-J_l = [ fx/z    0    −fx·x/z² ]    (left camera)
-      [  0     fy/z  −fy·y/z² ]
-
-J_ur = [ fx/z   0    −fx·(x−b)/z² ]   (right camera, u row only)
+P ← [ P      P Jᵀ_full ]
+    [ J P    J P_II Jᵀ ]
 ```
 
-**Pose-to-point Jacobians** `∂p_c/∂δx`:
+which encodes perfect correlation between the new clone and the current pose.
 
-```
-∂p_c/∂δp  = −R_cw = −R_ci · R_wbᵀ        (3×3)
+**Propagation** only touches the IMU block and its cross terms:
+`P_II ← Φ P_II Φᵀ + Q_d`, `P_IC ← Φ P_IC`; clone rows are unchanged.
 
-∂p_c/∂δθ  = R_ci · [p_imu]×              (3×3)
-```
-
-where `p_imu = R_wbᵀ·(p_w − t_wb)` is the landmark in body/IMU frame.
-
-*Derivation of `∂p_c/∂δθ`:*
-Perturb `R_wb → R_wb·Exp(δθ)`:
-```
-p_c = R_ci·(R_wb·Exp(δθ))ᵀ·(p_w − t_wb)
-    ≈ R_ci·(I − [δθ]×)·R_wbᵀ·(p_w − t_wb)
-    = R_ci·p_imu − R_ci·[δθ]×·p_imu
-    = R_ci·p_imu + R_ci·[p_imu]×·δθ        (using [a]×b = −[b]×a)
-```
-
-Therefore `∂p_c/∂δθ = R_ci·[p_imu]×`.
-
-**Full H_i (3×15)** — non-zero only at position (cols 0:3) and orientation (cols 6:9):
-
-```
-H_i = [ J_l ·(∂p_c/∂δp)   0   J_l ·(∂p_c/∂δθ)   0   0 ]   ← left    rows 0:2
-      [ J_ur·(∂p_c/∂δp)   0   J_ur·(∂p_c/∂δθ)   0   0 ]   ← right u row  2
-```
-
-### 9.3 Outlier Gating (three stages)
-
-Applied before the Kalman update — reject bad measurements cheaply:
-
-**Gate 1 — Depth check:**
-```
-0.1 m < z_c < 50 m
-```
-Discards points behind the camera or numerically degenerate.
-
-**Gate 2 — Pixel magnitude:**
-```
-‖r_i‖_∞ < 40 px
-```
-Fast component-wise check. Catches gross outliers regardless of P size.
-When P is large, S = HPHᵀ + R is also large, so even 100-px residuals can pass the
-chi-squared test. This hard gate catches them unconditionally first.
-
-**Gate 3 — Mahalanobis distance:**
-```
-S_i  = H_i · P · H_iᵀ + R_i      (3×3 innovation covariance)
-d²   = r_iᵀ · S_i⁻¹ · r_i        (chi-squared distributed with 3 DOF)
-Accept if d² < χ²(3, 0.95) = 7.815
-```
-
-### 9.4 Sequential Kalman Update
-
-Measurements are fused **one at a time**, not batched. For N = 200 features:
-
-| Approach | Matrix size | Cost |
-|----------|-------------|------|
-| Batch | 3N × 3N inversion | O((3N)³) ≈ 216M FLOP |
-| Sequential | 3×3 Cholesky × N | O(N·15²) ≈ 2M FLOP |
-
-**Critical:** the innovation must be recomputed at the current state before **each** measurement.
-Sequential fusion equals the batch update only with
-
-```
-r_k = z_k − h(x_{k−1})  ≈  (z_k − h(x_0)) − H_k · Σ_{j<k} dx_j
-```
-
-Reusing the prior innovation `z_k − h(x_0)` applies the same error again for every feature.  For N
-identical scalar measurements (H = 1, prior variance P, noise R) the gains are `P/(R + kP)`, so the
-total correction is
-
-```
-r · Σ_{k=1..N} P/(R + k·P)  ~  r · ln(1 + N·P/R)      (unbounded in N: overshoots)
-```
-
-whereas the correct one is `r · N·P/(R + N·P) < r`.
-
-**Per-measurement step:**
-
-```
-r_k  = z_k − h(x), H_k = ∂h/∂δx        (re-evaluated at the current state)
-S_k  = H_k · P · H_kᵀ + R              (3×3 innovation covariance)
-K_k  = P · H_kᵀ · S_k⁻¹               (15×3 Kalman gain)
-dx_k = K_k · r_k                        (15×1 state correction)
-```
-
-**State update on the manifold:**
-```
-p    ← p    + dx[0:3]
-v    ← v    + dx[3:6]
-R_wb ← R_wb · Exp(dx[6:9])    ← right-multiply: error is in body frame
-b_g  ← b_g  + dx[9:12]
-b_a  ← b_a  + dx[12:15]
-```
-
-**Covariance update — Joseph form:**
-```
-IKH = I − K_k · H_k                                 (15×15)
-P   = IKH · P · IKHᵀ + K_k · R · K_kᵀ             (Joseph form)
-P   = ½·(P + Pᵀ)                                    (force symmetry)
-```
-
-The Joseph form is algebraically equivalent to the standard `P ← (I−KH)P` but
-**guarantees P stays PSD** even with finite-precision arithmetic — the extra `KRKᵀ`
-term compensates for round-off in `(I−KH)`.
-
-### 9.5 Measurement Noise
-
-```
-R_i = σ_pixel² · I₃    (isotropic, same noise for all 3 pixel observations)
-```
-
-Typical value: `σ_pixel = 1.5 px`.
+**Marginalisation** of the oldest clone deletes its 6 rows and columns. This is exact
+for a Gaussian: the marginal of a joint Gaussian is the sub-block of its covariance.
 
 ---
 
-## 10. Landmark Management
+## 10. MSCKF Update — Stereo Reprojection
 
-**First observation:** initialise world position from stereo triangulation using
-the current state. Skip EKF update this frame — need a second observation to form
-a residual with respect to a *prior* position.
+### 10.1 Observation model
 
-**Subsequent observations:** landmark exists in map → compute residual → update.
+Feature `p_f` (world) seen from clone `i` with pose `T_wb,i`; camera point
+`p_c = R_cb R_wbᵀ (p_f − p_wb) + p_cb`. Rectified stereo gives
+`z = [u_l, v_l, u_r]` (section 8). Linearising about the triangulated `p̂_f`:
 
-**Landmark refresh:** after each update, reproject the triangulated `p_c` back to
-world using the *updated* (posterior) state. This keeps the map consistent with
-the corrected estimate.
+```
+r_i = z_i − h(x̂, p̂_f) ≈ H_x,i δx + H_f,i δp_f + n_i,     n_i ~ N(0, σ²I₃)
 
-**Culling:** landmarks not observed for more than `landmark_max_age` frames are
-removed. This bounds map size and prevents stale geometric constraints.
+H_pose,i = J_π · [ −R_cw ,  R_cb [p_b]× ]     (3×6, columns δp_ci, δθ_ci)
+H_f,i    = J_π · R_cw                          (3×3)
+```
+
+with `p_b = R_wbᵀ (p_f − p_wb)` and right perturbation `R ← R Exp(δθ)`. Note
+`H_f,i = −(position block of H_pose,i)`, a property the unit tests check.
+
+### 10.2 Triangulation
+
+Inverse-depth Gauss-Newton anchored at the first in-window observation,
+`p_A = (1/ρ)[α, β, 1]`, seeded with the stereo point. Rejected if the normal matrix is
+ill-conditioned, the depth is outside [0.2, 60] m, or the RMS reprojection error exceeds 3 px.
+
+### 10.3 Nullspace projection
+
+Stack all observations of the track: `r = H_x δx + H_f δp_f + n` (m = 3k rows).
+Let `A` (m × (m−3)) span the left nullspace of `H_f` (from the Householder QR of
+`H_f`). Then
+
+```
+r_o = Aᵀ r = Aᵀ H_x δx + Aᵀ n,     cov(Aᵀ n) = σ² I    (A has orthonormal columns)
+```
+
+so the feature error is removed without putting the feature in the state. This is
+algebraically the same as a SLAM update with the feature followed by marginalising it
+(Yang, Maley & Huang, IROS 2017); `schmidt_msckf_test` checks the equivalence numerically.
+
+### 10.4 Gating, compression and update
+
+- **χ² gate**: `γ = r_oᵀ (H_o P H_oᵀ + σ²I)⁻¹ r_o < χ²₀.₉₅(m−3)` (Wilson–Hilferty quantile).
+- **Compression**: if the stacked rows exceed `dim(x)`, thin QR `H = Q₁ T_H` and use
+  `(T_H, Q₁ᵀ r)`. Lossless because `Q₁ᵀ n` keeps covariance σ²I.
+- **Update**. The clone measurement has zero IMU columns, so H is built over the clone
+  columns C only (each track over just the clones that observed it):
+
+```
+P Hᵀ = P[:, C] H_Cᵀ,   S = H_C P_CC H_Cᵀ + σ² I,   K = P Hᵀ S⁻¹,   δx = K r
+P ← P − K (P Hᵀ)ᵀ,  then  P ← ½(P + Pᵀ)
+```
+
+  For the optimal gain this equals the Joseph form exactly, with one n×m×n product
+  instead of three n³ ones. Corrections go to the IMU state and every clone
+  (`R ← R Exp(δθ)`).
+
+### 10.5 When tracks are used
+
+A track is processed when it is lost, or when its first observation is on the clone about
+to be marginalised; it needs at least `min_track_length` in-window observations.
 
 ---
 
-## 11. Loosely-Coupled Pose Update (`updateFromPose`)
+## 11. Initial Covariance
 
-An external 6-DOF pose estimate (e.g. from visual odometry) can be fused as an
-additional measurement. The observation model is trivial:
-
-```
-z = [p_meas − p,  Log(R_wbᵀ · R_meas)]     (6×1 residual)
-
-H = [ I₃   0   0   0   0 ]   ← position rows 0:3
-    [ 0    0   I₃  0   0 ]   ← orientation rows 3:6
-```
-
-Chi-squared gate: `χ²(6 DOF, 95%) = 12.59`
-
-Standard Kalman update with LDLT decomposition on the 6×6 innovation matrix.
+`P0` should describe the accuracy of the initial state. With ground-truth initialisation on
+EuRoC, a cold-start `P0` (1.8° per axis) lets the first second of visual updates move the
+attitude by 1–2° per frame. That is not a bug: a consistent filter does the same in
+simulation (0.7–0.9° per update) as it uses up a loose prior. It is simply error that a
+ground-truth start does not have. With `P0` at 1 cm and 0.18°, 10-frame rotation RPE is
+0.27° (V1_01) and 0.28° (V1_02) instead of 0.46° and 0.65°. Tightening further to 1 mm and
+0.06° changes the results by less than 2 %.
 
 ---
 
@@ -577,12 +493,11 @@ Standard Kalman update with LDLT decomposition on the 6×6 innovation matrix.
 | Safeguard | Where | Why |
 |-----------|-------|-----|
 | `P = ½(P + Pᵀ)` | After every covariance update | Floating-point asymmetry accumulates over thousands of steps |
-| Joseph form | Covariance update | Guarantees PSD even with imperfect `I−KH` |
+| Symmetrise after `P − K·HP` | Covariance update | Removes round-off asymmetry; PSD is checked in the unit tests |
 | Cholesky on S (not LU) | Kalman gain solve | S is PD by construction; Cholesky is faster and more stable |
-| `P.allFinite()` check | After update | Detects NaN/Inf propagation; resets to diagonal |
-| Pixel gate before Mahalanobis | Outlier rejection | Large P makes χ² test permissive; raw pixel check is unconditional |
+| Triangulation checks | Before linearisation | Rejects ill-conditioned or implausible feature positions |
 | `dx.allFinite()` | State correction | Skip NaN correction rather than corrupt state |
 
 ---
 
-*Source references: `src/ekf_rk4.cpp`, `include/ekf_vio/ekf_rk4.hpp`, `include/ekf_vio/types.hpp`*
+*Source references: `src/imu_propagator.cpp`, `src/msckf_math.cpp`, `src/schmidt_msckf.cpp`, `include/ekf_vio/types.hpp`*

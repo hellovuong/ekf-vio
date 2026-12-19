@@ -29,8 +29,13 @@ import numpy as np
 # ---------------------------------------------------------------------------
 
 def quat_to_rot(q):
-    """Quaternion [w,x,y,z] -> 3x3 rotation matrix."""
-    w, x, y, z = q
+    """Quaternion [w,x,y,z] -> 3x3 rotation matrix.
+
+    Normalises first: CSV quaternions are only unit to ~1e-6, and an
+    unnormalised q gives a matrix whose trace can exceed 3, which
+    rot_to_angle() then clips to a zero angle (hiding real errors of ~0.1 deg).
+    """
+    w, x, y, z = np.asarray(q, dtype=float) / np.linalg.norm(q)
     return np.array([
         [1 - 2*(y*y + z*z),     2*(x*y - z*w),     2*(x*z + y*w)],
         [    2*(x*y + z*w), 1 - 2*(x*x + z*z),     2*(y*z - x*w)],
@@ -39,9 +44,28 @@ def quat_to_rot(q):
 
 
 def rot_to_angle(R):
-    """Rotation matrix -> angle (radians) via trace."""
-    cos_angle = np.clip((np.trace(R) - 1.0) / 2.0, -1.0, 1.0)
-    return np.arccos(cos_angle)
+    """Rotation matrix -> angle (radians).
+
+    Uses atan2(|axis-vector part|, trace part) rather than arccos of the trace:
+    arccos is ill-conditioned near 0, which is exactly where small relative
+    rotation errors live.
+    """
+    v = np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]])
+    return np.arctan2(0.5 * np.linalg.norm(v), 0.5 * (np.trace(R) - 1.0))
+
+
+def slerp(q0, q1, a):
+    """Spherical interpolation between unit quaternions [w,x,y,z], a in [0,1]."""
+    q0 = np.asarray(q0, dtype=float) / np.linalg.norm(q0)
+    q1 = np.asarray(q1, dtype=float) / np.linalg.norm(q1)
+    d = float(np.dot(q0, q1))
+    if d < 0.0:          # take the short way round
+        q1, d = -q1, -d
+    if d > 0.9995:       # nearly parallel: normalised lerp is exact to 1e-7
+        q = q0 + a * (q1 - q0)
+        return q / np.linalg.norm(q)
+    th = np.arccos(d)
+    return (np.sin((1 - a) * th) * q0 + np.sin(a * th) * q1) / np.sin(th)
 
 
 # ---------------------------------------------------------------------------
@@ -116,6 +140,34 @@ def associate(t_est, t_gt, max_dt=0.02):
             est_idx.append(i)
             gt_idx.append(best_j)
     return np.array(est_idx), np.array(gt_idx)
+
+
+def interpolate_gt(t_est, gt, max_gap=0.02):
+    """Interpolate GT at the estimate timestamps.
+
+    Position is interpolated linearly and orientation by slerp between the two
+    GT samples that bracket each estimate.  Nearest-sample matching leaves up
+    to half a GT period (2.5 ms on EuRoC) of time offset, which at ~1 rad/s is
+    ~0.15 deg: the same size as the rotation RPE being measured.
+
+    Estimates outside the GT span, or whose bracketing samples are more than
+    max_gap apart (mocap dropouts), are skipped.
+    Returns (est_idx, p_gt, q_gt).
+    """
+    t_gt = gt["t"]
+    est_idx, p_out, q_out = [], [], []
+    for i, te in enumerate(t_est):
+        k = int(np.searchsorted(t_gt, te, side="right"))
+        if k == 0 or k >= len(t_gt):
+            continue
+        t0, t1 = t_gt[k - 1], t_gt[k]
+        if t1 - t0 > max_gap:
+            continue
+        a = (te - t0) / (t1 - t0) if t1 > t0 else 0.0
+        est_idx.append(i)
+        p_out.append((1 - a) * gt["p"][k - 1] + a * gt["p"][k])
+        q_out.append(slerp(gt["q"][k - 1], gt["q"][k], a))
+    return np.array(est_idx), np.array(p_out), np.array(q_out)
 
 
 # ---------------------------------------------------------------------------
@@ -472,7 +524,7 @@ def main():
     parser.add_argument("--align-scale", action="store_true",
                         help="Align with scale (Sim(3)) — use for monocular")
     parser.add_argument("--max-dt", type=float, default=0.02,
-                        help="Max time difference for association [s] "
+                        help="Max gap between the two GT samples used to interpolate [s] "
                              "(default: 0.02)")
     parser.add_argument("--rpe-delta", type=int, default=10,
                         help="Frame delta for RPE computation (default: 10)")
@@ -491,9 +543,9 @@ def main():
     print(f"       -> {len(gt['t'])} poses")
 
     # Associate
-    ei, gi = associate(est["t"], gt["t"], max_dt=args.max_dt)
+    ei, p_gt, q_gt = interpolate_gt(est["t"], gt, max_gap=args.max_dt)
     print(f"[INFO] Associated {len(ei)} / {len(est['t'])} estimated poses "
-          f"(max Δt = {args.max_dt}s)")
+          f"(GT interpolated; max GT gap = {args.max_dt}s)")
 
     if len(ei) < 3:
         print("[ERROR] Too few associations — check timestamps.", file=sys.stderr)
@@ -502,8 +554,6 @@ def main():
     p_est = est["p"][ei]
     q_est = est["q"][ei]
     t_est = est["t"][ei]
-    p_gt  = gt["p"][gi]
-    q_gt  = gt["q"][gi]
 
     # Align (ATE only). RPE must use unaligned poses: mixing Umeyama-aligned
     # positions with raw quaternions is inconsistent and can drive translation

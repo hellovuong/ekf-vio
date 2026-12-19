@@ -9,8 +9,7 @@
  */
 #pragma once
 
-#include "ekf_vio/ekf.hpp"
-#include "ekf_vio/ekf_rk4.hpp"
+#include "ekf_vio/schmidt_msckf.hpp"
 #include "ekf_vio/stereo_tracker.hpp"
 #include "ekf_vio/stereo_vo.hpp"
 
@@ -46,11 +45,10 @@ struct ImuConfig {
   double frequency;    // Hz
 };
 
-struct EkfConfig {
-  double sigma_pixel;
-  double vo_position_noise;
-  double vo_orientation_noise;
-  int landmark_max_age = 5;
+struct EstimatorConfig {
+  double sigma_pixel = 1.5;  // px, per component of [u_l, v_l, u_r]
+  int max_clones = 11;       // sliding-window size
+  int min_track_length = 3;  // observations needed to use a feature track
 };
 
 struct TrackerConfig {
@@ -86,7 +84,7 @@ struct InitialCovarianceConfig {
 struct Config {
   CameraConfig camera;
   ImuConfig imu;
-  EkfConfig ekf;
+  EstimatorConfig estimator;
   TrackerConfig tracker;
   VoConfig vo;
   InitialCovarianceConfig initial_covariance;
@@ -139,12 +137,11 @@ inline Config loadConfig(const std::string& path) {
   cfg.imu.accel_walk = imu["accel_walk"].as<double>();
   cfg.imu.frequency = imu["frequency"].as<double>();
 
-  // EKF
-  const auto& ekf = root["ekf"];
-  cfg.ekf.sigma_pixel = ekf["sigma_pixel"].as<double>();
-  cfg.ekf.vo_position_noise = ekf["vo_position_noise"].as<double>();
-  cfg.ekf.vo_orientation_noise = ekf["vo_orientation_noise"].as<double>();
-  if (ekf["landmark_max_age"]) cfg.ekf.landmark_max_age = ekf["landmark_max_age"].as<int>();
+  // Estimator (Schmidt-MSCKF)
+  const auto& est = root["estimator"];
+  cfg.estimator.sigma_pixel = est["sigma_pixel"].as<double>();
+  if (est["max_clones"]) cfg.estimator.max_clones = est["max_clones"].as<int>();
+  if (est["min_track_length"]) cfg.estimator.min_track_length = est["min_track_length"].as<int>();
 
   // Tracker
   const auto& tr = root["tracker"];
@@ -209,25 +206,16 @@ inline StereoVO::Params toVoParams(const VoConfig& vc) {
   return p;
 }
 
-inline EKF::NoiseParams toNoiseParams(const ImuConfig& imu, const EkfConfig& ekf) {
-  EKF::NoiseParams n;
-  n.sigma_gyro = imu.noise_gyro;
-  n.sigma_accel = imu.noise_accel;
-  n.sigma_gyro_bias = imu.gyro_walk;
-  n.sigma_accel_bias = imu.accel_walk;
-  n.sigma_pixel = ekf.sigma_pixel;
-  n.landmark_max_age = ekf.landmark_max_age;
-  return n;
+inline SchmidtMsckf::Params toEstimatorParams(const ImuConfig& imu, const EstimatorConfig& est) {
+  SchmidtMsckf::Params p;
+  p.imu = {.sigma_gyro = imu.noise_gyro,
+           .sigma_accel = imu.noise_accel,
+           .sigma_gyro_bias = imu.gyro_walk,
+           .sigma_accel_bias = imu.accel_walk};
+  p.sigma_pixel = est.sigma_pixel;
+  p.max_clones = est.max_clones;
+  p.min_track_length = est.min_track_length;
+  return p;
 }
 
-inline EKFRk4::NoiseParams toNoiseParamsRK4(const ImuConfig& imu, const EkfConfig& ekf) {
-  EKFRk4::NoiseParams n;
-  n.sigma_gyro = imu.noise_gyro;
-  n.sigma_accel = imu.noise_accel;
-  n.sigma_gyro_bias = imu.gyro_walk;
-  n.sigma_accel_bias = imu.accel_walk;
-  n.sigma_pixel = ekf.sigma_pixel;
-  n.landmark_max_age = ekf.landmark_max_age;
-  return n;
-}
 }  // namespace ekf_vio

@@ -52,12 +52,12 @@ find_package(spdlog REQUIRED)
 find_package(yaml-cpp REQUIRED)
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Library: ekf_vio_core  (EKF + StereoTracker)
+# Library: ekf_vio_core  (Schmidt-MSCKF + StereoTracker)
 # ──────────────────────────────────────────────────────────────────────────────
 add_library(ekf_vio_core
-    src/ekf.cpp
-    src/ekf_rk4.cpp
     src/imu_propagator.cpp
+    src/msckf_math.cpp
+    src/schmidt_msckf.cpp
     src/stereo_tracker.cpp
     src/stereo_vo.cpp
     src/stereo_rectifier.cpp
@@ -161,10 +161,12 @@ if(BUILD_TESTING)
   target_compile_options(stereo_vo_test PRIVATE ${EKF_VIO_WARN_FLAGS})
   set_target_properties(stereo_vo_test PROPERTIES CXX_CLANG_TIDY "clang-tidy;--warnings-as-errors=*")
 
-  ament_add_gtest(ekf_test test/ekf_test.cpp)
-  target_link_libraries(ekf_test ekf_vio_core)
-  target_compile_options(ekf_test PRIVATE ${EKF_VIO_WARN_FLAGS})
-  set_target_properties(ekf_test PROPERTIES CXX_CLANG_TIDY "clang-tidy;--warnings-as-errors=*")
+  # Includes a Monte Carlo simulator run: allow for Debug + coverage builds
+  ament_add_gtest(schmidt_msckf_test test/schmidt_msckf_test.cpp TIMEOUT 600)
+  target_include_directories(schmidt_msckf_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test)
+  target_link_libraries(schmidt_msckf_test ekf_vio_core)
+  target_compile_options(schmidt_msckf_test PRIVATE ${EKF_VIO_WARN_FLAGS})
+  set_target_properties(schmidt_msckf_test PROPERTIES CXX_CLANG_TIDY "clang-tidy;--warnings-as-errors=*")
 
   # Monte Carlo consistency test: allow for Debug builds (unoptimised Eigen)
   ament_add_gtest(imu_propagator_test test/imu_propagator_test.cpp TIMEOUT 300)

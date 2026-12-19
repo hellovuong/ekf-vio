@@ -1,0 +1,439 @@
+// Copyright (c) 2026, Long Vuong
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "ekf_vio/schmidt_msckf.hpp"
+
+#include "ekf_vio/msckf_math.hpp"
+#include "ekf_vio/types.hpp"
+
+#include "sim/vio_simulator.hpp"
+
+#include <cmath>
+#include <gtest/gtest.h>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using ekf_vio::Mat15;
+using ekf_vio::StereoCamera;
+namespace msckf = ekf_vio::msckf;
+namespace sim = ekf_vio::sim;
+
+Eigen::MatrixXd randomSpd(Eigen::Index n, std::mt19937& rng, double scale = 1e-2) {
+  std::normal_distribution<double> nd(0.0, 1.0);
+  Eigen::MatrixXd A(n, n);
+  for (Eigen::Index i = 0; i < A.size(); ++i)
+    A.data()[i] = nd(rng);
+  return scale * ((A * A.transpose()) + (static_cast<double>(n) * Eigen::MatrixXd::Identity(n, n)));
+}
+
+Eigen::MatrixXd randomMatrix(Eigen::Index r, Eigen::Index c, std::mt19937& rng) {
+  std::normal_distribution<double> nd(0.0, 1.0);
+  Eigen::MatrixXd A(r, c);
+  for (Eigen::Index i = 0; i < A.size(); ++i)
+    A.data()[i] = nd(rng);
+  return A;
+}
+
+struct Posterior {
+  Eigen::MatrixXd P;
+  Eigen::VectorXd dx;
+};
+
+// Reference Kalman update with isotropic noise σ²
+Posterior kalman(const Eigen::MatrixXd& P, const Eigen::MatrixXd& H, const Eigen::VectorXd& r,
+                 double sig2) {
+  Eigen::MatrixXd S = H * P * H.transpose();
+  S.diagonal().array() += sig2;
+  const Eigen::MatrixXd K = P * H.transpose() * S.inverse();
+  return {.P = P - (K * S * K.transpose()), .dx = K * r};
+}
+
+// A forward-moving stereo rig observing one point from several poses
+std::vector<Sophus::SE3d> makePoses(int n) {
+  std::vector<Sophus::SE3d> poses;
+  for (int i = 0; i < n; ++i) {
+    const double s = 0.15 * i;
+    poses.emplace_back(Sophus::SO3d::exp(Eigen::Vector3d(0.02 * i, -0.01 * i, 0.05 * i)),
+                       Eigen::Vector3d(0.1 + s, -0.05 * i, 1.0 + (0.02 * i)));
+  }
+  return poses;
+}
+
+}  // namespace
+
+// ==========================================================================
+// Projection and observation Jacobians
+// ==========================================================================
+TEST(MsckfMathTest, ProjectStereoJacobianMatchesFiniteDifference) {
+  const StereoCamera cam = sim::defaultCamera();
+  const Eigen::Vector3d p(0.4, -0.3, 3.2);
+  const Eigen::Matrix3d J = msckf::projectStereoJacobian(cam, p);
+  Eigen::Matrix3d J_fd;
+  constexpr double eps = 1e-6;
+  for (int j = 0; j < 3; ++j) {
+    const Eigen::Vector3d d = Eigen::Vector3d::Unit(j) * eps;
+    J_fd.col(j) =
+        (msckf::projectStereo(cam, p + d) - msckf::projectStereo(cam, p - d)) / (2.0 * eps);
+  }
+  EXPECT_LT((J - J_fd).cwiseAbs().maxCoeff(), 1e-5);
+}
+
+TEST(MsckfMathTest, ObservationJacobiansMatchFiniteDifference) {
+  const StereoCamera cam = sim::defaultCamera();
+  const Sophus::SE3d T_wb(Sophus::SO3d::exp(Eigen::Vector3d(0.1, -0.2, 0.7)),
+                          Eigen::Vector3d(0.5, -0.3, 1.2));
+  // A point ~4 m in front of the camera
+  const Eigen::Vector3d p_f = T_wb * (cam.T_cam_imu.inverse() * Eigen::Vector3d(0.3, -0.2, 4.0));
+  const Eigen::Vector3d z = Eigen::Vector3d::Zero();
+
+  Eigen::Vector3d r0;
+  Eigen::Matrix<double, 3, 6> Hp;
+  Eigen::Matrix3d Hf;
+  ASSERT_TRUE(msckf::linearizeObservation(cam, T_wb, p_f, z, r0, Hp, Hf));
+
+  // h = z − r; perturb pose with [δp, δθ] (R ← R Exp(δθ)) and the point
+  auto h = [&](const Sophus::SE3d& T, const Eigen::Vector3d& pf) {
+    Eigen::Vector3d r;
+    Eigen::Matrix<double, 3, 6> a;
+    Eigen::Matrix3d b;
+    msckf::linearizeObservation(cam, T, pf, z, r, a, b);
+    return Eigen::Vector3d(z - r);
+  };
+  constexpr double eps = 1e-6;
+  Eigen::Matrix<double, 3, 6> Hp_fd;
+  for (int j = 0; j < 6; ++j) {
+    Eigen::Matrix<double, 6, 1> d = Eigen::Matrix<double, 6, 1>::Zero();
+    d(j) = eps;
+    auto plus = [&](const Eigen::Matrix<double, 6, 1>& dd) {
+      return Sophus::SE3d(T_wb.so3() * Sophus::SO3d::exp(dd.tail<3>()),
+                          T_wb.translation() + dd.head<3>());
+    };
+    Hp_fd.col(j) = (h(plus(d), p_f) - h(plus(-d), p_f)) / (2.0 * eps);
+  }
+  Eigen::Matrix3d Hf_fd;
+  for (int j = 0; j < 3; ++j) {
+    const Eigen::Vector3d d = Eigen::Vector3d::Unit(j) * eps;
+    Hf_fd.col(j) = (h(T_wb, p_f + d) - h(T_wb, p_f - d)) / (2.0 * eps);
+  }
+  EXPECT_LT((Hp - Hp_fd).cwiseAbs().maxCoeff(), 1e-4);
+  EXPECT_LT((Hf - Hf_fd).cwiseAbs().maxCoeff(), 1e-4);
+  // The landmark block is minus the position block: p_c depends on p_f − p.
+  EXPECT_LT((Hf + Hp.leftCols<3>()).cwiseAbs().maxCoeff(), 1e-12);
+}
+
+// ==========================================================================
+// Triangulation
+// ==========================================================================
+TEST(MsckfMathTest, TriangulationRecoversPointFromPoorSeed) {
+  const StereoCamera cam = sim::defaultCamera();
+  const auto poses = makePoses(5);
+  const Eigen::Vector3d p_true(6.0, 0.8, 1.6);
+  std::vector<msckf::Observation> obs;
+  obs.reserve(poses.size());
+  for (const auto& T : poses) {
+    obs.push_back(
+        {.T_wb = T, .z = msckf::projectStereo(cam, cam.T_cam_imu * (T.inverse() * p_true))});
+  }
+  // Seed 40% too far
+  const Eigen::Vector3d p_c0 = cam.T_cam_imu * (poses.front().inverse() * p_true);
+  Eigen::Vector3d p_w;
+  ASSERT_TRUE(msckf::triangulate(cam, obs, p_c0 * 1.4, {}, p_w));
+  EXPECT_LT((p_w - p_true).norm(), 1e-6);
+}
+
+TEST(MsckfMathTest, TriangulationRejectsInconsistentTrack) {
+  const StereoCamera cam = sim::defaultCamera();
+  const auto poses = makePoses(5);
+  const Eigen::Vector3d p_true(6.0, 0.8, 1.6);
+  std::vector<msckf::Observation> obs;
+  obs.reserve(poses.size());
+  for (const auto& T : poses) {
+    obs.push_back(
+        {.T_wb = T, .z = msckf::projectStereo(cam, cam.T_cam_imu * (T.inverse() * p_true))});
+  }
+  obs.back().z += Eigen::Vector3d(25.0, -15.0, 25.0);  // tracking jump
+  const Eigen::Vector3d p_c0 = cam.T_cam_imu * (poses.front().inverse() * p_true);
+  Eigen::Vector3d p_w;
+  EXPECT_FALSE(msckf::triangulate(cam, obs, p_c0, {}, p_w));
+}
+
+// ==========================================================================
+// Nullspace projection
+// ==========================================================================
+TEST(MsckfMathTest, NullspaceProjectionIsOrthonormalAndAnnihilatesHf) {
+  std::mt19937 rng(3U);
+  const Eigen::Index m = 12;
+  const Eigen::MatrixXd H_f = randomMatrix(m, 3, rng);
+  Eigen::MatrixXd Q2t = Eigen::MatrixXd::Identity(m, m);  // projecting I yields Q₂ᵀ
+  Eigen::VectorXd r = Eigen::VectorXd::Zero(m);
+  msckf::nullspaceProject(Q2t, H_f, r);
+  ASSERT_EQ(Q2t.rows(), m - 3);
+  EXPECT_LT((Q2t * Q2t.transpose() - Eigen::MatrixXd::Identity(m - 3, m - 3)).cwiseAbs().maxCoeff(),
+            1e-12);
+  EXPECT_LT((Q2t * H_f).cwiseAbs().maxCoeff(), 1e-12);
+}
+
+// The projected residual does not depend on the feature error at all.
+TEST(MsckfMathTest, NullspaceResidualIndependentOfFeatureError) {
+  std::mt19937 rng(4U);
+  const Eigen::Index m = 9;
+  const Eigen::Index n = 27;
+  const Eigen::MatrixXd H_f = randomMatrix(m, 3, rng);
+  const Eigen::MatrixXd H_x0 = randomMatrix(m, n, rng);
+  const Eigen::VectorXd dx = randomMatrix(n, 1, rng);
+  Eigen::VectorXd r_o_ref;
+  for (int trial = 0; trial < 3; ++trial) {
+    const Eigen::VectorXd dpf = randomMatrix(3, 1, rng) * 10.0;
+    Eigen::MatrixXd H_x = H_x0;
+    Eigen::VectorXd r = (H_x0 * dx) + (H_f * dpf);
+    msckf::nullspaceProject(H_x, H_f, r);
+    EXPECT_LT((r - H_x * dx).cwiseAbs().maxCoeff(), 1e-10);
+    if (trial == 0) r_o_ref = r;
+    EXPECT_LT((r - r_o_ref).cwiseAbs().maxCoeff(), 1e-10);
+  }
+}
+
+// MSCKF update == EKF-SLAM update with the feature in the state (flat prior),
+// followed by marginalising the feature (Yang, Maley & Huang, IROS 2017).
+TEST(MsckfMathTest, MsckfUpdateEqualsSlamUpdateThenMarginalize) {
+  std::mt19937 rng(5U);
+  const Eigen::Index n = 27;  // IMU + 2 clones
+  const Eigen::Index m = 12;  // 4 stereo observations
+  const double sig2 = 1.5 * 1.5;
+  const Eigen::MatrixXd P = randomSpd(n, rng);
+  const Eigen::MatrixXd H_x = randomMatrix(m, n, rng);
+  const Eigen::MatrixXd H_f = randomMatrix(m, 3, rng);
+  const Eigen::VectorXd r = randomMatrix(m, 1, rng);
+
+  Eigen::MatrixXd H_o = H_x;
+  Eigen::VectorXd r_o = r;
+  msckf::nullspaceProject(H_o, H_f, r_o);
+  const Posterior msckf_post = kalman(P, H_o, r_o, sig2);
+
+  // SLAM: feature with an uninformative prior, then marginalised
+  constexpr double kFlat = 1e9;
+  Eigen::MatrixXd P_aug = Eigen::MatrixXd::Zero(n + 3, n + 3);
+  P_aug.topLeftCorner(n, n) = P;
+  P_aug.bottomRightCorner(3, 3) = Eigen::Matrix3d::Identity() * kFlat;
+  Eigen::MatrixXd H_aug(m, n + 3);
+  H_aug << H_x, H_f;
+  const Posterior slam = kalman(P_aug, H_aug, r, sig2);
+
+  const double scale = P.cwiseAbs().maxCoeff();
+  EXPECT_LT((slam.P.topLeftCorner(n, n) - msckf_post.P).cwiseAbs().maxCoeff(), 1e-6 * scale);
+  EXPECT_LT((slam.dx.head(n) - msckf_post.dx).cwiseAbs().maxCoeff(), 1e-6);
+}
+
+TEST(MsckfMathTest, QrCompressionIsLossless) {
+  std::mt19937 rng(6U);
+  const Eigen::Index n = 21;
+  const Eigen::Index m = 60;
+  const double sig2 = 2.0;
+  const Eigen::MatrixXd P = randomSpd(n, rng);
+  Eigen::MatrixXd H = randomMatrix(m, n, rng);
+  Eigen::VectorXd r = randomMatrix(m, 1, rng);
+  const Posterior full = kalman(P, H, r, sig2);
+  msckf::compressMeasurement(H, r);
+  ASSERT_EQ(H.rows(), n);
+  const Posterior comp = kalman(P, H, r, sig2);
+  EXPECT_LT((full.P - comp.P).cwiseAbs().maxCoeff(), 1e-10);
+  EXPECT_LT((full.dx - comp.dx).cwiseAbs().maxCoeff(), 1e-10);
+}
+
+TEST(MsckfMathTest, Chi2QuantileMatchesTables) {
+  // dof → χ²₀.₉₅ (exact table values)
+  const std::vector<std::pair<int, double>> table = {
+      {3, 7.8147}, {6, 12.5916}, {9, 16.9190}, {12, 21.0261}, {30, 43.7730}};
+  for (const auto& [dof, q] : table) {
+    EXPECT_NEAR(msckf::chi2Quantile95(dof), q, 0.01 * q) << "dof=" << dof;
+  }
+  // No degrees of freedom: the gate must reject (and not divide by zero)
+  EXPECT_EQ(msckf::chi2Quantile95(0), 0.0);
+}
+
+// ==========================================================================
+// Filter behaviour
+// ==========================================================================
+TEST(SchmidtMsckfTest, CloningEncodesPerfectCorrelation) {
+  std::mt19937 rng(8U);
+  const Mat15 P0 = randomSpd(15, rng);
+  ekf_vio::SchmidtMsckf filter(sim::defaultCamera(), {});
+  filter.initialize(ekf_vio::ImuState{}, P0);
+  filter.update({});  // no features: clone only
+
+  ASSERT_EQ(filter.numClones(), 1);
+  const Eigen::MatrixXd& P = filter.covariance();
+  ASSERT_EQ(P.rows(), 21);
+  const std::vector<int> sel = {0, 1, 2, 6, 7, 8};  // δp, δθ
+  for (int i = 0; i < 6; ++i) {
+    for (int j = 0; j < 6; ++j)
+      EXPECT_DOUBLE_EQ(P(15 + i, 15 + j), P0(sel[i], sel[j]));
+    for (int k = 0; k < 15; ++k)
+      EXPECT_DOUBLE_EQ(P(15 + i, k), P0(sel[i], k));
+  }
+  EXPECT_TRUE(filter.clonePose(0).matrix().isApprox(ekf_vio::ImuState{}.T_wb.matrix()));
+  const Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(P);
+  EXPECT_GT(es.eigenvalues().minCoeff(), -1e-12);  // PSD (singular by construction)
+}
+
+TEST(SchmidtMsckfTest, WindowStaysBoundedAndPropagationKeepsCrossTerms) {
+  const sim::SimConfig cfg;
+  sim::VioSimulator simu(cfg, sim::defaultCamera(), 11U);
+  ekf_vio::SchmidtMsckf::Params params;
+  params.max_clones = 5;
+  ekf_vio::SchmidtMsckf filter(simu.camera(), params);
+  filter.initialize(simu.truth(0.0), Mat15::Identity() * 1e-8);
+
+  const double dt = simu.imuDt();
+  (void)simu.imu(0.0);
+  for (int k = 1; k <= 400; ++k) {
+    filter.predict(simu.imu(k * dt), dt);
+    if (k % 10 == 0) {
+      filter.update(simu.stereoFeatures(k * dt));
+      ASSERT_LE(filter.numClones(), 5);
+      ASSERT_EQ(filter.covariance().rows(), 15 + (6 * filter.numClones()));
+    }
+  }
+  EXPECT_EQ(filter.numClones(), 5);
+  const Eigen::MatrixXd& P = filter.covariance();
+  EXPECT_LT((P - P.transpose()).cwiseAbs().maxCoeff(), 1e-15);
+  EXPECT_GT(filter.lastStats().tracks_accepted + filter.lastStats().tracks_processed, 0);
+}
+
+// ==========================================================================
+// Consistency on the simulator: 4 Monte Carlo runs × 5 s, initial error from
+// P₀.  Time-averaged ANEES of position and orientation must lie in the
+// two-sided 95% band of χ²(4·3)/4 = [1.10, 5.84], and the error must stay
+// small (the phase 0 EKF reached ANEES ~10⁶ on the same simulator).
+// ==========================================================================
+TEST(SchmidtMsckfTest, SimulatorConsistency) {
+  constexpr int runs = 4;
+  constexpr double duration = 5.0;
+  Mat15 P0 = Mat15::Zero();
+  P0.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity() * 1e-4;
+  P0.block<3, 3>(3, 3) = Eigen::Matrix3d::Identity() * 1e-4;
+  P0.block<3, 3>(6, 6) = Eigen::Matrix3d::Identity() * 1e-5;
+  P0.block<3, 3>(9, 9) = Eigen::Matrix3d::Identity() * 1e-6;
+  P0.block<3, 3>(12, 12) = Eigen::Matrix3d::Identity() * 1e-4;
+  const Eigen::LLT<Mat15> L0(P0);
+
+  double nees_pos = 0.0;
+  double nees_ori = 0.0;
+  double se_pos_final = 0.0;
+  int samples = 0;
+  for (int run = 0; run < runs; ++run) {
+    const sim::SimConfig cfg;
+    sim::VioSimulator simu(cfg, sim::defaultCamera(), 3000U + static_cast<unsigned>(run));
+    ekf_vio::SchmidtMsckf::Params params;
+    params.sigma_pixel = cfg.sigma_pixel;
+    ekf_vio::SchmidtMsckf filter(simu.camera(), params);
+
+    std::mt19937 rng(500U + static_cast<unsigned>(run));
+    std::normal_distribution<double> nd(0.0, 1.0);
+    Eigen::Matrix<double, 15, 1> zz;
+    for (int i = 0; i < 15; ++i)
+      zz(i) = nd(rng);
+    const Eigen::Matrix<double, 15, 1> e0 = L0.matrixL() * zz;
+    const ekf_vio::ImuState truth0 = simu.truth(0.0);
+    ekf_vio::ImuState x0;
+    x0.T_wb = Sophus::SE3d(truth0.T_wb.so3() * Sophus::SO3d::exp(-e0.segment<3>(6)),
+                           truth0.T_wb.translation() - e0.segment<3>(0));
+    x0.v = truth0.v - e0.segment<3>(3);
+    x0.b_g = truth0.b_g - e0.segment<3>(9);
+    x0.b_a = truth0.b_a - e0.segment<3>(12);
+    filter.initialize(x0, P0);
+
+    const double dt = simu.imuDt();
+    const int steps = static_cast<int>(duration / dt);
+    (void)simu.imu(0.0);
+    for (int k = 1; k <= steps; ++k) {
+      filter.predict(simu.imu(k * dt), dt);
+      if (k % 10 != 0) continue;
+      filter.update(simu.stereoFeatures(k * dt));
+      const auto e = sim::errorState(filter.state(), simu.truth(k * dt));
+      const Mat15 P = filter.imuCovariance();
+      nees_pos += sim::nees(e, P, 0, 3);
+      nees_ori += sim::nees(e, P, 6, 3);
+      ++samples;
+      if (k == steps) se_pos_final += e.segment<3>(0).squaredNorm();
+    }
+  }
+  const double anees_pos = nees_pos / samples;
+  const double anees_ori = nees_ori / samples;
+  const double rmse_pos = std::sqrt(se_pos_final / runs);
+  RecordProperty("anees_pos", std::to_string(anees_pos));
+  RecordProperty("anees_ori", std::to_string(anees_ori));
+  RecordProperty("rmse_pos_final", std::to_string(rmse_pos));
+  EXPECT_GT(anees_pos, 1.10);
+  EXPECT_LT(anees_pos, 5.84);
+  EXPECT_GT(anees_ori, 1.10);
+  EXPECT_LT(anees_ori, 5.84);
+  EXPECT_LT(rmse_pos, 0.1);
+}
+
+TEST(SchmidtMsckfTest, RejectsInvalidParameters) {
+  const StereoCamera cam = sim::defaultCamera();
+  ekf_vio::SchmidtMsckf::Params p;
+  p.min_track_length = 1;  // 3·1 − 3 = 0 rows after the nullspace projection
+  EXPECT_THROW(ekf_vio::SchmidtMsckf(cam, p), std::invalid_argument);
+  p = {};
+  p.max_clones = 1;
+  EXPECT_THROW(ekf_vio::SchmidtMsckf(cam, p), std::invalid_argument);
+  p = {};
+  p.sigma_pixel = 0.0;
+  EXPECT_THROW(ekf_vio::SchmidtMsckf(cam, p), std::invalid_argument);
+  p = {};
+  p.min_track_length = 2;
+  p.max_clones = 2;
+  EXPECT_NO_THROW(ekf_vio::SchmidtMsckf(cam, p));
+}
+
+TEST(SchmidtMsckfTest, UpdatesCorrectClonesAndKeepCovariancePsd) {
+  const sim::SimConfig cfg;
+  sim::VioSimulator simu(cfg, sim::defaultCamera(), 5U);
+  const ekf_vio::SchmidtMsckf::Params params;
+  ekf_vio::SchmidtMsckf filter(simu.camera(), params);
+  filter.initialize(simu.truth(0.0), Mat15::Identity() * 1e-6);
+
+  const double dt = simu.imuDt();
+  (void)simu.imu(0.0);
+  int clone_corrections = 0;
+  for (int k = 1; k <= 600; ++k) {
+    filter.predict(simu.imu(k * dt), dt);
+    if (k % 10 != 0) continue;
+    // Poses of the clones that exist before this update (the update adds one
+    // clone at the back and may drop the oldest one)
+    std::vector<Sophus::SE3d> before;
+    before.reserve(static_cast<std::size_t>(filter.numClones()));
+    for (int i = 0; i < filter.numClones(); ++i)
+      before.push_back(filter.clonePose(i));
+    filter.update(simu.stereoFeatures(k * dt));
+
+    const Eigen::MatrixXd& P = filter.covariance();
+    ASSERT_LT((P - P.transpose()).cwiseAbs().maxCoeff(), 1e-12);
+    const Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(P);
+    ASSERT_GT(es.eigenvalues().minCoeff(), -1e-12);
+
+    if (filter.lastStats().tracks_accepted == 0 || before.empty()) continue;
+    // Clone i before the update is clone i − dropped after it
+    const int dropped = static_cast<int>(before.size()) + 1 - filter.numClones();
+    for (int i = dropped; i < static_cast<int>(before.size()); ++i) {
+      const double moved =
+          (before[static_cast<std::size_t>(i)].inverse() * filter.clonePose(i - dropped))
+              .log()
+              .norm();
+      if (moved > 1e-12) {
+        ++clone_corrections;
+        break;
+      }
+    }
+  }
+  // Every accepted update must move the window, not only the IMU state
+  EXPECT_GT(clone_corrections, 10);
+  EXPECT_GT(filter.lastStats().nis_dof, 0);
+}
