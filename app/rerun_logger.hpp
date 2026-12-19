@@ -51,7 +51,7 @@ struct VioFrame {
 
   ImuState prior;      // before the visual update
   ImuState posterior;  // after it
-  Mat15 covariance = Mat15::Zero();
+  ImuMat covariance = ImuMat::Zero();
   std::vector<Sophus::SE3d> clones;
   struct Landmark {
     Eigen::Vector3d position;

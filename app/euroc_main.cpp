@@ -230,12 +230,13 @@ int main(int argc, char** argv) {
             log->info("No ground truth; starting at identity");
           }
           const auto& ic = cfg.initial_covariance;
-          Mat15 P0 = Mat15::Zero();
+          ImuMat P0 = ImuMat::Zero();
           P0.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity() * ic.position;
           P0.block<3, 3>(3, 3) = Eigen::Matrix3d::Identity() * ic.velocity;
           P0.block<3, 3>(6, 6) = Eigen::Matrix3d::Identity() * ic.orientation;
           P0.block<3, 3>(9, 9) = Eigen::Matrix3d::Identity() * ic.gyro_bias;
           P0.block<3, 3>(12, 12) = Eigen::Matrix3d::Identity() * ic.accel_bias;
+          P0.block<3, 3>(15, 15) = Eigen::Matrix3d::Identity() * ic.gyro_scale;
           estimator.initialize(x0, P0);
           initialized = true;
           last_imu_time = stereo.timestamp;
@@ -300,8 +301,8 @@ int main(int argc, char** argv) {
           frame.clones.reserve(static_cast<std::size_t>(estimator.numClones()));
           for (int i = 0; i < estimator.numClones(); ++i)
             frame.clones.push_back(estimator.clonePose(i));
-          // Landmark blocks follow the IMU (15) and the clones (6 each) in P
-          const Eigen::Index landmark_start = 15 + (Eigen::Index{6} * estimator.numClones());
+          // Landmark blocks follow the IMU (18) and the clones (6 each) in P
+          const Eigen::Index landmark_start = ERR_DIM + (Eigen::Index{6} * estimator.numClones());
           frame.landmarks.reserve(static_cast<std::size_t>(estimator.numLandmarks()));
           for (int j = 0; j < estimator.numLandmarks(); ++j) {
             const Eigen::Index c = landmark_start + (Eigen::Index{3} * j);

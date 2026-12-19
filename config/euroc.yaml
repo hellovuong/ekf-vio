@@ -40,6 +40,7 @@ imu:
   noise_accel: 2.0e-3       # m/s²/√Hz
   gyro_walk:   1.9393e-5    # rad/s²/√Hz
   accel_walk:  3.0e-3       # m/s³/√Hz
+  gyro_scale_walk: 1.0e-5   # 1/s/√Hz, scale drift (temperature); chosen on TUM-VI
   frequency:   200.0        # Hz
 
 # ── Estimator (Schmidt-MSCKF) ─────────────────────────────────
@@ -75,3 +76,4 @@ initial_covariance:
   orientation: 1.0e-5    # ~0.18 deg
   gyro_bias:   1.0e-6    # ~1e-3 rad/s
   accel_bias:  1.0e-4    # ~0.01 m/s^2
+  gyro_scale:  2.5e-5    # 0.5 %, always estimated from zero

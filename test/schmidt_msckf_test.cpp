@@ -20,7 +20,9 @@
 
 namespace {
 
-using ekf_vio::Mat15;
+using ekf_vio::ERR_DIM;
+using ekf_vio::ImuMat;
+using ekf_vio::ImuVec;
 using ekf_vio::StereoCamera;
 namespace msckf = ekf_vio::msckf;
 namespace sim = ekf_vio::sim;
@@ -78,7 +80,7 @@ struct NoiseFreeRig {
   explicit NoiseFreeRig(const ekf_vio::SchmidtMsckf::Params& params) : filter(cam, params) {
     ekf_vio::ImuState x0;
     x0.v = Eigen::Vector3d(0.0, 0.5, 0.0);
-    filter.initialize(x0, Mat15::Identity() * 1e-6);
+    filter.initialize(x0, ImuMat::Identity() * 1e-6);
   }
 
   void predict() {
@@ -462,20 +464,20 @@ TEST(MsckfMathTest, Chi2QuantileMatchesTables) {
 // ==========================================================================
 TEST(SchmidtMsckfTest, CloningEncodesPerfectCorrelation) {
   std::mt19937 rng(8U);
-  const Mat15 P0 = randomSpd(15, rng);
+  const ImuMat P0 = randomSpd(ERR_DIM, rng);
   ekf_vio::SchmidtMsckf filter(sim::defaultCamera(), {});
   filter.initialize(ekf_vio::ImuState{}, P0);
   filter.update({});  // no features: clone only
 
   ASSERT_EQ(filter.numClones(), 1);
   const Eigen::MatrixXd& P = filter.covariance();
-  ASSERT_EQ(P.rows(), 21);
+  ASSERT_EQ(P.rows(), ERR_DIM + 6);
   const std::vector<int> sel = {0, 1, 2, 6, 7, 8};  // δp, δθ
   for (int i = 0; i < 6; ++i) {
     for (int j = 0; j < 6; ++j)
-      EXPECT_DOUBLE_EQ(P(15 + i, 15 + j), P0(sel[i], sel[j]));
-    for (int k = 0; k < 15; ++k)
-      EXPECT_DOUBLE_EQ(P(15 + i, k), P0(sel[i], k));
+      EXPECT_DOUBLE_EQ(P(ERR_DIM + i, ERR_DIM + j), P0(sel[i], sel[j]));
+    for (int k = 0; k < ERR_DIM; ++k)
+      EXPECT_DOUBLE_EQ(P(ERR_DIM + i, k), P0(sel[i], k));
   }
   EXPECT_TRUE(filter.clonePose(0).matrix().isApprox(ekf_vio::ImuState{}.T_wb.matrix()));
   const Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(P);
@@ -488,7 +490,7 @@ TEST(SchmidtMsckfTest, WindowStaysBoundedAndPropagationKeepsCrossTerms) {
   ekf_vio::SchmidtMsckf::Params params;
   params.max_clones = 5;
   ekf_vio::SchmidtMsckf filter(simu.camera(), params);
-  filter.initialize(simu.truth(0.0), Mat15::Identity() * 1e-8);
+  filter.initialize(simu.truth(0.0), ImuMat::Identity() * 1e-8);
 
   const double dt = simu.imuDt();
   (void)simu.imu(0.0);
@@ -498,7 +500,7 @@ TEST(SchmidtMsckfTest, WindowStaysBoundedAndPropagationKeepsCrossTerms) {
       filter.update(simu.stereoFeatures(k * dt));
       ASSERT_LE(filter.numClones(), 5);
       ASSERT_EQ(filter.covariance().rows(),
-                15 + (6 * filter.numClones()) + (3 * filter.numLandmarks()));
+                ERR_DIM + (6 * filter.numClones()) + (3 * filter.numLandmarks()));
     }
   }
   EXPECT_EQ(filter.numClones(), 5);
@@ -516,13 +518,14 @@ TEST(SchmidtMsckfTest, WindowStaysBoundedAndPropagationKeepsCrossTerms) {
 TEST(SchmidtMsckfTest, SimulatorConsistency) {
   constexpr int runs = 4;
   constexpr double duration = 5.0;
-  Mat15 P0 = Mat15::Zero();
+  ImuMat P0 = ImuMat::Zero();
   P0.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity() * 1e-4;
   P0.block<3, 3>(3, 3) = Eigen::Matrix3d::Identity() * 1e-4;
   P0.block<3, 3>(6, 6) = Eigen::Matrix3d::Identity() * 1e-5;
   P0.block<3, 3>(9, 9) = Eigen::Matrix3d::Identity() * 1e-6;
   P0.block<3, 3>(12, 12) = Eigen::Matrix3d::Identity() * 1e-4;
-  const Eigen::LLT<Mat15> L0(P0);
+  P0.block<3, 3>(15, 15) = Eigen::Matrix3d::Identity() * 2.5e-5;
+  const Eigen::LLT<ImuMat> L0(P0);
 
   double nees_pos = 0.0;
   double nees_ori = 0.0;
@@ -537,10 +540,10 @@ TEST(SchmidtMsckfTest, SimulatorConsistency) {
 
     std::mt19937 rng(500U + static_cast<unsigned>(run));
     std::normal_distribution<double> nd(0.0, 1.0);
-    Eigen::Matrix<double, 15, 1> zz;
-    for (int i = 0; i < 15; ++i)
+    ImuVec zz;
+    for (int i = 0; i < ERR_DIM; ++i)
       zz(i) = nd(rng);
-    const Eigen::Matrix<double, 15, 1> e0 = L0.matrixL() * zz;
+    const ImuVec e0 = L0.matrixL() * zz;
     const ekf_vio::ImuState truth0 = simu.truth(0.0);
     ekf_vio::ImuState x0;
     x0.T_wb = Sophus::SE3d(truth0.T_wb.so3() * Sophus::SO3d::exp(-e0.segment<3>(6)),
@@ -548,6 +551,7 @@ TEST(SchmidtMsckfTest, SimulatorConsistency) {
     x0.v = truth0.v - e0.segment<3>(3);
     x0.b_g = truth0.b_g - e0.segment<3>(9);
     x0.b_a = truth0.b_a - e0.segment<3>(12);
+    x0.s_g = truth0.s_g - e0.segment<3>(15);
     filter.initialize(x0, P0);
 
     const double dt = simu.imuDt();
@@ -558,7 +562,7 @@ TEST(SchmidtMsckfTest, SimulatorConsistency) {
       if (k % 10 != 0) continue;
       filter.update(simu.stereoFeatures(k * dt));
       const auto e = sim::errorState(filter.state(), simu.truth(k * dt));
-      const Mat15 P = filter.imuCovariance();
+      const ImuMat P = filter.imuCovariance();
       nees_pos += sim::nees(e, P, 0, 3);
       nees_ori += sim::nees(e, P, 6, 3);
       ++samples;
@@ -576,6 +580,34 @@ TEST(SchmidtMsckfTest, SimulatorConsistency) {
   EXPECT_GT(anees_ori, 1.10);
   EXPECT_LT(anees_ori, 5.84);
   EXPECT_LT(rmse_pos, 0.1);
+}
+
+// A constant gyro scale error must end up in s_g, from a zero initial guess.
+TEST(SchmidtMsckfTest, EstimatesGyroScale) {
+  sim::SimConfig cfg;
+  cfg.gyro_scale = Eigen::Vector3d(0.0, 0.0, 0.01);
+  sim::VioSimulator simu(cfg, sim::defaultCamera(), 41U);
+  ekf_vio::SchmidtMsckf::Params params;
+  params.sigma_pixel = cfg.sigma_pixel;
+  ekf_vio::SchmidtMsckf filter(simu.camera(), params);
+  ekf_vio::ImuState x0 = simu.truth(0.0);
+  x0.s_g.setZero();
+  ImuMat P0 = ImuMat::Identity() * 1e-6;
+  P0.block<3, 3>(15, 15) = Eigen::Matrix3d::Identity() * 1e-4;  // (1 %)²
+  filter.initialize(x0, P0);
+
+  const double dt = simu.imuDt();
+  (void)simu.imu(0.0);
+  for (int k = 1; k <= 4000; ++k) {  // 20 s
+    filter.predict(simu.imu(k * dt), dt);
+    if (k % 10 == 0) filter.update(simu.stereoFeatures(k * dt));
+  }
+  const double sigma = std::sqrt(filter.imuCovariance()(17, 17));
+  const double s = filter.state().s_g.z();
+  RecordProperty("scale_z", std::to_string(s));
+  RecordProperty("sigma_z", std::to_string(sigma));
+  EXPECT_LT(sigma, 0.003);  // the data are informative: 1 % before
+  EXPECT_NEAR(s, 0.01, 3.0 * sigma);
 }
 
 TEST(SchmidtMsckfTest, RejectsInvalidParameters) {
@@ -603,7 +635,7 @@ TEST(SchmidtMsckfTest, UpdatesCorrectClonesAndKeepCovariancePsd) {
   sim::VioSimulator simu(cfg, sim::defaultCamera(), 5U);
   const ekf_vio::SchmidtMsckf::Params params;
   ekf_vio::SchmidtMsckf filter(simu.camera(), params);
-  filter.initialize(simu.truth(0.0), Mat15::Identity() * 1e-6);
+  filter.initialize(simu.truth(0.0), ImuMat::Identity() * 1e-6);
 
   const double dt = simu.imuDt();
   (void)simu.imu(0.0);
@@ -650,7 +682,7 @@ TEST(SchmidtMsckfTest, PromotesLongTracksToLandmarksWithinTheCap) {
     ekf_vio::SchmidtMsckf::Params params;
     params.max_landmarks = cap;
     ekf_vio::SchmidtMsckf filter(simu.camera(), params);
-    filter.initialize(simu.truth(0.0), Mat15::Identity() * 1e-6);
+    filter.initialize(simu.truth(0.0), ImuMat::Identity() * 1e-6);
     const double dt = simu.imuDt();
     (void)simu.imu(0.0);
     int landmark_updates = 0;
@@ -707,8 +739,8 @@ TEST(SchmidtMsckfTest, ZeroLandmarkCapIsWindowOnlyAndReproducible) {
   sim::VioSimulator simu(cfg, sim::defaultCamera(), 7U);
   ekf_vio::SchmidtMsckf a(simu.camera(), params);
   ekf_vio::SchmidtMsckf b(simu.camera(), params);
-  a.initialize(simu.truth(0.0), Mat15::Identity() * 1e-6);
-  b.initialize(simu.truth(0.0), Mat15::Identity() * 1e-6);
+  a.initialize(simu.truth(0.0), ImuMat::Identity() * 1e-6);
+  b.initialize(simu.truth(0.0), ImuMat::Identity() * 1e-6);
   const double dt = simu.imuDt();
   (void)simu.imu(0.0);
   int accepted = 0;
@@ -725,7 +757,7 @@ TEST(SchmidtMsckfTest, ZeroLandmarkCapIsWindowOnlyAndReproducible) {
     ASSERT_EQ(a.numLandmarks(), 0);
     ASSERT_EQ(a.lastStats().landmarks_promoted, 0);
     ASSERT_EQ(a.lastStats().landmark_obs, 0);
-    ASSERT_EQ(a.covariance().rows(), 15 + (6 * a.numClones()));
+    ASSERT_EQ(a.covariance().rows(), ERR_DIM + (6 * a.numClones()));
     accepted += a.lastStats().tracks_accepted;
 
     ASSERT_EQ(a.covariance().rows(), b.covariance().rows());
@@ -769,18 +801,18 @@ TEST(SchmidtMsckfTest, RemovingMiddleLandmarkKeepsTheOthersConsistent) {
   EXPECT_TRUE((rig.filter.landmarkPosition(0).array() == p_first.array()).all());
   EXPECT_TRUE((rig.filter.landmarkPosition(1).array() == p_last.array()).all());
 
-  // Expected P.  Before: [IMU 15 | 3 clones 18 | 3 landmarks 9] = 42
-  ASSERT_EQ(P0.rows(), 42);
-  Eigen::MatrixXd T = Eigen::MatrixXd::Zero(48, 42);  // stochastic cloning at 33
-  T.topLeftCorner(33, 33).setIdentity();
-  T.block<3, 3>(33, 0).setIdentity();
-  T.block<3, 3>(36, 6).setIdentity();
+  // Expected P.  Before: [IMU 18 | 3 clones 18 | 3 landmarks 9] = 45
+  ASSERT_EQ(P0.rows(), 45);
+  Eigen::MatrixXd T = Eigen::MatrixXd::Zero(51, 45);  // stochastic cloning at 36
+  T.topLeftCorner(36, 36).setIdentity();
+  T.block<3, 3>(36, 0).setIdentity();
+  T.block<3, 3>(39, 6).setIdentity();
   T.bottomRightCorner(9, 9).setIdentity();
-  // Landmarks start at 39; drop the middle one (42..44)
-  Eigen::MatrixXd P = withoutBlock(T * P0 * T.transpose(), 42, 3);
+  // Landmarks start at 42; drop the middle one (45..47)
+  Eigen::MatrixXd P = withoutBlock(T * P0 * T.transpose(), 45, 3);
   const Eigen::MatrixXd P_LL = P.bottomRightCorner(6, 6);
 
-  Eigen::MatrixXd H = Eigen::MatrixXd::Zero(6, 45);
+  Eigen::MatrixXd H = Eigen::MatrixXd::Zero(6, 48);
   Eigen::VectorXd r(6);
   for (Eigen::Index j = 0; j < 2; ++j) {
     const auto& f = features[static_cast<std::size_t>(j)];
@@ -789,13 +821,13 @@ TEST(SchmidtMsckfTest, RemovingMiddleLandmarkKeepsTheOthersConsistent) {
     Eigen::Matrix3d Hf;
     ASSERT_TRUE(msckf::linearizeObservation(rig.cam, T_new, j == 0 ? p_first : p_last,
                                             Eigen::Vector3d(f.u_l, f.v_l, f.u_r), rj, Hp, Hf));
-    H.block<3, 6>(3 * j, 33) = Hp;
-    H.block<3, 3>(3 * j, 39 + (3 * j)) = Hf;
+    H.block<3, 6>(3 * j, 36) = Hp;
+    H.block<3, 3>(3 * j, 42 + (3 * j)) = Hf;
     r.segment<3>(3 * j) = rj;
   }
   Eigen::VectorXd dx;
-  ASSERT_TRUE(msckf::schmidtUpdate(P, 39, 0, H, r, params.sigma_pixel * params.sigma_pixel, dx));
-  P = withoutBlock(P, 15, 6);  // oldest clone
+  ASSERT_TRUE(msckf::schmidtUpdate(P, 42, 0, H, r, params.sigma_pixel * params.sigma_pixel, dx));
+  P = withoutBlock(P, ERR_DIM, 6);  // oldest clone
 
   const Eigen::MatrixXd& P_est = rig.filter.covariance();
   ASSERT_EQ(P_est.rows(), P.rows());
@@ -813,7 +845,7 @@ TEST(SchmidtMsckfTest, RemovingMiddleLandmarkKeepsTheOthersConsistent) {
 
 TEST(SchmidtMsckfTest, AccessorsCheckBounds) {
   ekf_vio::SchmidtMsckf filter(sim::defaultCamera(), {});
-  filter.initialize(ekf_vio::ImuState{}, Mat15::Identity() * 1e-6);
+  filter.initialize(ekf_vio::ImuState{}, ImuMat::Identity() * 1e-6);
   EXPECT_THROW((void)filter.clonePose(0), std::out_of_range);
   EXPECT_THROW((void)filter.landmarkPosition(0), std::out_of_range);
   filter.update({});
@@ -832,8 +864,8 @@ TEST(SchmidtMsckfTest, DiagnosticsMatchStatsAndDoNotChangeEstimate) {
   Filter plain(simu.camera(), params);
   Filter traced(simu.camera(), params);
   traced.setDiagnostics(true);
-  plain.initialize(simu.truth(0.0), Mat15::Identity() * 1e-6);
-  traced.initialize(simu.truth(0.0), Mat15::Identity() * 1e-6);
+  plain.initialize(simu.truth(0.0), ImuMat::Identity() * 1e-6);
+  traced.initialize(simu.truth(0.0), ImuMat::Identity() * 1e-6);
 
   const double dt = simu.imuDt();
   (void)simu.imu(0.0);
@@ -920,11 +952,11 @@ TEST(SchmidtMsckfTest, FirstEstimatesJacobiansAddNoYawInformation) {
   ekf_vio::SchmidtMsckf filter(simu.camera(), params);
   const ekf_vio::ImuState x0 = simu.truth(0.0);
   const Eigen::Vector3d g = Eigen::Vector3d::UnitZ();
-  Eigen::Matrix<double, 15, 1> N = Eigen::Matrix<double, 15, 1>::Zero();
+  ImuVec N = ImuVec::Zero();
   N.segment<3>(0) = g.cross(x0.T_wb.translation());
   N.segment<3>(3) = g.cross(x0.v);
   N.segment<3>(6) = x0.T_wb.rotationMatrix().transpose() * g;
-  filter.initialize(x0, Mat15(Mat15::Identity() * 1e-6 + s2 * N * N.transpose()));
+  filter.initialize(x0, ImuMat(ImuMat::Identity() * 1e-6 + s2 * N * N.transpose()));
 
   const double dt = simu.imuDt();
   (void)simu.imu(0.0);
@@ -955,13 +987,13 @@ TEST(SchmidtMsckfTest, FirstEstimatesJacobiansKeepYawDirectionOfFullState) {
   ekf_vio::SchmidtMsckf a(simu.camera(), params);
   ekf_vio::SchmidtMsckf b(simu.camera(), params);
   const ekf_vio::ImuState x0 = simu.truth(0.0);
-  Eigen::Matrix<double, 15, 1> n0 = Eigen::Matrix<double, 15, 1>::Zero();
+  ImuVec n0 = ImuVec::Zero();
   n0.segment<3>(0) = g.cross(x0.T_wb.translation());
   n0.segment<3>(3) = g.cross(x0.v);
   n0.segment<3>(6) = x0.T_wb.rotationMatrix().transpose() * g;
-  const Mat15 P0 = Mat15::Identity() * 1e-6;
+  const ImuMat P0 = ImuMat::Identity() * 1e-6;
   a.initialize(x0, P0);
-  b.initialize(x0, Mat15(P0 + s2 * n0 * n0.transpose()));
+  b.initialize(x0, ImuMat(P0 + s2 * n0 * n0.transpose()));
 
   const double dt = simu.imuDt();
   (void)simu.imu(0.0);
@@ -992,10 +1024,12 @@ TEST(SchmidtMsckfTest, FirstEstimatesJacobiansKeepYawDirectionOfFullState) {
   constexpr double tol = 0.02;
   for (int i = 0; i < a.numClones(); ++i) {
     const Sophus::SE3d T = a.clonePose(i);
-    EXPECT_LT((n.segment<3>(15 + (6 * i)) - g.cross(T.translation())).norm(), tol) << i;
-    EXPECT_LT((n.segment<3>(18 + (6 * i)) - T.rotationMatrix().transpose() * g).norm(), tol) << i;
+    EXPECT_LT((n.segment<3>(ERR_DIM + (6 * i)) - g.cross(T.translation())).norm(), tol) << i;
+    EXPECT_LT((n.segment<3>(ERR_DIM + 3 + (6 * i)) - T.rotationMatrix().transpose() * g).norm(),
+              tol)
+        << i;
   }
-  const Eigen::Index l0 = 15 + (6 * static_cast<Eigen::Index>(a.numClones()));
+  const Eigen::Index l0 = ERR_DIM + (6 * static_cast<Eigen::Index>(a.numClones()));
   for (int j = 0; j < a.numLandmarks(); ++j) {
     EXPECT_LT(
         (n.segment<3>(l0 + (3 * static_cast<Eigen::Index>(j))) - g.cross(a.landmarkPosition(j)))

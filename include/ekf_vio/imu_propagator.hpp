@@ -26,7 +26,10 @@ namespace ekf_vio {
 //    - falls back to zero-order hold on the first step, or when the buffered
 //      sample does not bracket dt (e.g. after the caller skipped a gap)
 //
-//  Error-state order: [δp, δv, δθ, δb_g, δb_a], with R_true = R̂ Exp(δθ).
+//  Error-state order: [δp, δv, δθ, δb_g, δb_a, δs_g], with R_true = R̂ Exp(δθ).
+//
+//  Gyro model:  ω = (1 + s_g) ∘ (ω_meas − b_g).  The scale s_g is a
+//  random walk, like the biases.
 //
 //  Reference: maplab imu_integrator (imu-integrator-inl.h)
 // ===========================================================================
@@ -37,19 +40,28 @@ class ImuPropagator {
     double sigma_accel = 2.0000e-3;       // m/s²/√Hz
     double sigma_gyro_bias = 1.9393e-5;   // rad/s²/√Hz
     double sigma_accel_bias = 3.0000e-5;  // m/s³/√Hz
+    double sigma_gyro_scale = 0.0;        // 1/s/√Hz; 0 = constant scale
   };
 
   struct Transition {
-    Mat15 Phi;  // error-state transition over the step
-    Mat15 Q_d;  // discrete process noise accumulated over the step
+    ImuMat Phi;  // error-state transition over the step
+    ImuMat Q_d;  // discrete process noise accumulated over the step
   };
 
   explicit ImuPropagator(const NoiseParams& noise);
 
   // Integrate the nominal state over dt [s] using the reading `imu` (taken at
-  // the end of the interval) and the buffered previous reading.  Biases are
-  // held constant.  Returns Φ and Q_d for the step.
-  Transition propagate(ImuState& x, const ImuData& imu, double dt);
+  // the end of the interval) and the buffered previous reading.  Biases and
+  // scale are held constant.  Returns Φ and Q_d for the step.
+  Transition propagate(ImuState& x, const ImuData& imu, double dt) {
+    return propagate(x, imu, dt, x.b_g, x.s_g);
+  }
+  // The same with the gyro bias and scale columns of Φ evaluated at (b_lin, s_lin).
+  // At a constant rate, δb_g = diag((ω_meas − b_g) / (1 + s_g)) δs_g is unobservable.
+  // Bias and scale have the identity in Φ, so this direction must not change between
+  // steps: b_lin and s_lin must stay the same for the whole run.
+  Transition propagate(ImuState& x, const ImuData& imu, double dt, const Eigen::Vector3d& b_lin,
+                       const Eigen::Vector3d& s_lin);
 
   // First-estimates form of the θ column of Φ for a step x0 → x1:
   //   Φ_θθ = R1ᵀ R0
@@ -60,20 +72,23 @@ class ImuPropagator {
   // directions exact:  Φ N(x0) = N(x1), where N spans global position and yaw.
   // Apply it on every step, not only the first after an update: elsewhere it
   // changes Φ by the integration error only (~1e-8), but removes it along N.
-  static void applyFirstEstimates(Mat15& Phi, const ImuState& x0, const ImuState& x1, double dt);
+  static void applyFirstEstimates(ImuMat& Phi, const ImuState& x0, const ImuState& x1, double dt);
 
   // Forget the buffered previous reading (next step uses zero-order hold).
   void reset() { has_prev_imu_ = false; }
 
-  // Continuous-time error-state Jacobian F (15×15) at rotation R.
-  static Mat15 computeF(const Eigen::Vector3d& omega_c, const Eigen::Vector3d& a_c,
-                        const Eigen::Matrix3d& R);
+  // Continuous-time error-state Jacobian F (18×18) at rotation R, for the corrected
+  // readings omega_c = (1 + s_g) ∘ (ω_meas − b_g) and a_c = a_meas − b_a.  omega_lin =
+  // ω_meas − b_lin and s_lin are used in the gyro bias and scale columns.
+  static ImuMat computeF(const Eigen::Vector3d& omega_c, const Eigen::Vector3d& a_c,
+                         const Eigen::Matrix3d& R, const Eigen::Vector3d& omega_lin,
+                         const Eigen::Vector3d& s_lin);
 
   // GQGᵀ — constant because every G block is ±I or ±R and R Rᵀ = I.
-  [[nodiscard]] const Mat15& gqgt() const { return gqgt_; }
+  [[nodiscard]] const ImuMat& gqgt() const { return gqgt_; }
 
  private:
-  Mat15 gqgt_;
+  ImuMat gqgt_;
   ImuData prev_imu_{};
   bool has_prev_imu_ = false;
 };

@@ -17,32 +17,35 @@
 
 namespace {
 
+using ekf_vio::ERR_DIM;
 using ekf_vio::ImuData;
+using ekf_vio::ImuMat;
 using ekf_vio::ImuPropagator;
 using ekf_vio::ImuState;
-using ekf_vio::Mat15;
-using Vec15 = Eigen::Matrix<double, 15, 1>;
+using ekf_vio::ImuVec;
 
 ImuPropagator::NoiseParams defaultNoise() {
   return {.sigma_gyro = 1.7e-4,
           .sigma_accel = 2.0e-3,
           .sigma_gyro_bias = 1.9e-5,
-          .sigma_accel_bias = 3.0e-5};
+          .sigma_accel_bias = 3.0e-5,
+          .sigma_gyro_scale = 1.0e-5};
 }
 
 // x ⊞ δx with the filter's convention (R ← R Exp(δθ))
-ImuState boxplus(const ImuState& x, const Vec15& dx) {
+ImuState boxplus(const ImuState& x, const ImuVec& dx) {
   ImuState y = x;
   y.T_wb.translation() += dx.segment<3>(0);
   y.v += dx.segment<3>(3);
   y.T_wb.so3() = x.T_wb.so3() * Sophus::SO3d::exp(dx.segment<3>(6));
   y.b_g += dx.segment<3>(9);
   y.b_a += dx.segment<3>(12);
+  y.s_g += dx.segment<3>(15);
   return y;
 }
 
 // y ⊟ x  (inverse of boxplus)
-Vec15 boxminus(const ImuState& y, const ImuState& x) {
+ImuVec boxminus(const ImuState& y, const ImuState& x) {
   return ekf_vio::sim::errorState(x, y);
 }
 
@@ -173,9 +176,10 @@ TEST(ImuPropagatorTest, TransitionMatchesFiniteDifference) {
   for (int k = 0; k <= steps; ++k)
     stream.push_back(sim.imu(k * dt));
 
-  const ImuState x0 = sim.truth(0.0);
+  ImuState x0 = sim.truth(0.0);
+  x0.s_g = Eigen::Vector3d(0.02, -0.03, 0.01);  // large, so a wrong factor shows
 
-  auto run = [&](const ImuState& start, Mat15* Phi_total) {
+  auto run = [&](const ImuState& start, ImuMat* Phi_total) {
     ImuPropagator prop(defaultNoise());
     ImuState x = start;
     // Prime the buffer so every step interpolates (matches the production path)
@@ -189,13 +193,13 @@ TEST(ImuPropagatorTest, TransitionMatchesFiniteDifference) {
     return x;
   };
 
-  Mat15 Phi;
+  ImuMat Phi;
   const ImuState x_nom = run(x0, &Phi);
 
-  Mat15 Phi_fd;
+  ImuMat Phi_fd;
   constexpr double eps = 1e-6;
-  for (int j = 0; j < 15; ++j) {
-    Vec15 d = Vec15::Zero();
+  for (int j = 0; j < ERR_DIM; ++j) {
+    ImuVec d = ImuVec::Zero();
     d(j) = eps;
     const ImuState xp = run(boxplus(x0, d), nullptr);
     const ImuState xm = run(boxplus(x0, -d), nullptr);
@@ -224,28 +228,32 @@ TEST(ImuPropagatorTest, ProcessNoiseIsSymmetricPsdAndFirstOrderCorrect) {
   constexpr double dt = 1e-4;
   const auto tr = prop.propagate(x, imu, dt);
   EXPECT_LT((tr.Q_d - tr.Q_d.transpose()).cwiseAbs().maxCoeff(), 1e-20);
-  const Eigen::SelfAdjointEigenSolver<Mat15> es(tr.Q_d);
+  const Eigen::SelfAdjointEigenSolver<ImuMat> es(tr.Q_d);
   EXPECT_GE(es.eigenvalues().minCoeff(), -1e-20);
-  const Mat15 first_order = prop.gqgt() * dt;
+  const ImuMat first_order = prop.gqgt() * dt;
   EXPECT_LT((tr.Q_d - first_order).cwiseAbs().maxCoeff(), 1e-3 * first_order.cwiseAbs().maxCoeff());
+  // Too small for the check above: the random walk of the gyro scale
+  for (int i = 15; i < ERR_DIM; ++i)
+    EXPECT_NEAR(tr.Q_d(i, i), 1.0e-5 * 1.0e-5 * dt, 1e-3 * 1.0e-10 * dt);
 }
 
 // ==========================================================================
 // IMU-only consistency: with no updates, the propagated covariance must
 // describe the actual error.  50 Monte Carlo runs × 2 s on the simulator;
-// the initial error is drawn from P₀.  ANEES of the full 15-dim error at the
-// end must lie in the two-sided 99% band of χ²(50·15)/50 = [13.1, 17.1].
+// the initial error is drawn from P₀.  ANEES of the full 18-dim error at the
+// end must lie in the two-sided 99% band of χ²(50·18)/50 = [15.9, 20.3].
 // ==========================================================================
 TEST(ImuPropagatorTest, ImuOnlyPropagationIsConsistent) {
   constexpr int runs = 50;
   constexpr double duration = 2.0;
-  Mat15 P0 = Mat15::Zero();
+  ImuMat P0 = ImuMat::Zero();
   P0.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity() * 1e-4;
   P0.block<3, 3>(3, 3) = Eigen::Matrix3d::Identity() * 1e-4;
   P0.block<3, 3>(6, 6) = Eigen::Matrix3d::Identity() * 1e-5;
   P0.block<3, 3>(9, 9) = Eigen::Matrix3d::Identity() * 1e-6;
   P0.block<3, 3>(12, 12) = Eigen::Matrix3d::Identity() * 1e-4;
-  const Eigen::LLT<Mat15> L0(P0);
+  P0.block<3, 3>(15, 15) = Eigen::Matrix3d::Identity() * 2.5e-5;
+  const Eigen::LLT<ImuMat> L0(P0);
 
   double nees_sum = 0.0;
   for (int r = 0; r < runs; ++r) {
@@ -254,8 +262,8 @@ TEST(ImuPropagatorTest, ImuOnlyPropagationIsConsistent) {
                                    1000U + static_cast<unsigned>(r));
     std::mt19937 rng(77U + static_cast<unsigned>(r));
     std::normal_distribution<double> n(0.0, 1.0);
-    Vec15 z;
-    for (int i = 0; i < 15; ++i)
+    ImuVec z;
+    for (int i = 0; i < ERR_DIM; ++i)
       z(i) = n(rng);
 
     // Estimate = truth ⊟ e₀ with e₀ ~ N(0, P₀), i.e. truth = est ⊞ e₀
@@ -264,7 +272,7 @@ TEST(ImuPropagatorTest, ImuOnlyPropagationIsConsistent) {
 
     ImuPropagator prop(defaultNoise());
     ImuState x = est0;
-    Mat15 P = P0;
+    ImuMat P = P0;
     const double dt = sim.imuDt();
     const int steps = static_cast<int>(duration / dt);
     (void)sim.imu(0.0);  // sample at t=0 advances the biases like the others
@@ -273,12 +281,12 @@ TEST(ImuPropagatorTest, ImuOnlyPropagationIsConsistent) {
       P = tr.Phi * P * tr.Phi.transpose() + tr.Q_d;
     }
     const ImuState truth = sim.truth(steps * dt);
-    nees_sum += ekf_vio::sim::nees(ekf_vio::sim::errorState(x, truth), P, 0, 15);
+    nees_sum += ekf_vio::sim::nees(ekf_vio::sim::errorState(x, truth), P, 0, ERR_DIM);
   }
   const double anees = nees_sum / runs;
   RecordProperty("anees", std::to_string(anees));
-  EXPECT_GT(anees, 13.1);
-  EXPECT_LT(anees, 17.1);
+  EXPECT_GT(anees, 15.9);
+  EXPECT_LT(anees, 20.3);
 }
 
 // ==========================================================================
@@ -287,9 +295,9 @@ TEST(ImuPropagatorTest, ImuOnlyPropagationIsConsistent) {
 namespace {
 
 // Columns spanning global translation and yaw about gravity at state x
-Eigen::Matrix<double, 15, 4> unobservable(const ImuState& x) {
+Eigen::Matrix<double, ERR_DIM, 4> unobservable(const ImuState& x) {
   const Eigen::Vector3d g = Eigen::Vector3d::UnitZ();
-  Eigen::Matrix<double, 15, 4> N = Eigen::Matrix<double, 15, 4>::Zero();
+  Eigen::Matrix<double, ERR_DIM, 4> N = Eigen::Matrix<double, ERR_DIM, 4>::Zero();
   N.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity();
   N.block<3, 1>(0, 3) = g.cross(x.T_wb.translation());
   N.block<3, 1>(3, 3) = g.cross(x.v);
@@ -299,7 +307,7 @@ Eigen::Matrix<double, 15, 4> unobservable(const ImuState& x) {
 
 struct Step {
   ImuState x0, x1;
-  Mat15 Phi;
+  ImuMat Phi;
   double dt = 0.005;
 };
 
@@ -322,7 +330,7 @@ Step movingStep() {
 
 TEST(ImuPropagatorTest, FirstEstimatesPhiEqualsIntegratedPhiAtTheStartState) {
   const Step s = movingStep();
-  Mat15 Phi = s.Phi;
+  ImuMat Phi = s.Phi;
   ImuPropagator::applyFirstEstimates(Phi, s.x0, s.x1, s.dt);
   EXPECT_LT((Phi - s.Phi).cwiseAbs().maxCoeff(), 1e-8);
 }
@@ -330,12 +338,50 @@ TEST(ImuPropagatorTest, FirstEstimatesPhiEqualsIntegratedPhiAtTheStartState) {
 TEST(ImuPropagatorTest, FirstEstimatesPhiMapsUnobservableDirections) {
   const Step s = movingStep();
   // The estimate before the last update differs from the state the step started at
-  Vec15 d = Vec15::Zero();
+  ImuVec d = ImuVec::Zero();
   d.head<9>() << 0.03, -0.02, 0.01, 0.02, 0.04, -0.01, 0.01, -0.02, 0.03;
   const ImuState x0_first = boxplus(s.x0, d);
-  Mat15 Phi = s.Phi;
+  ImuMat Phi = s.Phi;
   ImuPropagator::applyFirstEstimates(Phi, x0_first, s.x1, s.dt);
   EXPECT_LT((Phi * unobservable(x0_first) - unobservable(s.x1)).cwiseAbs().maxCoeff(), 1e-12);
   // The integrated Φ does not have this property
   EXPECT_GT((s.Phi * unobservable(x0_first) - unobservable(s.x1)).cwiseAbs().maxCoeff(), 1e-3);
+}
+
+// At a constant rate, gyro bias and scale cannot be told apart: the direction
+// δb_g = diag((ω_meas − b) / (1 + s)) δs_g has no effect on the motion.  It depends
+// on the estimates, so it is only kept over an update if the bias and scale
+// columns of Φ stay at one linearisation point.
+TEST(ImuPropagatorTest, FixedBiasAndScalePointKeepsTheirUnobservableDirection) {
+  ImuData imu;
+  imu.gyro = Eigen::Vector3d(0.3, -0.5, 0.9);
+  imu.accel = Eigen::Vector3d(0.8, -0.6, 9.5);
+  const Eigen::Vector3d b0(0.01, -0.02, 0.005);
+  const Eigen::Vector3d s0(0.002, 0.001, -0.003);
+  Eigen::Matrix<double, ERR_DIM, 3> N = Eigen::Matrix<double, ERR_DIM, 3>::Zero();
+  N.block<3, 3>(9, 0) =
+      (imu.gyro - b0).cwiseQuotient(Eigen::Vector3d::Ones() + s0).asDiagonal().toDenseMatrix();
+  N.block<3, 3>(15, 0) = Eigen::Matrix3d::Identity();
+
+  const auto drift = [&](bool fixed_point) {
+    ImuPropagator prop(defaultNoise());
+    ImuState x = movingStep().x0;
+    x.b_g = b0;
+    x.s_g = s0;
+    constexpr double dt = 0.005;
+    ImuMat Phi = ImuMat::Identity();
+    for (int k = 1; k <= 200; ++k) {
+      if (k == 101) {  // an update moves both estimates
+        x.b_g += Eigen::Vector3d(0.004, 0.003, -0.005);
+        x.s_g += Eigen::Vector3d(-0.001, 0.002, 0.002);
+      }
+      imu.timestamp = k * dt;
+      const ImuPropagator::Transition tr =
+          fixed_point ? prop.propagate(x, imu, dt, b0, s0) : prop.propagate(x, imu, dt);
+      Phi = tr.Phi * Phi;
+    }
+    return (Phi * N - N).cwiseAbs().maxCoeff();
+  };
+  EXPECT_LT(drift(true), 1e-12);
+  EXPECT_GT(drift(false), 1e-3);
 }

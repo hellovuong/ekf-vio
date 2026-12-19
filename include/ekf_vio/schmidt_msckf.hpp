@@ -19,11 +19,11 @@ namespace ekf_vio {
 //  Schmidt ("consider") landmarks.
 //
 //  State:  x = [x_I; π_1 … π_N; f_1 … f_M]
-//    x_I = [p, v, R, b_g, b_a]           error state 15 (see types.hpp)
+//    x_I = [p, v, R, b_g, b_a, s_g]      error state 18 (see types.hpp)
 //    π_i = (p_i, R_i) cloned IMU poses,  error state [δp_i; δθ_i] (6 each)
 //    f_j = world point of a long-lived feature, error state δp_f (3 each)
 //  Active states A = [x_I; π] are corrected; landmarks L are consider states
-//  with Kalman gain 0.  Covariance P is (15 + 6N + 3M)².
+//  with Kalman gain 0.  Covariance P is (18 + 6N + 3M)².
 //
 //  Per IMU sample  (predict):
 //    x_I ← RK4 mechanisation;  P_II ← Φ P_II Φᵀ + Q_d;  P_I,· ← Φ P_I,·
@@ -56,8 +56,8 @@ class SchmidtMsckf {
   // max_landmarks < 0 or sigma_pixel <= 0.
   SchmidtMsckf(StereoCamera cam, const Params& params);
 
-  // Set the initial IMU state and its 15×15 covariance; clears the window.
-  void initialize(const ImuState& x0, const Mat15& P0);
+  // Set the initial IMU state and its 18×18 covariance; clears the window.
+  void initialize(const ImuState& x0, const ImuMat& P0);
 
   // Propagate with one IMU reading over dt [s] (see ImuPropagator).
   void predict(const ImuData& imu, double dt);
@@ -68,7 +68,7 @@ class SchmidtMsckf {
 
   [[nodiscard]] const ImuState& state() const { return imu_; }
   [[nodiscard]] const Eigen::MatrixXd& covariance() const { return P_; }
-  [[nodiscard]] Mat15 imuCovariance() const { return P_.topLeftCorner<15, 15>(); }
+  [[nodiscard]] ImuMat imuCovariance() const { return P_.topLeftCorner<ERR_DIM, ERR_DIM>(); }
   [[nodiscard]] int numClones() const { return static_cast<int>(clones_.size()); }
   // Both throw std::out_of_range for an index outside [0, numClones()) or
   // [0, numLandmarks()) (a negative index wraps to a huge one).
@@ -170,7 +170,7 @@ class SchmidtMsckf {
   [[nodiscard]] Eigen::Index dim() const { return P_.rows(); }
   [[nodiscard]] int cloneIndex(int clone_id) const;  // −1 if not in the window
 
-  [[nodiscard]] Eigen::Index numActive() const;         // 15 + 6N
+  [[nodiscard]] Eigen::Index numActive() const;         // 18 + 6N
   [[nodiscard]] Eigen::Index landmarkCol(int j) const;  // first column of landmark j
 
   void augmentClone();
@@ -198,6 +198,9 @@ class SchmidtMsckf {
 
   ImuState imu_;
   ImuState imu_fej_;  // IMU state as last predicted, before any update
+  // Initial gyro bias and scale, the fixed linearisation point of their columns in Φ
+  Eigen::Vector3d b_g_first_ = Eigen::Vector3d::Zero();
+  Eigen::Vector3d s_g_first_ = Eigen::Vector3d::Zero();
   std::deque<Clone> clones_;
   Eigen::MatrixXd P_;
   std::unordered_map<int, Track> tracks_;

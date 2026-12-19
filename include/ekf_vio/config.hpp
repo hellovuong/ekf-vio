@@ -37,11 +37,12 @@ struct CameraConfig {
 };
 
 struct ImuConfig {
-  double noise_gyro;   // rad/s/√Hz
-  double noise_accel;  // m/s²/√Hz
-  double gyro_walk;    // rad/s²/√Hz
-  double accel_walk;   // m/s³/√Hz
-  double frequency;    // Hz
+  double noise_gyro;       // rad/s/√Hz
+  double noise_accel;      // m/s²/√Hz
+  double gyro_walk;        // rad/s²/√Hz
+  double accel_walk;       // m/s³/√Hz
+  double gyro_scale_walk;  // 1/s/√Hz
+  double frequency;        // Hz
 };
 
 struct EstimatorConfig {
@@ -70,6 +71,7 @@ struct InitialCovarianceConfig {
   double orientation;
   double gyro_bias;
   double accel_bias;
+  double gyro_scale;
 };
 
 struct Config {
@@ -125,6 +127,7 @@ inline Config loadConfig(const std::string& path) {
   cfg.imu.noise_accel = imu["noise_accel"].as<double>();
   cfg.imu.gyro_walk = imu["gyro_walk"].as<double>();
   cfg.imu.accel_walk = imu["accel_walk"].as<double>();
+  cfg.imu.gyro_scale_walk = imu["gyro_scale_walk"].as<double>();
   cfg.imu.frequency = imu["frequency"].as<double>();
 
   // Estimator (Schmidt-MSCKF)
@@ -156,6 +159,7 @@ inline Config loadConfig(const std::string& path) {
   cfg.initial_covariance.orientation = ic["orientation"].as<double>();
   cfg.initial_covariance.gyro_bias = ic["gyro_bias"].as<double>();
   cfg.initial_covariance.accel_bias = ic["accel_bias"].as<double>();
+  cfg.initial_covariance.gyro_scale = ic["gyro_scale"].as<double>();
 
   return cfg;
 }
@@ -182,7 +186,8 @@ inline SchmidtMsckf::Params toEstimatorParams(const ImuConfig& imu, const Estima
   p.imu = {.sigma_gyro = imu.noise_gyro,
            .sigma_accel = imu.noise_accel,
            .sigma_gyro_bias = imu.gyro_walk,
-           .sigma_accel_bias = imu.accel_walk};
+           .sigma_accel_bias = imu.accel_walk,
+           .sigma_gyro_scale = imu.gyro_scale_walk};
   p.sigma_pixel = est.sigma_pixel;
   p.max_clones = est.max_clones;
   p.min_track_length = est.min_track_length;

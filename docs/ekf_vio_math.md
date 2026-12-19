@@ -8,13 +8,13 @@ The filter fuses two sensors running at different rates:
 
 | Sensor | Rate | Role |
 |--------|------|------|
-| IMU (gyro + accel) | ~200 Hz | **Predict** — propagates pose, velocity, biases |
+| IMU (gyro + accel) | ~200 Hz | **Predict** — propagates pose, velocity; biases and gyro scale keep their value |
 | Stereo camera | ~20–30 Hz | **Update** — corrects state via reprojection residuals |
 
 The architecture is a **tightly-coupled Error-State EKF** (ES-EKF):
 - The *nominal state* is propagated with full nonlinear kinematics (RK4).
 - The *error state* (small perturbation δx) is kept Gaussian and propagated linearly.
-- The EKF covariance P lives entirely in error-state space (15×15).
+- The EKF covariance P lives entirely in error-state space (18×18 for the IMU state).
 
 ---
 
@@ -29,14 +29,15 @@ The architecture is a **tightly-coupled Error-State EKF** (ES-EKF):
 | `R_wb` (via `T_wb`) | SO(3) | Rotation world←body, Hamilton convention | — |
 | `b_g` | 3 | Gyroscope bias | Body |
 | `b_a` | 3 | Accelerometer bias | Body |
+| `s_g` | 3 | Gyroscope scale correction, per axis | Body |
 
 The full pose is stored as `Sophus::SE3d T_wb` (world←body).
 
 ### Error state (what the filter linearises over)
 
 ```
-δx = [δp, δv, δθ, δb_g, δb_a]  ∈ ℝ¹⁵
-      0:3  3:6  6:9  9:12  12:15
+δx = [δp, δv, δθ, δb_g, δb_a, δs_g]  ∈ ℝ¹⁸
+      0:3  3:6  6:9  9:12  12:15  15:18
 ```
 
 `δθ ∈ ℝ³` is the rotation error vector (axis-angle), related to the true rotation by:
@@ -50,7 +51,7 @@ where `Exp(·) : ℝ³ → SO(3)` is the matrix exponential on SO(3) (`Sophus::S
 ### Covariance
 
 ```
-P ∈ ℝ¹⁵ˣ¹⁵   (symmetric positive-definite)
+P ∈ ℝ¹⁸ˣ¹⁸   (symmetric positive-definite)
 ```
 
 Indexed in the same order as δx above.
@@ -59,19 +60,27 @@ Indexed in the same order as δx above.
 
 ## 2. IMU Measurement Model
 
-Raw IMU readings contain sensor noise and slowly-varying biases:
+Raw IMU readings contain sensor noise and slowly-varying biases. The gyroscope also has
+a small scale error per axis:
 
 ```
-ω_meas = ω_true + b_g + n_g       (gyroscope)
-a_meas = a_true + b_a + n_a       (accelerometer)
+ω_meas = ω_true / (1 + s_g) + b_g + n_g   (gyroscope, per axis)
+a_meas = a_true + b_a + n_a               (accelerometer)
 ```
 
-**Bias-corrected inputs** used for integration:
+**Corrected inputs** used for integration:
 
 ```
-ω_c = ω_meas − b_g     (corrected angular velocity)
-a_c = a_meas − b_a     (corrected specific force)
+ω_c = (1 + s_g) ∘ (ω_meas − b_g)     (corrected angular velocity)
+a_c = a_meas − b_a                   (corrected specific force)
 ```
+
+**Gyro scale.** An unmodelled scale error `s` gives a yaw error of `s` times the net rotation:
+0.14 % is 0.5° per turn. Random-walk noise cannot describe that, since it grows with √t. `s_g`
+starts at zero with a σ of 0.5 % (`initial_covariance.gyro_scale`) and is a random walk, `ṡ_g = n_gs`, because the real scale drifts
+slowly, mainly with temperature. While
+the rate is constant, scale and bias have the same effect, so `s_g` is only observable when the
+rate changes. Section 5.1 has the results.
 
 **Noise spectral densities** (continuous time, from Allan variance / datasheet):
 
@@ -81,6 +90,7 @@ a_c = a_meas − b_a     (corrected specific force)
 | Accel noise | σ_a | 2.0×10⁻³ | m/s²/√Hz |
 | Gyro bias walk | σ_bg | 1.9×10⁻⁵ | rad/s²/√Hz |
 | Accel bias walk | σ_ba | 3.0×10⁻³ | m/s³/√Hz |
+| Gyro scale walk | σ_gs | 1.0×10⁻⁵ | 1/s/√Hz |
 
 ---
 
@@ -210,8 +220,8 @@ Two IMU readings bracket the interval: `[imu_prev, imu_curr]`.
 Linear interpolation gives the midpoint:
 
 ```
-ω_start = ω_prev − b_g,    a_start = a_prev − b_a
-ω_end   = ω_curr − b_g,    a_end   = a_curr − b_a
+ω_start = (1 + s_g) ∘ (ω_prev − b_g),    a_start = a_prev − b_a
+ω_end   = (1 + s_g) ∘ (ω_curr − b_g),    a_end   = a_curr − b_a
 ω_mid   = ½·(ω_start + ω_end)
 a_mid   = ½·(a_start + a_end)
 ```
@@ -239,7 +249,7 @@ The per-stage derivative function `evalDeriv` evaluates:
 ```
 dp      = v
 dv      = R · a_c + g
-F       = computeF(ω_c, a_c, R)    ← F re-evaluated at each stage's rotation
+F       = computeF(ω_c, a_c, R, s_g)  ← F re-evaluated at each stage's rotation
 dΦ      = F · Φ                    ← transition matrix ODE:  Φ̇ = F·Φ
 dQ_d    = F·Q_d + Q_d·Fᵀ + GQGᵀ  ← Lyapunov-like noise ODE
 ```
@@ -271,7 +281,7 @@ P_new = ½·(P_new + P_newᵀ)            ← force symmetry
 
 ---
 
-## 5. Continuous-Time Error-State Jacobian F (15×15)
+## 5. Continuous-Time Error-State Jacobian F (18×18)
 
 Linearising the kinematics around the nominal trajectory gives the error-state ODE:
 
@@ -279,17 +289,18 @@ Linearising the kinematics around the nominal trajectory gives the error-state O
 δẋ = F(x) · δx + G · n
 ```
 
-where `n = [n_a, n_g, n_bg, n_ba]ᵀ` is the stacked noise vector.
+where `n = [n_a, n_g, n_bg, n_ba, n_gs]ᵀ` is the stacked noise vector.
 
 **F matrix** (only non-zero 3×3 blocks shown):
 
 ```
-       δp     δv     δθ           δb_g    δb_a
-δṗ  [  0      I      0             0       0   ]   row 0:3
-δv̇  [  0      0   −R_wb·[a_c]×    0    −R_wb  ]   row 3:6
-δθ̇  [  0      0   −[ω_c]×        −I      0   ]   row 6:9
-δḃ_g[  0      0      0             0       0   ]   row 9:12
-δḃ_a[  0      0      0             0       0   ]   row 12:15
+       δp     δv     δθ           δb_g          δb_a    δs_g
+δṗ  [  0      I      0             0             0       0                  ]   row 0:3
+δv̇  [  0      0   −R_wb·[a_c]×    0          −R_wb     0                  ]   row 3:6
+δθ̇  [  0      0   −[ω_c]×   −diag(1+s_g)      0    diag(ω_meas − b_g)   ]   row 6:9
+δḃ_g[  0      0      0             0             0       0                  ]   row 9:12
+δḃ_a[  0      0      0             0             0       0                  ]   row 12:15
+δṡ_g[  0      0      0             0             0       0                  ]   row 15:18
 ```
 
 Key blocks:
@@ -300,11 +311,65 @@ Key blocks:
 | F[3:6, 6:9] | −R_wb·[a_c]× | Rotation error couples into velocity via skew of specific force |
 | F[3:6, 12:15] | −R_wb | Accel bias error drives velocity error |
 | F[6:9, 6:9] | −[ω_c]× | Gyro reading drives rotation error (attitude dynamics) |
-| F[6:9, 9:12] | −I | Gyro bias error drives rotation error |
+| F[6:9, 9:12] | −diag(1 + s_g) | Gyro bias error drives rotation error |
+| F[6:9, 15:18] | diag(ω_meas − b_g) | Gyro scale error drives rotation error, in proportion to the rate |
 
 **Important:** F is re-evaluated at each RK4 stage using the stage's intermediate rotation R,
 not the current state rotation. This is what makes the full RK4 accurate — F(x) changes as
-R evolves through the interval.
+R evolves through the interval. The `δb_g` and `δs_g` columns are the exception: the filter takes
+`b_g` and `s_g` in them at their initial values (section 10.7).
+
+### 5.1 Effect of the gyro scale state
+
+The four unobservable directions of section 10.7 have zero `s_g` rows, so they are unchanged. The
+scale adds directions of its own at a constant turn rate, also described there. The tables below
+were measured before the `b_g` and `s_g` columns used first estimates, which changes none of the
+TUM-VI values in them beyond the last digit.
+
+**Simulator, NEES averaged over time** (position and orientation expect 3, yaw expects 1; the
+simulated scale is constant):
+
+| Case | σ_gs | position | orientation | yaw | `s_g` NEES (z, at the end, expect 1) |
+|---|---|---|---|---|---|
+| 50 × 300 s, no scale error, initial estimate off by 0.5 % (1σ) | 0 | 2.95 | 2.96 | 0.91 | 1.17 |
+| 50 × 300 s, 0.14 % on z | 0 | 2.98 | 2.90 | 0.86 | 1.21 |
+| 50 × 300 s, 0.14 % on z | 1×10⁻⁵ | 2.95 | 2.93 | 0.90 | 1.10 |
+| 20 × 100 s, 0.14 % on z, yaw rate changes sign: without `s_g` | – | 4.53 | 5.28 | 1.79 | – |
+| the same, with `s_g` | 1×10⁻⁵ | 3.08 | 3.06 | 1.02 | 0.94 |
+
+**TUM-VI**, mean over 6 start frames. Yaw NEES is the median over time (a consistent filter has
+about 0.45), against a mocap orientation smoothed with the gyro:
+
+| Room | `s_g` | ATE [m] | RPE [m] | RPE [°] | yaw NEES | yaw outside 3σ | position NEES |
+|---|---|---|---|---|---|---|---|
+| room1 | without | 0.150 | 0.0145 | 0.424 | 7.1 | 34 % | 100 |
+| room1 | with | 0.142 | 0.0143 | 0.420 | 4.6 | 13 % | 92 |
+| room2 | without | 0.136 | 0.0152 | 0.651 | 1.3 | 13 % | 91 |
+| room2 | with | 0.136 | 0.0152 | 0.649 | 2.0 | 5 % | 93 |
+| room3 | without | 0.100 | 0.0147 | 0.717 | 5.7 | 38 % | 10 |
+| room3 | with | 0.064 | 0.0130 | 0.711 | 2.3 | 13 % | 8 |
+
+The z estimate ends at 0.8–0.9, 1.0–1.2 and 1.3–1.4 × 10⁻³ in rooms 1, 2 and 3. A fit of the raw
+gyro to the mocap gives 1.37 ± 0.30, 1.43 ± 0.72 and 1.39 ± 0.42 × 10⁻³.
+
+**Random walk.** `σ_gs` (`imu.gyro_scale_walk`) lets the scale drift with temperature and keeps its
+σ from shrinking without limit. The value was chosen on the same TUM-VI rooms (ATE [m] / yaw NEES /
+final z estimate [10⁻³]):
+
+| σ_gs [1/s/√Hz] | start frames | room1 | room2 | room3 |
+|---|---|---|---|---|
+| 0 | 1 | 0.1397 / 5.8 / 0.79 | 0.1294 / 1.6 / 1.08 | 0.0614 / 3.4 / 1.49 |
+| 1×10⁻⁵ | 1 | 0.1390 / 5.8 / 0.81 | 0.1286 / 1.6 / 1.00 | 0.0610 / 3.5 / 1.41 |
+| 3×10⁻⁵ | 1 | 0.1386 / 6.1 / 0.86 | 0.1271 / 1.9 / 0.69 | 0.0614 / 4.4 / 0.75 |
+| 0 | 6 | 0.1422 / 4.5 / 0.83 | 0.1369 / 2.0 / 1.12 | 0.0642 / 2.3 / 1.46 |
+| 1×10⁻⁵ | 6 | 0.1416 / 4.6 / 0.85 | 0.1365 / 2.0 / 1.04 | 0.0638 / 2.3 / 1.37 |
+
+With 3×10⁻⁵ yaw NEES rises in every room and the final scale leaves the mocap value in rooms 2 and
+3, so 1×10⁻⁵ is used. Its effect is small.
+
+**Limits.** On real data `s_g` stays overconfident, also with the random walk. In room3 it moves from
+2.8 to 1.4 × 10⁻³ during the run, about 8 times its σ. It probably absorbs other errors that the
+filter does not model. Yaw and position remain overconfident, and room2 does not improve clearly.
 
 ---
 
@@ -313,17 +378,20 @@ R evolves through the interval.
 The noise input matrix G maps raw sensor noises into error-state space:
 
 ```
-G =  [ 0    0    0    0  ]   rows 0:3   (position — not directly excited)
-     [-R    0    0    0  ]   rows 3:6   (velocity ← accel noise)
-     [ 0   -I    0    0  ]   rows 6:9   (rotation ← gyro noise)
-     [ 0    0    I    0  ]   rows 9:12  (gyro bias ← bias walk)
-     [ 0    0    0    I  ]   rows 12:15 (accel bias ← bias walk)
+G =  [ 0    0    0    0    0  ]   rows 0:3   (position — not directly excited)
+     [-R    0    0    0    0  ]   rows 3:6   (velocity ← accel noise)
+     [ 0   -I    0    0    0  ]   rows 6:9   (rotation ← gyro noise)
+     [ 0    0    I    0    0  ]   rows 9:12  (gyro bias ← bias walk)
+     [ 0    0    0    I    0  ]   rows 12:15 (accel bias ← bias walk)
+     [ 0    0    0    0    I  ]   rows 15:18 (gyro scale ← scale walk)
 ```
+
+The gyro noise strictly enters as `−diag(1 + s_g)`. That factor is below 1 % and is left out.
 
 **Continuous process noise covariance Q_c:**
 
 ```
-Q_c = diag(σ_a²·I₃, σ_g²·I₃, σ_bg²·I₃, σ_ba²·I₃)    (12×12)
+Q_c = diag(σ_a²·I₃, σ_g²·I₃, σ_bg²·I₃, σ_ba²·I₃, σ_gs²·I₃)    (15×15)
 ```
 
 **Key insight — GQ_cGᵀ is rotation-invariant:**
@@ -333,11 +401,11 @@ Since `R · σ²I · Rᵀ = σ²·R·Rᵀ = σ²·I`, rotation cancels out.
 Therefore **GQ_cGᵀ is a constant matrix** — computed once in the constructor:
 
 ```
-GQGᵀ = diag(0,  σ_a²·I₃,  σ_g²·I₃,  σ_bg²·I₃,  σ_ba²·I₃)    (15×15)
-         p     v           θ          b_g          b_a
+GQGᵀ = diag(0,  σ_a²·I₃,  σ_g²·I₃,  σ_bg²·I₃,  σ_ba²·I₃,  σ_gs²·I₃)    (18×18)
+         p     v           θ          b_g          b_a      s_g
 ```
 
-This saves recomputing a 15×15 matrix product at every 200 Hz predict step.
+This saves recomputing an 18×18 matrix product at every 200 Hz predict step.
 
 ---
 
@@ -394,11 +462,11 @@ The estimator state is the IMU error state, N cloned IMU poses and M Schmidt lan
 (section 10.6):
 
 ```
-x = [ x_I (15) | δp_c1, δθ_c1 | … | δp_cN, δθ_cN | δp_f1 … δp_fM ]      dim = 15 + 6N + 3M
+x = [ x_I (18) | δp_c1, δθ_c1 | … | δp_cN, δθ_cN | δp_f1 … δp_fM ]      dim = 18 + 6N + 3M
 ```
 
 **Cloning** (once per stereo frame). The clone is a copy of the current pose, so with
-`J = [I₃ 0 0 0 0 ; 0 0 I₃ 0 0]` (rows δp, δθ of x_I):
+`J = [I₃ 0 0 0 0 0 ; 0 0 I₃ 0 0 0]` (rows δp, δθ of x_I):
 
 ```
 P ← [ P      P Jᵀ_full ]
@@ -550,9 +618,31 @@ IJRR 2013). Evaluating every state at its *first* estimate keeps N fixed:
 - **Clones** are linearised at the pose they had when cloned (the predicted pose).
 - **Landmarks** are linearised at the triangulated point used for their initialisation,
   because `P_fx = −R_f⁻¹ H_x1 P` was formed there.
+- **Gyro bias and scale** columns of F use the initial `b_g` and `s_g` for the whole run (below).
 
 The residual and `J_π` still use the current estimates. `H N = 0` does not depend on `J_π`,
 which multiplies from the left.
+
+**Gyro bias and scale.** At a constant rate `ω_meas` a bias error and a scale error cannot be told
+apart. They cancel in `δθ̇` along
+
+```
+N_bs:   δb_g = diag((ω_meas − b_g) / (1 + s_g)) δs_g,   all other blocks 0
+```
+
+This direction depends on `b_g` and `s_g`, so updates move it and the filter can gain false
+information on how the error splits between the two. Φ is the identity on bias and scale, so
+`Φ N_bs = N_bs` needs the *same* linearisation point in every step. The last predicted value is not
+enough: it equals the current estimate, because prediction does not change bias and scale. F
+therefore uses the initial `b_g` and `s_g` in these two columns. The nominal state still uses the
+current estimates. The price is a relative error in the columns of the size of the change in `s_g`,
+and of `b_g` over the rate. When the rate changes, N_bs is observable and there is nothing to protect.
+
+This keeps the math consistent but has no measurable effect. On TUM-VI rooms 1–3 with
+six start frames each, ATE, yaw NEES and the final scale agree with the version that uses the
+current estimates to the digits in section 5.1. In the simulator (50 × 300 s, 0.14 % on z)
+position / orientation / yaw NEES is 2.93 / 2.93 / 0.90 instead of 2.95 / 2.93 / 0.90, and the NEES
+of the z scale 1.17 instead of 1.10. So it does not explain the overconfident scale on real data.
 
 **Effect.** Measured while both variants existed in the code. Simulator, 50 runs of 300 s, σ = 1 px, 20 landmarks. The table gives the mean
 NEES over the last 100 s of the 300 s, where the false information has built up (95 % band

@@ -13,7 +13,7 @@
 //    R(t) = Rz(ψ(t)) Ry(θ(t)) Rx(φ(t))   with ψ, θ, φ sums of sinusoids
 //
 //  IMU (continuous-time noise model, discretised at rate 1/dt):
-//    ω_m = ω_b + b_g + n_g,    n_g ~ N(0, σ_g² / dt)
+//    ω_m = ω_b / (1 + s_g) + b_g + n_g,    n_g ~ N(0, σ_g² / dt)
 //    a_m = Rᵀ(a_w − g) + b_a + n_a,  n_a ~ N(0, σ_a² / dt)
 //    b_g ← b_g + N(0, σ_bg² dt),   b_a ← b_a + N(0, σ_ba² dt)
 //
@@ -51,6 +51,8 @@ struct SimConfig {
   double sigma_accel_bias = 3.0e-5;
 
   double sigma_pixel = 1.0;  // px, applied to u_l, v_l, u_r independently
+
+  Eigen::Vector3d gyro_scale = Eigen::Vector3d::Zero();  // s_g, constant
 
   // Landmarks on a cylinder wall: radius, height range, count
   double wall_radius = 6.0;
@@ -141,6 +143,7 @@ class VioSimulator {
     x.v = velocity(t);
     x.b_g = b_g_;
     x.b_a = b_a_;
+    x.s_g = cfg_.gyro_scale;
     return x;
   }
 
@@ -154,7 +157,8 @@ class VioSimulator {
     const Eigen::Vector3d na(n(rng_), n(rng_), n(rng_));
     ImuData m;
     m.timestamp = t;
-    m.gyro = omegaBody(t) + b_g_ + (ng * cfg_.sigma_gyro / std::sqrt(dt));
+    m.gyro = omegaBody(t).cwiseQuotient(Eigen::Vector3d::Ones() + cfg_.gyro_scale) + b_g_ +
+             (ng * cfg_.sigma_gyro / std::sqrt(dt));
     m.accel = (rotation(t).inverse() * (acceleration(t) - math::gravity())) + b_a_ +
               (na * cfg_.sigma_accel / std::sqrt(dt));
     const Eigen::Vector3d wg(n(rng_), n(rng_), n(rng_));
@@ -207,18 +211,19 @@ class VioSimulator {
 
 // ---- Error and NEES helpers ------------------------------------------------
 // Error-state convention: δp = p − p̂, δθ = Log(R̂ᵀ R), δv = v − v̂, δb = b − b̂
-inline Eigen::Matrix<double, 15, 1> errorState(const ImuState& est, const ImuState& truth) {
-  Eigen::Matrix<double, 15, 1> e;
+inline ImuVec errorState(const ImuState& est, const ImuState& truth) {
+  ImuVec e;
   e.segment<3>(0) = truth.T_wb.translation() - est.T_wb.translation();
   e.segment<3>(3) = truth.v - est.v;
   e.segment<3>(6) = (est.T_wb.so3().inverse() * truth.T_wb.so3()).log();
   e.segment<3>(9) = truth.b_g - est.b_g;
   e.segment<3>(12) = truth.b_a - est.b_a;
+  e.segment<3>(15) = truth.s_g - est.s_g;
   return e;
 }
 
 // NEES of the sub-block [start, start+n) of the error state
-inline double nees(const Eigen::Matrix<double, 15, 1>& e, const Mat15& P, int start, int n) {
+inline double nees(const ImuVec& e, const ImuMat& P, int start, int n) {
   const Eigen::VectorXd es = e.segment(start, n);
   const Eigen::MatrixXd Ps = P.block(start, start, n, n);
   return es.dot(Ps.ldlt().solve(es));
