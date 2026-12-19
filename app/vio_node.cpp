@@ -188,7 +188,7 @@ class VIONode : public rclcpp::Node {
   void initAttitude() {
     // Default: assume camera starts level, z-axis up
     // In practice: average first N IMU readings and align gravity
-    ImuState x0;  // identity pose, zero velocity and biases
+    const ImuState x0;  // identity pose, zero velocity and biases
     Mat15 P0 = Mat15::Zero();
     P0.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity() * 1e-6;    // world origin is the start
     P0.block<3, 3>(3, 3) = Eigen::Matrix3d::Identity() * 1e-2;    // ~0.1 m/s
