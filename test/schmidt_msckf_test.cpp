@@ -176,6 +176,38 @@ TEST(MsckfMathTest, ObservationJacobiansMatchFiniteDifference) {
   EXPECT_LT((Hf + Hp.leftCols<3>()).cwiseAbs().maxCoeff(), 1e-12);
 }
 
+// With the geometry at the first estimates, H N = 0 for global translation
+// (δp = δp_f = e_i) and yaw about gravity (δp = g×p, δθ = Rᵀg, δp_f = g×p_f),
+// even though the residual is taken at different current estimates.
+TEST(MsckfMathTest, FirstEstimatesJacobianKeepsUnobservableDirections) {
+  const StereoCamera cam = sim::defaultCamera();
+  const Sophus::SE3d T_fej(Sophus::SO3d::exp(Eigen::Vector3d(0.1, -0.2, 0.7)),
+                           Eigen::Vector3d(0.5, -0.3, 1.2));
+  const Eigen::Vector3d p_fej = T_fej * (cam.T_cam_imu.inverse() * Eigen::Vector3d(0.3, -0.2, 4.0));
+  const Sophus::SE3d T_wb(T_fej.so3() * Sophus::SO3d::exp(Eigen::Vector3d(0.02, 0.01, -0.03)),
+                          T_fej.translation() + Eigen::Vector3d(0.05, -0.02, 0.04));
+  const Eigen::Vector3d p_f = p_fej + Eigen::Vector3d(-0.1, 0.05, 0.02);
+
+  Eigen::Vector3d r;
+  Eigen::Matrix<double, 3, 6> Hp;
+  Eigen::Matrix3d Hf;
+  ASSERT_TRUE(msckf::linearizeObservation(cam, T_wb, p_f, T_fej, p_fej, Eigen::Vector3d::Zero(), r,
+                                          Hp, Hf));
+  EXPECT_LT((Hp.leftCols<3>() + Hf).cwiseAbs().maxCoeff(), 1e-12);
+  const Eigen::Vector3d g = Eigen::Vector3d::UnitZ();
+  Eigen::Matrix<double, 6, 1> n_pose;
+  n_pose << g.cross(T_fej.translation()), T_fej.rotationMatrix().transpose() * g;
+  EXPECT_LT((Hp * n_pose + Hf * g.cross(p_fej)).cwiseAbs().maxCoeff(), 1e-10);
+
+  // The residual is that of the current estimates
+  Eigen::Vector3d r_ref;
+  Eigen::Matrix<double, 3, 6> Hp_ref;
+  Eigen::Matrix3d Hf_ref;
+  ASSERT_TRUE(
+      msckf::linearizeObservation(cam, T_wb, p_f, Eigen::Vector3d::Zero(), r_ref, Hp_ref, Hf_ref));
+  EXPECT_LT((r - r_ref).cwiseAbs().maxCoeff(), 1e-12);
+}
+
 // ==========================================================================
 // Triangulation
 // ==========================================================================
@@ -870,4 +902,45 @@ TEST(SchmidtMsckfTest, DiagnosticsMatchStatsAndDoNotChangeEstimate) {
   EXPECT_EQ((plain.covariance() - traced.covariance()).cwiseAbs().maxCoeff(), 0.0);
   EXPECT_EQ((plain.state().T_wb.matrix() - traced.state().T_wb.matrix()).cwiseAbs().maxCoeff(),
             0.0);
+}
+
+// Start with a huge yaw uncertainty, P0 = P_small + s² N Nᵀ, where N is the
+// unobservable yaw direction at x0.  Relative stereo-inertial measurements say
+// nothing about global yaw, so its variance must never fall below s².  With
+// Jacobians at the latest estimates it does: that is the false information
+// first-estimates Jacobians remove.
+TEST(SchmidtMsckfTest, FirstEstimatesJacobiansAddNoYawInformation) {
+  constexpr double s2 = 0.25;  // (0.5 rad)²
+  double min_ratio[2] = {1e9, 1e9};
+  for (const bool use_fej : {false, true}) {
+    const sim::SimConfig cfg;
+    sim::VioSimulator simu(cfg, sim::defaultCamera(), 21U);
+    ekf_vio::SchmidtMsckf::Params params;
+    params.use_fej = use_fej;
+    ekf_vio::SchmidtMsckf filter(simu.camera(), params);
+    const ekf_vio::ImuState x0 = simu.truth(0.0);
+    const Eigen::Vector3d g = Eigen::Vector3d::UnitZ();
+    Eigen::Matrix<double, 15, 1> N = Eigen::Matrix<double, 15, 1>::Zero();
+    N.segment<3>(0) = g.cross(x0.T_wb.translation());
+    N.segment<3>(3) = g.cross(x0.v);
+    N.segment<3>(6) = x0.T_wb.rotationMatrix().transpose() * g;
+    filter.initialize(x0, Mat15(Mat15::Identity() * 1e-6 + s2 * N * N.transpose()));
+
+    const double dt = simu.imuDt();
+    (void)simu.imu(0.0);
+    for (int k = 1; k <= 1000; ++k) {
+      filter.predict(simu.imu(k * dt), dt);
+      if (k % 10 != 0) continue;
+      filter.update(simu.stereoFeatures(k * dt));
+      const Eigen::Vector3d g_b = filter.state().T_wb.rotationMatrix().transpose() * g;
+      const double yaw_var = g_b.dot(filter.imuCovariance().block<3, 3>(6, 6) * g_b);
+      double& m = min_ratio[use_fej ? 1 : 0];
+      m = std::min(m, yaw_var / s2);
+    }
+    EXPECT_GT(filter.numLandmarks(), 0);
+  }
+  RecordProperty("min_yaw_var_ratio_fej", std::to_string(min_ratio[1]));
+  RecordProperty("min_yaw_var_ratio_no_fej", std::to_string(min_ratio[0]));
+  EXPECT_GT(min_ratio[1], 0.999);
+  EXPECT_LT(min_ratio[0], 0.99);
 }

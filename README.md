@@ -495,6 +495,7 @@ ctest --preset conan-release --output-on-failure
 | `max_clones` | Sliding-window length (frames) | 11 |
 | `min_track_length` | Observations before a track is used | 3 |
 | `max_landmarks` | Schmidt landmarks kept (0 = window only) | 20 |
+| `use_fej` | First-estimates Jacobians (keeps global position and yaw unobservable) | true |
 | Initial `P` | Match the accuracy of the initial state (GT init → small) | see `initial_covariance` |
 
 Use **Allan variance** plots from `imu_utils` or `kalibr` to get your actual
@@ -560,7 +561,6 @@ checkbox to pin new RPE values after an intentional improvement.
 
 - **No loop closure** — drift accumulates over long runs.  Add a pose-graph backend (e.g. g2o / GTSAM).
 - **Non-white visual noise** — NIS per dof is about 0.13 on EuRoC while smaller σ diverges, so tracking errors are heavy-tailed and correlated in time. A robust (e.g. Huber) update or better outlier rejection is the likely fix.
-- **No first-estimate Jacobians yet** — FEJ is phase 3 of the plan. In simulation yaw NEES stays near 1 without it, so it is not the main error source today.
 - **Short-lived landmarks** — the tracker cannot re-identify a feature once it is lost, so Schmidt landmarks rarely live longer than 2 s and do not reduce long-term drift. Descriptor-based re-identification would let them anchor revisited areas.
 - **Initialisation** — Currently sets identity attitude or uses ground truth.  Add a proper static initialiser that averages the first N IMU readings to estimate gravity direction.
 - **Camera-IMU calibration** — Use `kalibr` to get accurate `T_cam_imu` and time-offset.

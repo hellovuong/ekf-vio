@@ -522,6 +522,48 @@ P_AA(EKF-SLAM). Both properties are unit-tested.
 6 + 3 columns), so `P Hᵀ` and `S` are formed block by block. Track rows are QR-compressed
 over the 6N clone columns before they are stacked with landmark rows.
 
+### 10.7 First-estimates Jacobians
+
+Stereo-inertial measurements do not depend on global position or on yaw about gravity. With
+`ĝ` the gravity axis, these four directions of the error state are, per block,
+
+```
+N:   δp = [I₃ | ĝ×p],  δv = [0 | ĝ×v],  δθ = [0 | Rᵀĝ],  δb = 0      (clones the same)
+     δp_f = [I₃ | ĝ×p_f]
+```
+
+The filter gains no information along N if `Φ N_k = N_{k+1}` and `H N = 0`. N depends on
+the state it is taken at. When each Jacobian uses the latest estimate, every update moves N,
+the products are no longer zero, and the filter gains false yaw information (Li & Mourikis,
+IJRR 2013). Evaluating every state at its *first* estimate keeps N fixed:
+
+- **Φ** for a step `x0 → x1` uses `x0` as it was predicted, before the update that followed:
+
+```
+Φ_θθ = R1ᵀ R0
+Φ_vθ = −[v1 − v0 − g dt]× R0
+Φ_pθ = −[p1 − p0 − v0 dt − ½ g dt²]× R0
+```
+
+  The other blocks are those of the RK4 integration. At the actual start state these
+  expressions equal the integrated ones.
+- **Clones** are linearised at the pose they had when cloned (the predicted pose).
+- **Landmarks** are linearised at the triangulated point used for their initialisation,
+  because `P_fx = −R_f⁻¹ H_x1 P` was formed there.
+
+The residual and `J_π` still use the current estimates. `H N = 0` does not depend on `J_π`,
+which multiplies from the left. `estimator.use_fej: false` restores the latest-estimate
+Jacobians.
+
+**Effect.** Simulator, 50 runs of 300 s, σ = 1 px, 20 landmarks. Mean NEES over the last
+100 s (95 % band for a single time: [2.36, 3.72] for position and orientation, [0.65, 1.43]
+for yaw):
+
+| `use_fej` | position | orientation | yaw | orientation RMSE, last 10 s |
+|---|---|---|---|---|
+| false | 3.58 | 4.96 | 2.87 | 2.10° |
+| true | 3.01 | 2.98 | 0.90 | 0.96° |
+
 ---
 
 ## 11. Initial Covariance

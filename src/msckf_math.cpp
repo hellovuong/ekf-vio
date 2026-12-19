@@ -32,21 +32,29 @@ Eigen::Matrix3d projectStereoJacobian(const StereoCamera& cam, const Eigen::Vect
 //   ∂p_c/∂δθ  = R_cb [R_wbᵀ (p_f − p)]×      (R_wb ← R_wb Exp(δθ))
 //   ∂p_c/∂p_f = R_cw
 bool linearizeObservation(const StereoCamera& cam, const Sophus::SE3d& T_wb,
-                          const Eigen::Vector3d& p_f, const Eigen::Vector3d& z, Eigen::Vector3d& r,
-                          Eigen::Matrix<double, 3, 6>& H_pose, Eigen::Matrix3d& H_f) {
-  const Eigen::Matrix3d R_cb = cam.T_cam_imu.rotationMatrix();
-  const Eigen::Matrix3d R_wb = T_wb.rotationMatrix();
-  const Eigen::Vector3d p_b = R_wb.transpose() * (p_f - T_wb.translation());
-  const Eigen::Vector3d p_c = cam.T_cam_imu * p_b;
+                          const Eigen::Vector3d& p_f, const Sophus::SE3d& T_fej,
+                          const Eigen::Vector3d& p_fej, const Eigen::Vector3d& z,
+                          Eigen::Vector3d& r, Eigen::Matrix<double, 3, 6>& H_pose,
+                          Eigen::Matrix3d& H_f) {
+  const Eigen::Vector3d p_c = cam.T_cam_imu * (T_wb.inverse() * p_f);
   if (p_c.z() <= 1e-3) return false;
 
   const Eigen::Matrix3d J = projectStereoJacobian(cam, p_c);
-  const Eigen::Matrix3d R_cw = R_cb * R_wb.transpose();
+  const Eigen::Matrix3d R_cb = cam.T_cam_imu.rotationMatrix();
+  const Eigen::Matrix3d R_bw = T_fej.rotationMatrix().transpose();
+  const Eigen::Vector3d p_b = R_bw * (p_fej - T_fej.translation());
+  const Eigen::Matrix3d R_cw = R_cb * R_bw;
   r = z - projectStereo(cam, p_c);
   H_pose.leftCols<3>() = -J * R_cw;
   H_pose.rightCols<3>() = J * R_cb * skew(p_b);
   H_f = J * R_cw;
   return true;
+}
+
+bool linearizeObservation(const StereoCamera& cam, const Sophus::SE3d& T_wb,
+                          const Eigen::Vector3d& p_f, const Eigen::Vector3d& z, Eigen::Vector3d& r,
+                          Eigen::Matrix<double, 3, 6>& H_pose, Eigen::Matrix3d& H_f) {
+  return linearizeObservation(cam, T_wb, p_f, T_wb, p_f, z, r, H_pose, H_f);
 }
 
 bool triangulate(const StereoCamera& cam, const std::vector<Observation>& obs,

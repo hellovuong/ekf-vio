@@ -49,6 +49,7 @@ struct EstimatorConfig {
   int max_clones = 11;       // sliding-window size
   int min_track_length = 3;  // observations needed to use a feature track
   int max_landmarks = 20;    // Schmidt landmark cap; 0 = sliding window only
+  bool use_fej = true;       // first-estimates Jacobians
 };
 
 struct TrackerConfig {
@@ -133,6 +134,7 @@ inline Config loadConfig(const std::string& path) {
   if (est["max_clones"]) cfg.estimator.max_clones = est["max_clones"].as<int>();
   if (est["min_track_length"]) cfg.estimator.min_track_length = est["min_track_length"].as<int>();
   if (est["max_landmarks"]) cfg.estimator.max_landmarks = est["max_landmarks"].as<int>();
+  if (est["use_fej"]) cfg.estimator.use_fej = est["use_fej"].as<bool>();
 
   // Tracker
   const auto& tr = root["tracker"];
@@ -187,6 +189,7 @@ inline SchmidtMsckf::Params toEstimatorParams(const ImuConfig& imu, const Estima
   p.max_clones = est.max_clones;
   p.min_track_length = est.min_track_length;
   p.max_landmarks = est.max_landmarks;
+  p.use_fej = est.use_fej;
   return p;
 }
 

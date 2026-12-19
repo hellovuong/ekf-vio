@@ -49,6 +49,9 @@ class SchmidtMsckf {
     int max_clones = 11;       // sliding-window size N
     int min_track_length = 3;  // observations (from distinct clones) to use a track
     int max_landmarks = 20;    // Schmidt landmark cap M; 0 = MSCKF window only
+    // First-estimates Jacobians: linearise every state where it was first
+    // estimated, so updates add no information on global position and yaw.
+    bool use_fej = true;
     msckf::TriangulationParams triangulation;
   };
 
@@ -138,6 +141,7 @@ class SchmidtMsckf {
   struct Clone {
     int id = 0;  // monotonically increasing frame id
     Sophus::SE3d T_wb;
+    Sophus::SE3d T_fej;  // first estimate, the linearisation point with use_fej
   };
   struct TrackObs {
     int clone_id = 0;
@@ -147,7 +151,8 @@ class SchmidtMsckf {
   using Track = std::vector<TrackObs>;
   struct Landmark {
     int feature_id = 0;
-    Eigen::Vector3d p_w;  // fixed: Schmidt states are never corrected
+    Eigen::Vector3d p_w;    // fixed: Schmidt states are never corrected
+    Eigen::Vector3d p_fej;  // point its initial Jacobians were evaluated at
   };
   // Nullspace residual of one track, over the clone columns (rows × 6N)
   struct TrackResidual {
@@ -192,6 +197,7 @@ class SchmidtMsckf {
   ImuPropagator propagator_;
 
   ImuState imu_;
+  ImuState imu_fej_;  // IMU state as last predicted, before any update
   std::deque<Clone> clones_;
   Eigen::MatrixXd P_;
   std::unordered_map<int, Track> tracks_;

@@ -43,6 +43,17 @@ bool linearizeObservation(const StereoCamera& cam, const Sophus::SE3d& T_wb,
                           const Eigen::Vector3d& p_f, const Eigen::Vector3d& z, Eigen::Vector3d& r,
                           Eigen::Matrix<double, 3, 6>& H_pose, Eigen::Matrix3d& H_f);
 
+// The same with first-estimates Jacobians: the residual and the projection
+// Jacobian ∂z/∂p_c use the current estimates (T_wb, p_f); the geometric parts
+// ∂p_c/∂(pose, point) use the first estimates (T_fej, p_fej).  Then
+// H_pose N_pose + H_f N_f = 0 holds exactly for N taken at the first
+// estimates, so an update adds no information on global position and yaw.
+bool linearizeObservation(const StereoCamera& cam, const Sophus::SE3d& T_wb,
+                          const Eigen::Vector3d& p_f, const Sophus::SE3d& T_fej,
+                          const Eigen::Vector3d& p_fej, const Eigen::Vector3d& z,
+                          Eigen::Vector3d& r, Eigen::Matrix<double, 3, 6>& H_pose,
+                          Eigen::Matrix3d& H_f);
+
 struct TriangulationParams {
   double min_depth = 0.2;          // m, in every observing camera
   double max_depth = 60.0;         // m
