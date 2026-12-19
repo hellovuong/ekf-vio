@@ -4,7 +4,7 @@
 # For sequences converted with scripts/prepare_tumvi.py, not for the raw
 # fisheye images: the camera block describes the rectified pinhole pair that
 # script writes, and the script checks it against the dataset calibration.
-# Estimator, tracker and VO settings are identical to euroc.yaml; the initial
+# Estimator and tracker settings are identical to euroc.yaml; the initial
 # covariance differs (see the comment on that block).
 # ============================================================
 
@@ -64,15 +64,6 @@ tracker:
   use_lk_stereo:      false  # true = LK optical-flow stereo; false = ZNCC patch matching (default)
   ransac_thresh_px:     1.0   # E-matrix RANSAC inlier threshold (px)
   epipolar_thresh_px: 3.0   # max vertical disparity for rectified stereo (px)
-
-# ── Visual Odometry ───────────────────────────────────────────
-vo:
-  min_pnp_points:    8
-  pnp_reproj_thresh: 3.0     # pixels
-  kf_tracked_ratio:  0.60
-  kf_min_tracked:    80
-  max_translation_m: 1.0     # reject motion jump > this (m)
-  max_rotation_deg:  20.0    # reject motion jump > this (deg)
 
 # ── Initial Covariance (diagonal blocks, variances) ───────────
 # The runner starts from the ground-truth pose and velocity, which are tight.
