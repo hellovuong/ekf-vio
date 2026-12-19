@@ -5,8 +5,8 @@
 - The regression workflow runs TUM-VI room1-3 from six start frames each and gates the
   mean and the standard deviation of ATE and RPE (`scripts/run_multistart.py`).
 - `download_testdata.sh tumvi_room1` downloads and converts a room.
-- The workflow caches only the Docker dependency layers. Compiled layers from every push
-  had filled the Actions cache.
+- The workflow builds `euroc_runner` once, natively with Conan on Linux, instead of one
+  Docker image per sequence. Docker layers had filled the Actions cache.
 
 ## Unreleased: macOS-only unit-test CI
 

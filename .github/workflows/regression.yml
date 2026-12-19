@@ -33,7 +33,57 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # ────────────────────────────────────────────────────────────
+  # Headless Release build with Conan and GCC, shared by every
+  # sequence below. The only CI job that compiles on Linux.
+  # ────────────────────────────────────────────────────────────
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Conan
+        run: pip install "conan>=2.20,<3"
+
+      # Dependencies built from source are cached between runs.
+      - name: Cache Conan packages
+        id: cache-conan
+        uses: actions/cache@v4
+        with:
+          path: ~/.conan2/p
+          key: conan-linux-${{ hashFiles('conanfile.py', 'conan/profiles/linux') }}
+
+      - name: Install dependencies
+        run: >
+          conan install . -pr:a conan/profiles/linux --build=missing
+          -o "&:with_rerun=False" -o "&:with_tests=False"
+
+      # Keep sources and build folders out of the cache entry.
+      - name: Trim Conan cache
+        if: steps.cache-conan.outputs.cache-hit != 'true'
+        run: conan cache clean "*"
+
+      # conanbuild.sh puts Conan's CMake (from the profile's tool_requires) on PATH.
+      - name: Build
+        run: |
+          source build/Release/generators/conanbuild.sh
+          cmake --preset conan-release
+          cmake --build --preset conan-release -j"$(nproc)"
+
+      - name: Upload euroc_runner
+        uses: actions/upload-artifact@v4
+        with:
+          name: euroc_runner
+          path: build/Release/euroc_runner
+          if-no-files-found: error
+          retention-days: 7
+
   regression:
+    needs: build
     if: ${{ !startsWith(inputs.sequence, 'tumvi_') }}
     runs-on: ubuntu-24.04
 
@@ -65,40 +115,18 @@ jobs:
           sudo apt-get install -y --no-install-recommends wget zstd
           bash scripts/download_testdata.sh ${{ matrix.sequence }}
 
-      # ── Build via Docker (layers cached between runs) ───────────────────
-      - uses: docker/setup-buildx-action@v3
-
-      # Only the dependency layers are cached. The compiled project changes with
-      # every push, and caching it (~150 MB each time) pushes out the test data.
-      - name: Build and cache dependency layers
-        uses: docker/build-push-action@v6
+      - name: Download euroc_runner
+        uses: actions/download-artifact@v4
         with:
-          context: .
-          target: deps
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Build euroc_runner image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          target: release
-          load: true
-          tags: ekf-vio:regression
+          name: euroc_runner
 
       # ── Run EKF-VIO on the sequence ─────────────────────────────────────
       - name: Run euroc_runner
         run: |
           mkdir -p results/${{ matrix.sequence }}
-          docker run --rm \
-            -v ~/.cache/ekf-vio-data/${{ matrix.sequence }}:/data:ro \
-            -v ${{ github.workspace }}/results/${{ matrix.sequence }}:/results \
-            ekf-vio:regression \
-            bash -c "
-              cd /ws/src/ekf-vio &&
-              build/Release/euroc_runner /data config/euroc.yaml &&
-              mv euroc_traj.csv /results/euroc_traj.csv
-            "
+          chmod +x euroc_runner
+          ./euroc_runner ~/.cache/ekf-vio-data/${{ matrix.sequence }} config/euroc.yaml
+          mv euroc_traj.csv results/${{ matrix.sequence }}/
 
       # ── Compute RPE / ATE metrics ────────────────────────────────────────
       - name: Evaluate trajectory
@@ -134,6 +162,7 @@ jobs:
   # mean and the spread over six starts are gated (ATE and RPE).
   # ────────────────────────────────────────────────────────────
   tumvi:
+    needs: build
     if: ${{ !startsWith(inputs.sequence, 'V1_') }}
     runs-on: ubuntu-24.04
 
@@ -164,24 +193,14 @@ jobs:
         if: steps.cache-data.outputs.cache-hit != 'true'
         run: bash scripts/download_testdata.sh ${{ matrix.sequence }}
 
-      - uses: docker/setup-buildx-action@v3
-
-      # Reads the dependency layers that the regression job caches.
-      - name: Build euroc_runner image
-        uses: docker/build-push-action@v6
+      - name: Download euroc_runner
+        uses: actions/download-artifact@v4
         with:
-          context: .
-          target: release
-          load: true
-          tags: ekf-vio:regression
-          cache-from: type=gha
+          name: euroc_runner
 
-      # The image and the runner are both Ubuntu 24.04, so the binary runs here.
       - name: Run euroc_runner from six start frames
         run: |
-          docker create --name extract ekf-vio:regression
-          docker cp extract:/ws/src/ekf-vio/build/Release/euroc_runner ./euroc_runner
-          docker rm extract
+          chmod +x euroc_runner
           python3 scripts/run_multistart.py \
             --runner ./euroc_runner \
             --data   ~/.cache/ekf-vio-data/${{ matrix.sequence }} \

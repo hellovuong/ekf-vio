@@ -558,10 +558,10 @@ GitHub Actions runs on every push/PR to `main`:
 |----------|---------|--------------|
 | `ci.yml` | push / PR | **macos** — native Conan build with Rerun on Apple Silicon, clang-tidy, ctest with asserts on, coverage to Codecov |
 | `ci.yml` | push / PR | **lint** — all pre-commit hooks |
-| `regression.yml` | push / PR / Monday 03:00 UTC / manual | `docker build --target release` — runs `euroc_runner` on EuRoC sequences, gates on RPE baselines |
+| `regression.yml` | push / PR / Monday 03:00 UTC / manual | native Conan build on Linux/GCC, then runs `euroc_runner` on EuRoC sequences, gates on RPE baselines |
 | `regression.yml` | same | **tumvi** — TUM-VI room1-3 from six start frames each, gates on the mean and standard deviation of ATE and RPE |
 
-Conan packages (`ci.yml`) and Docker dependency layers (`regression.yml`) are cached between runs.
+Conan packages are cached between runs. CI does not use Docker.
 Linux/GCC is compiled by `regression.yml` only; the unit tests run on macOS only.
 
 The regression workflow can be triggered manually from the GitHub Actions UI
