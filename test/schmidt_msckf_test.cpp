@@ -76,10 +76,12 @@ struct NoiseFreeRig {
   ekf_vio::SchmidtMsckf filter;
   std::map<int, Eigen::Vector3d> points;  // feature id → world point
   int step = 0;
+  double yaw_rate = 0.0;  // rad/s; only for a rig without velocity
 
-  explicit NoiseFreeRig(const ekf_vio::SchmidtMsckf::Params& params) : filter(cam, params) {
+  explicit NoiseFreeRig(const ekf_vio::SchmidtMsckf::Params& params, double speed = 0.5)
+      : filter(cam, params) {
     ekf_vio::ImuState x0;
-    x0.v = Eigen::Vector3d(0.0, 0.5, 0.0);
+    x0.v = Eigen::Vector3d(0.0, speed, 0.0);
     filter.initialize(x0, ImuMat::Identity() * 1e-6);
   }
 
@@ -88,10 +90,22 @@ struct NoiseFreeRig {
     for (int i = 0; i < 10; ++i) {
       ++step;
       filter.predict({.timestamp = step * dt,
-                      .gyro = Eigen::Vector3d::Zero(),
+                      .gyro = Eigen::Vector3d(0.0, 0.0, yaw_rate),
                       .accel = Eigen::Vector3d(0.0, 0.0, ekf_vio::GRAVITY)},
                      dt);
     }
+  }
+
+  // Ids of the points inside the image
+  [[nodiscard]] std::vector<int> visible() const {
+    std::vector<int> out;
+    for (const auto& [id, p] : points) {
+      const Eigen::Vector3d p_c = cam.T_cam_imu * (filter.state().T_wb.inverse() * p);
+      if (p_c.z() < 0.5) continue;
+      const Eigen::Vector3d z = msckf::projectStereo(cam, p_c);
+      if (z(0) >= 0.0 && z(0) < 752.0 && z(1) >= 0.0 && z(1) < 480.0) out.push_back(id);
+    }
+    return out;
   }
 
   // Features in the order of `ids`
@@ -106,6 +120,14 @@ struct NoiseFreeRig {
     return out;
   }
 };
+
+std::vector<int> keyframeIds(const ekf_vio::SchmidtMsckf& filter) {
+  std::vector<int> ids;
+  for (int i = 0; i < filter.numClones(); ++i) {
+    if (filter.isKeyframe(i)) ids.push_back(filter.cloneId(i));
+  }
+  return ids;
+}
 
 // P without the rows and columns [pos, pos + size)
 Eigen::MatrixXd withoutBlock(const Eigen::MatrixXd& P, Eigen::Index pos, Eigen::Index size) {
@@ -484,29 +506,165 @@ TEST(SchmidtMsckfTest, CloningEncodesPerfectCorrelation) {
   EXPECT_GT(es.eigenvalues().minCoeff(), -1e-12);  // PSD (singular by construction)
 }
 
-TEST(SchmidtMsckfTest, WindowStaysBoundedAndPropagationKeepsCrossTerms) {
+// The window is max_keyframes keyframes plus the two newest frames; one ordinary
+// frame may be waiting for the next one, with which it leaves as a pair.
+TEST(SchmidtMsckfTest, WindowIsKeyframesPlusTheNewestFrames) {
+  using Filter = ekf_vio::SchmidtMsckf;
   const sim::SimConfig cfg;
   sim::VioSimulator simu(cfg, sim::defaultCamera(), 11U);
-  ekf_vio::SchmidtMsckf::Params params;
-  params.max_clones = 5;
-  ekf_vio::SchmidtMsckf filter(simu.camera(), params);
+  const Filter::Params params;
+  Filter filter(simu.camera(), params);
   filter.initialize(simu.truth(0.0), ImuMat::Identity() * 1e-8);
 
   const double dt = simu.imuDt();
   (void)simu.imu(0.0);
-  for (int k = 1; k <= 400; ++k) {
+  int frame = -1;
+  for (int k = 1; k <= 600; ++k) {
     filter.predict(simu.imu(k * dt), dt);
-    if (k % 10 == 0) {
-      filter.update(simu.stereoFeatures(k * dt));
-      ASSERT_LE(filter.numClones(), 5);
-      ASSERT_EQ(filter.covariance().rows(),
-                ERR_DIM + (6 * filter.numClones()) + (3 * filter.numLandmarks()));
+    if (k % 10 != 0) continue;
+    filter.update(simu.stereoFeatures(k * dt));
+    ++frame;
+    const int n = filter.numClones();
+    ASSERT_EQ(filter.covariance().rows(), ERR_DIM + (6 * n) + (3 * filter.numLandmarks()));
+    ASSERT_LE(filter.numKeyframes(), params.max_keyframes);
+    ASSERT_EQ(filter.cloneId(n - 1), frame);
+    if (n >= 2) {
+      ASSERT_EQ(filter.cloneId(n - 2), frame - 1);
     }
+    int waiting = 0;
+    for (int i = 0; i < n - Filter::kRecentFrames; ++i) {
+      waiting += filter.isKeyframe(i) ? 0 : 1;
+      ASSERT_LT(filter.cloneId(i), filter.cloneId(i + 1));
+    }
+    ASSERT_LE(waiting, 1);
   }
-  EXPECT_EQ(filter.numClones(), 5);
+  EXPECT_EQ(filter.numKeyframes(), params.max_keyframes);
   const Eigen::MatrixXd& P = filter.covariance();
   EXPECT_LT((P - P.transpose()).cwiseAbs().maxCoeff(), 1e-15);
-  EXPECT_GT(filter.lastStats().tracks_accepted + filter.lastStats().tracks_processed, 0);
+}
+
+// Standing still, only the time limit makes keyframes, and the newest frames
+// still correct the state: through landmarks in every frame, and without
+// landmarks through the pairs of ordinary frames that leave the window.
+TEST(SchmidtMsckfTest, StandingStillAddsNoKeyframesButKeepsUpdating) {
+  for (const int max_landmarks : {0, 20}) {
+    ekf_vio::SchmidtMsckf::Params params;
+    params.max_landmarks = max_landmarks;
+    NoiseFreeRig rig(params, 0.0);
+    rig.points = {{1, {5.0, -1.0, 0.5}},
+                  {2, {6.0, 1.2, -0.4}},
+                  {3, {4.5, 0.3, 0.8}},
+                  {4, {7.0, -0.6, -0.7}},
+                  {5, {5.5, 0.9, 0.2}}};
+    int added = 0;
+    int updates = 0;
+    for (int frame = 0; frame < 45; ++frame) {  // 2.25 s, limit 1 s
+      rig.predict();
+      rig.filter.update(rig.observe({1, 2, 3, 4, 5}));
+      const auto& s = rig.filter.lastStats();
+      ASSERT_FALSE(s.keyframe.overlap);
+      ASSERT_FALSE(s.keyframe.parallax);
+      added += s.keyframe.interval ? 1 : 0;
+      updates += s.rows > 0 ? 1 : 0;
+      if (max_landmarks > 0 && frame >= 2) {
+        EXPECT_GT(s.rows, 0) << frame;
+      }
+    }
+    EXPECT_EQ(added, 2);
+    EXPECT_GE(updates, 18);  // at least every second frame, after the first four
+  }
+}
+
+// Rotation moves the points in the image but is no baseline: only the change of
+// the field of view may make keyframes.
+TEST(SchmidtMsckfTest, RotationMakesKeyframesByFieldOfViewOnly) {
+  ekf_vio::SchmidtMsckf::Params params;
+  params.keyframe_max_interval = 100.0;
+  NoiseFreeRig rig(params, 0.0);
+  rig.yaw_rate = 0.5;
+  for (int i = 0; i < 120; ++i) {  // every 3 degrees around the rig, 6 m away
+    const double a = 2.0 * M_PI * i / 120.0;
+    rig.points[i] = {6.0 * std::cos(a), 6.0 * std::sin(a), 0.3 * ((i % 3) - 1)};
+  }
+  int by_overlap = 0;
+  for (int frame = 0; frame < 80; ++frame) {  // 4 s, 115 degrees
+    rig.predict();
+    rig.filter.update(rig.observe(rig.visible()));
+    ASSERT_FALSE(rig.filter.lastStats().keyframe.parallax) << frame;
+    by_overlap += rig.filter.lastStats().keyframe.overlap ? 1 : 0;
+  }
+  // The view is about 79 degrees wide, so 30 % of it is gone after about 24
+  EXPECT_GE(by_overlap, 3);
+  EXPECT_LE(by_overlap, 5);
+}
+
+// Moving sideways by 2.5 cm per frame, points 4 m away: the parallax is
+// 458 · 0.025 / 4 = 2.9 px per frame and exceeds 10 px at every fourth frame.
+TEST(SchmidtMsckfTest, TranslationMakesKeyframesByParallax) {
+  ekf_vio::SchmidtMsckf::Params params;
+  params.keyframe_max_interval = 100.0;
+  NoiseFreeRig rig(params);
+  rig.points = {{1, {4.0, -1.0, 0.5}}, {2, {4.0, 1.2, -0.4}}, {3, {4.0, 0.3, 0.8}}};
+  for (int frame = 0; frame < 19; ++frame) {
+    rig.predict();
+    rig.filter.update(rig.observe({1, 2, 3}));
+    ASSERT_FALSE(rig.filter.lastStats().keyframe.overlap);
+  }
+  EXPECT_EQ(keyframeIds(rig.filter), (std::vector<int>{0, 4, 8, 12, 16}));
+}
+
+// The keyframe that leaves is the one sharing the least with the current view,
+// not the oldest one.  Frame 8 sees 15 extra points that no other frame sees.
+TEST(SchmidtMsckfTest, LeastCovisibleKeyframeLeavesFirst) {
+  ekf_vio::SchmidtMsckf::Params params;
+  params.keyframe_max_interval = 100.0;
+  NoiseFreeRig rig(params);
+  std::vector<int> all;
+  for (int id = 0; id < 20; ++id) {
+    rig.points[id] = {4.0, -1.0 + (0.1 * id), 0.1 * (id % 5)};
+    all.push_back(id);
+  }
+  const std::vector<int> common(all.begin(), all.begin() + 5);
+  for (int frame = 0; frame < 20; ++frame) {
+    rig.predict();
+    rig.filter.update(rig.observe(frame == 8 ? all : common));
+    if (frame == 18) {
+      EXPECT_EQ(keyframeIds(rig.filter), (std::vector<int>{0, 4, 8, 9, 13}));
+    }
+  }
+  // Frame 17 was judged with frame 19 and became the sixth keyframe
+  EXPECT_EQ(keyframeIds(rig.filter), (std::vector<int>{0, 4, 9, 13, 17}));
+}
+
+// Pairs, ended tracks and landmarks take every measurement at most once.
+TEST(SchmidtMsckfTest, NoMeasurementIsUsedTwice) {
+  const sim::SimConfig cfg;
+  sim::VioSimulator simu(cfg, sim::defaultCamera(), 17U);
+  ekf_vio::SchmidtMsckf filter(simu.camera(), {});
+  filter.setDiagnostics(true);
+  filter.initialize(simu.truth(0.0), ImuMat::Identity() * 1e-6);
+  const double dt = simu.imuDt();
+  (void)simu.imu(0.0);
+  std::map<int, int> seen;
+  std::map<int, int> used;
+  int pairs = 0;
+  for (int k = 1; k <= 600; ++k) {
+    filter.predict(simu.imu(k * dt), dt);
+    if (k % 10 != 0) continue;
+    const auto features = simu.stereoFeatures(k * dt);
+    filter.update(features);
+    for (const auto& f : features)
+      ++seen[f.id];
+    for (const auto& d : filter.lastDiagnostics()) {
+      used[d.feature_id] += d.observations;
+      pairs += d.observations == 2 && d.dof == 3 ? 1 : 0;
+    }
+    for (const auto& d : filter.lastLandmarkDiagnostics())
+      ++used[d.feature_id];
+    for (const auto& [id, n] : used)
+      ASSERT_LE(n, seen[id]) << "feature " << id << " k=" << k;
+  }
+  EXPECT_GT(pairs, 0);
 }
 
 // ==========================================================================
@@ -616,7 +774,16 @@ TEST(SchmidtMsckfTest, RejectsInvalidParameters) {
   p.min_track_length = 1;  // 3·1 − 3 = 0 rows after the nullspace projection
   EXPECT_THROW(ekf_vio::SchmidtMsckf(cam, p), std::invalid_argument);
   p = {};
-  p.max_clones = 1;
+  p.max_keyframes = 0;
+  EXPECT_THROW(ekf_vio::SchmidtMsckf(cam, p), std::invalid_argument);
+  p = {};
+  p.keyframe_min_overlap = 1.5;
+  EXPECT_THROW(ekf_vio::SchmidtMsckf(cam, p), std::invalid_argument);
+  p = {};
+  p.keyframe_min_parallax = 0.0;
+  EXPECT_THROW(ekf_vio::SchmidtMsckf(cam, p), std::invalid_argument);
+  p = {};
+  p.keyframe_max_interval = 0.0;
   EXPECT_THROW(ekf_vio::SchmidtMsckf(cam, p), std::invalid_argument);
   p = {};
   p.sigma_pixel = 0.0;
@@ -626,7 +793,7 @@ TEST(SchmidtMsckfTest, RejectsInvalidParameters) {
   EXPECT_THROW(ekf_vio::SchmidtMsckf(cam, p), std::invalid_argument);
   p = {};
   p.min_track_length = 2;
-  p.max_clones = 2;
+  p.max_keyframes = 1;
   EXPECT_NO_THROW(ekf_vio::SchmidtMsckf(cam, p));
 }
 
@@ -643,12 +810,10 @@ TEST(SchmidtMsckfTest, UpdatesCorrectClonesAndKeepCovariancePsd) {
   for (int k = 1; k <= 600; ++k) {
     filter.predict(simu.imu(k * dt), dt);
     if (k % 10 != 0) continue;
-    // Poses of the clones that exist before this update (the update adds one
-    // clone at the back and may drop the oldest one)
-    std::vector<Sophus::SE3d> before;
-    before.reserve(static_cast<std::size_t>(filter.numClones()));
+    // Poses before this update, by clone id (the update adds and removes clones)
+    std::map<int, Sophus::SE3d> before;
     for (int i = 0; i < filter.numClones(); ++i)
-      before.push_back(filter.clonePose(i));
+      before.emplace(filter.cloneId(i), filter.clonePose(i));
     filter.update(simu.stereoFeatures(k * dt));
 
     const Eigen::MatrixXd& P = filter.covariance();
@@ -657,14 +822,10 @@ TEST(SchmidtMsckfTest, UpdatesCorrectClonesAndKeepCovariancePsd) {
     ASSERT_GT(es.eigenvalues().minCoeff(), -1e-12);
 
     if (filter.lastStats().tracks_accepted == 0 || before.empty()) continue;
-    // Clone i before the update is clone i − dropped after it
-    const int dropped = static_cast<int>(before.size()) + 1 - filter.numClones();
-    for (int i = dropped; std::cmp_less(i, before.size()); ++i) {
-      const double moved =
-          (before[static_cast<std::size_t>(i)].inverse() * filter.clonePose(i - dropped))
-              .log()
-              .norm();
-      if (moved > 1e-12) {
+    for (int i = 0; i < filter.numClones(); ++i) {
+      const auto it = before.find(filter.cloneId(i));
+      if (it == before.end()) continue;
+      if ((it->second.inverse() * filter.clonePose(i)).log().norm() > 1e-12) {
         ++clone_corrections;
         break;
       }
@@ -715,7 +876,6 @@ TEST(SchmidtMsckfTest, PromotionOrderIsDeterministic) {
       {907, 13, 512, 64, 301}, {301, 64, 512, 13, 907}, {64, 907, 301, 13, 512}};
   for (const auto& ids : orders) {
     ekf_vio::SchmidtMsckf::Params params;
-    params.max_clones = 3;
     params.max_landmarks = 2;
     NoiseFreeRig rig(params);
     rig.points = points;
@@ -772,11 +932,10 @@ TEST(SchmidtMsckfTest, ZeroLandmarkCapIsWindowOnlyAndReproducible) {
 
 // Losing the middle one of three landmarks deletes its 3 rows and columns of P
 // and shifts the index of the last one.  update() also clones, updates and
-// drops the oldest clone, so the expected P goes through the same steps here,
+// drops a pair of ordinary frames, so the expected P goes through the same steps here,
 // with the update written as a dense Schmidt update.
 TEST(SchmidtMsckfTest, RemovingMiddleLandmarkKeepsTheOthersConsistent) {
-  ekf_vio::SchmidtMsckf::Params params;
-  params.max_clones = 3;
+  const ekf_vio::SchmidtMsckf::Params params;
   NoiseFreeRig rig(params);
   rig.points = {{10, {5.0, -1.0, 0.5}}, {20, {6.0, 1.2, -0.4}}, {30, {4.5, 0.3, 0.8}}};
   for (int frame = 0; frame < 4; ++frame) {
@@ -784,7 +943,7 @@ TEST(SchmidtMsckfTest, RemovingMiddleLandmarkKeepsTheOthersConsistent) {
     rig.filter.update(rig.observe({10, 20, 30}));
   }
   ASSERT_EQ(rig.filter.numLandmarks(), 3);
-  ASSERT_EQ(rig.filter.numClones(), 3);
+  ASSERT_EQ(rig.filter.numClones(), 4);  // keyframe 0, frame 1 waiting, frames 2 and 3
   const Eigen::Vector3d p_first = rig.filter.landmarkPosition(0);
   const Eigen::Vector3d p_last = rig.filter.landmarkPosition(2);
   EXPECT_LT((rig.filter.landmarkPosition(1) - rig.points.at(20)).norm(), 1e-6);
@@ -801,18 +960,18 @@ TEST(SchmidtMsckfTest, RemovingMiddleLandmarkKeepsTheOthersConsistent) {
   EXPECT_TRUE((rig.filter.landmarkPosition(0).array() == p_first.array()).all());
   EXPECT_TRUE((rig.filter.landmarkPosition(1).array() == p_last.array()).all());
 
-  // Expected P.  Before: [IMU 18 | 3 clones 18 | 3 landmarks 9] = 45
-  ASSERT_EQ(P0.rows(), 45);
-  Eigen::MatrixXd T = Eigen::MatrixXd::Zero(51, 45);  // stochastic cloning at 36
-  T.topLeftCorner(36, 36).setIdentity();
-  T.block<3, 3>(36, 0).setIdentity();
-  T.block<3, 3>(39, 6).setIdentity();
+  // Expected P.  Before: [IMU 18 | 4 clones 24 | 3 landmarks 9] = 51
+  ASSERT_EQ(P0.rows(), 51);
+  Eigen::MatrixXd T = Eigen::MatrixXd::Zero(57, 51);  // stochastic cloning at 42
+  T.topLeftCorner(42, 42).setIdentity();
+  T.block<3, 3>(42, 0).setIdentity();
+  T.block<3, 3>(45, 6).setIdentity();
   T.bottomRightCorner(9, 9).setIdentity();
-  // Landmarks start at 42; drop the middle one (45..47)
-  Eigen::MatrixXd P = withoutBlock(T * P0 * T.transpose(), 45, 3);
+  // Landmarks start at 48; drop the middle one (51..53)
+  Eigen::MatrixXd P = withoutBlock(T * P0 * T.transpose(), 51, 3);
   const Eigen::MatrixXd P_LL = P.bottomRightCorner(6, 6);
 
-  Eigen::MatrixXd H = Eigen::MatrixXd::Zero(6, 48);
+  Eigen::MatrixXd H = Eigen::MatrixXd::Zero(6, 54);
   Eigen::VectorXd r(6);
   for (Eigen::Index j = 0; j < 2; ++j) {
     const auto& f = features[static_cast<std::size_t>(j)];
@@ -821,13 +980,13 @@ TEST(SchmidtMsckfTest, RemovingMiddleLandmarkKeepsTheOthersConsistent) {
     Eigen::Matrix3d Hf;
     ASSERT_TRUE(msckf::linearizeObservation(rig.cam, T_new, j == 0 ? p_first : p_last,
                                             Eigen::Vector3d(f.u_l, f.v_l, f.u_r), rj, Hp, Hf));
-    H.block<3, 6>(3 * j, 36) = Hp;
-    H.block<3, 3>(3 * j, 42 + (3 * j)) = Hf;
+    H.block<3, 6>(3 * j, 42) = Hp;
+    H.block<3, 3>(3 * j, 48 + (3 * j)) = Hf;
     r.segment<3>(3 * j) = rj;
   }
   Eigen::VectorXd dx;
-  ASSERT_TRUE(msckf::schmidtUpdate(P, 42, 0, H, r, params.sigma_pixel * params.sigma_pixel, dx));
-  P = withoutBlock(P, ERR_DIM, 6);  // oldest clone
+  ASSERT_TRUE(msckf::schmidtUpdate(P, 48, 0, H, r, params.sigma_pixel * params.sigma_pixel, dx));
+  P = withoutBlock(P, ERR_DIM + 6, 12);  // frames 1 and 2 leave, keyframe 0 stays
 
   const Eigen::MatrixXd& P_est = rig.filter.covariance();
   ASSERT_EQ(P_est.rows(), P.rows());
@@ -1009,7 +1168,7 @@ TEST(SchmidtMsckfTest, FirstEstimatesJacobiansKeepYawDirectionOfFullState) {
   const double state_diff = (a.state().T_wb.inverse() * b.state().T_wb).log().norm();
   EXPECT_LT(state_diff, 1e-8);
   ASSERT_EQ(a.covariance().rows(), b.covariance().rows());
-  ASSERT_EQ(a.numClones(), params.max_clones);
+  ASSERT_EQ(a.numKeyframes(), params.max_keyframes);
   ASSERT_GT(a.numLandmarks(), 0);
 
   // D = n nᵀ.  The clone and landmark blocks of n follow from the IMU's

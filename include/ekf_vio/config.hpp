@@ -9,6 +9,7 @@
  */
 #pragma once
 
+#include "ekf_vio/logging.hpp"
 #include "ekf_vio/schmidt_msckf.hpp"
 #include "ekf_vio/stereo_tracker.hpp"
 
@@ -46,10 +47,13 @@ struct ImuConfig {
 };
 
 struct EstimatorConfig {
-  double sigma_pixel = 1.5;  // px, per component of [u_l, v_l, u_r]
-  int max_clones = 11;       // sliding-window size
-  int min_track_length = 3;  // observations needed to use a feature track
-  int max_landmarks = 20;    // Schmidt landmark cap; 0 = sliding window only
+  double sigma_pixel = 1.5;             // px, per component of [u_l, v_l, u_r]
+  int max_keyframes = 5;                // keyframes in the window, besides the 2 newest frames
+  double keyframe_min_overlap = 0.7;    // new keyframe: share of features still tracked below this
+  double keyframe_min_parallax = 10.0;  // new keyframe: median parallax above this [px]
+  double keyframe_max_interval = 1.0;   // new keyframe: last one older than this [s]
+  int min_track_length = 3;             // observations needed to use a feature track
+  int max_landmarks = 20;               // Schmidt landmark cap; 0 = window only
 };
 
 struct TrackerConfig {
@@ -133,7 +137,19 @@ inline Config loadConfig(const std::string& path) {
   // Estimator (Schmidt-MSCKF)
   const auto& est = root["estimator"];
   cfg.estimator.sigma_pixel = est["sigma_pixel"].as<double>();
-  if (est["max_clones"]) cfg.estimator.max_clones = est["max_clones"].as<int>();
+  if (est["max_clones"]) {
+    get_logger()->warn(
+        "{}: estimator.max_clones is ignored. The window is now set by max_keyframes, "
+        "keyframe_min_overlap, keyframe_min_parallax and keyframe_max_interval.",
+        path);
+  }
+  if (est["max_keyframes"]) cfg.estimator.max_keyframes = est["max_keyframes"].as<int>();
+  if (est["keyframe_min_overlap"])
+    cfg.estimator.keyframe_min_overlap = est["keyframe_min_overlap"].as<double>();
+  if (est["keyframe_min_parallax"])
+    cfg.estimator.keyframe_min_parallax = est["keyframe_min_parallax"].as<double>();
+  if (est["keyframe_max_interval"])
+    cfg.estimator.keyframe_max_interval = est["keyframe_max_interval"].as<double>();
   if (est["min_track_length"]) cfg.estimator.min_track_length = est["min_track_length"].as<int>();
   if (est["max_landmarks"]) cfg.estimator.max_landmarks = est["max_landmarks"].as<int>();
 
@@ -189,7 +205,10 @@ inline SchmidtMsckf::Params toEstimatorParams(const ImuConfig& imu, const Estima
            .sigma_accel_bias = imu.accel_walk,
            .sigma_gyro_scale = imu.gyro_scale_walk};
   p.sigma_pixel = est.sigma_pixel;
-  p.max_clones = est.max_clones;
+  p.max_keyframes = est.max_keyframes;
+  p.keyframe_min_overlap = est.keyframe_min_overlap;
+  p.keyframe_min_parallax = est.keyframe_min_parallax;
+  p.keyframe_max_interval = est.keyframe_max_interval;
   p.min_track_length = est.min_track_length;
   p.max_landmarks = est.max_landmarks;
   return p;

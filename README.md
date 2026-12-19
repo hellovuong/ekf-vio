@@ -41,7 +41,7 @@
 
 A filter-based visual-inertial odometry system for a **stereo camera + 6-DOF IMU** rig,
 built on a single estimator: a **Schmidt-MSCKF** (multi-state constraint Kalman filter
-over a sliding window of cloned IMU poses, plus Schmidt "consider" landmarks for features
+over a window of keyframes and the newest frames, plus Schmidt "consider" landmarks for features
 that outlive the window),
 written in modern C++20 with Eigen, Sophus, OpenCV and spdlog, with
 [Rerun](https://rerun.io) for visualization. It has no ROS dependency and
@@ -61,7 +61,7 @@ stereo   ──► [StereoRectifier] ──► [StereoTracker] ──► tracked
 images             │                                         │
                    ▼                                         ▼
              [MSCKF UPDATE] ◄────────────────────────────────┘
-             (sliding window + Schmidt landmarks)
+             (keyframe window + Schmidt landmarks)
                    │
                    ▼
              pose → euroc_traj.csv, Rerun
@@ -116,7 +116,8 @@ errors rather than a wrong noise level.
 
 Without landmarks the update takes 2.5 ms.
 
-On an Apple-silicon Mac the window-only update takes 1.05 ms per frame (TUM-VI).
+These numbers are from the former window of the 11 newest frames. On an Apple-silicon Mac
+the update takes 0.47 ms per frame with the keyframe window and took 0.76 ms before (TUM-VI rooms 1–3).
 
 The former EKF update cost 0.26 ms on a faster desktop (total 1.96 ms there); the stage
 shares above are the comparable figure.
@@ -183,9 +184,12 @@ interpolation, and all four RK4 stage evaluations.
 
 ### Update Step (MSCKF, Stereo Reprojection)
 
-Each stereo frame the filter **clones** the current IMU pose into a sliding window
-(state 18 + 6N, N ≤ `max_clones`).  A feature track is used once it ends, or when the
-oldest clone is about to be marginalised:
+Each stereo frame the filter **clones** the current IMU pose into a window of up to 5
+keyframes plus the 2 newest frames (state 18 + 6N). A frame that leaves the newest two becomes a
+keyframe when the view changed (< 70 % of the last keyframe's features still tracked), when the
+parallax without rotation exceeds 10 px, or after 1 s. A feature track is used once it ends, or
+when a keyframe that has seen it is about to be marginalised. Frames that do not become keyframes are used in pairs before they leave
+([math](docs/ekf_vio_math.md), section 9):
 
 1. **Triangulate** the feature from all in-window observations (inverse-depth Gauss-Newton
    anchored at the first observation).
@@ -199,13 +203,14 @@ oldest clone is about to be marginalised:
 4. **χ² gate** (95 %) on `r_oᵀ (H_o P H_oᵀ + σ²I)⁻¹ r_o`.
 5. Stack all accepted tracks, **QR-compress** to at most `dim(x)` rows, then a standard
    Kalman update over the clone columns (`P ← P − K·HP`); orientation is corrected on the right, `R ← R · Exp(δθ)`.
-6. **Marginalise** the oldest clone when the window is full (delete its rows and columns).
+6. **Marginalise** the keyframe that shares the fewest features with the current view when there are
+   more than 5, and the used ordinary frames (delete their rows and columns).
 
 The MSCKF update is equivalent to adding the feature to the state, updating, and
 marginalising it (unit-tested), but its cost does not grow with the number of features.
 
-**Schmidt landmarks.** A track that is still alive when its oldest clone leaves the window
-is promoted to a landmark (up to `max_landmarks`). The QR of `H_f` splits its rows into 3
+**Schmidt landmarks.** While there is room (up to `max_landmarks`), live tracks are promoted to
+landmarks, longest first. The QR of `H_f` splits its rows into 3
 that define the landmark (`P_fx = −R_f⁻¹H₁P`, `P_ff = R_f⁻¹(H₁PH₁ᵀ + σ²I)R_f⁻ᵀ`) and the
 nullspace rows used as a normal update, so no measurement is used twice. Later
 observations give a 3-row residual against the newest clone. Landmarks are *consider*
@@ -440,7 +445,7 @@ The runner also sends a viewer layout (`config/ekf_vio.rbl`) with five tabs:
 
 | Tab | Shows |
 |---|---|
-| Overview | 3D world (estimated path red, ground truth green, sliding-window clones, 3σ position ellipsoid, Schmidt landmarks with 3σ ellipsoids, stereo points), feature trails, NIS, NEES |
+| Overview | 3D world (estimated path red, ground truth green, clones in the window, 3σ position ellipsoid, Schmidt landmarks with 3σ ellipsoids, stereo points), feature trails, NIS, NEES |
 | Vision | What the tracker did with each point, stereo matches, what the filter did with each finished track and each landmark, points lost by cause, colour legend |
 | Consistency | Position, rotation and yaw error against ground truth with ±3σ, NEES, NIS/dof |
 | State | Gyro and accel bias, gyro scale with ±3σ, speed |
@@ -513,7 +518,10 @@ ctest --preset conan-release --output-on-failure
 | `sigma_accel` | Trust IMU accel | 2e-3 m/s²/√Hz |
 | `sigma_pixel` | Trust visual measurements | 1.5 px |
 | `max_features` | More = more robust, slower | 200–400 |
-| `max_clones` | Sliding-window length (frames) | 11 |
+| `max_keyframes` | Keyframes in the window, besides the 2 newest frames | 5 |
+| `keyframe_min_overlap` | New keyframe when fewer of the last one's features are tracked | 0.7 |
+| `keyframe_min_parallax` | New keyframe above this parallax (rotation removed) | 10 px |
+| `keyframe_max_interval` | New keyframe at least this often | 1 s |
 | `min_track_length` | Observations before a track is used | 3 |
 | `max_landmarks` | Schmidt landmarks kept (0 = window only) | 20 |
 | Initial `P` | Match the accuracy of the initial state (GT init → small) | see `initial_covariance` |

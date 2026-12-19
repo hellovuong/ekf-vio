@@ -6,7 +6,9 @@
 #include "ekf_vio/logging.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
@@ -18,6 +20,16 @@ namespace {
 constexpr Eigen::Index kImuDim = ERR_DIM;
 constexpr Eigen::Index kCloneDim = 6;
 constexpr Eigen::Index kLandmarkDim = 3;
+constexpr double kMinDepth = 0.1;  // [m] for the parallax of a point
+
+// Share of the features of `a` that `b` also sees
+template <typename PointMap>
+double overlap(const PointMap& a, const PointMap& b) {
+  if (a.empty()) return 0.0;
+  const auto common =
+      std::ranges::count_if(a, [&](const auto& kv) { return b.contains(kv.first); });
+  return static_cast<double>(common) / static_cast<double>(a.size());
+}
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -29,10 +41,16 @@ SchmidtMsckf::SchmidtMsckf(StereoCamera cam, const Params& params)
     throw std::invalid_argument("SchmidtMsckf: min_track_length must be >= 2, got " +
                                 std::to_string(params_.min_track_length));
   }
-  // The window must hold at least two poses for a track to span them.
-  if (params_.max_clones < 2) {
-    throw std::invalid_argument("SchmidtMsckf: max_clones must be >= 2, got " +
-                                std::to_string(params_.max_clones));
+  if (params_.max_keyframes < 1) {
+    throw std::invalid_argument("SchmidtMsckf: max_keyframes must be >= 1, got " +
+                                std::to_string(params_.max_keyframes));
+  }
+  if (!(std::abs(params_.keyframe_min_overlap - 0.5) <= 0.5)) {  // also rejects NaN
+    throw std::invalid_argument("SchmidtMsckf: keyframe_min_overlap must be in [0, 1]");
+  }
+  if (!(params_.keyframe_min_parallax > 0.0) || !(params_.keyframe_max_interval > 0.0)) {
+    throw std::invalid_argument(
+        "SchmidtMsckf: keyframe_min_parallax and keyframe_max_interval must be > 0");
   }
   if (params_.max_landmarks < 0) {
     throw std::invalid_argument("SchmidtMsckf: max_landmarks must be >= 0, got " +
@@ -55,6 +73,11 @@ void SchmidtMsckf::initialize(const ImuState& x0, const ImuMat& P0) {
   landmarks_.clear();
   landmark_of_feature_.clear();
   propagator_.reset();
+  time_ = 0.0;
+}
+
+int SchmidtMsckf::numKeyframes() const {
+  return static_cast<int>(std::ranges::count_if(clones_, &Clone::keyframe));
 }
 
 Eigen::Index SchmidtMsckf::numActive() const {
@@ -73,6 +96,7 @@ void SchmidtMsckf::predict(const ImuData& imu, double dt) {
   ImuPropagator::Transition tr = propagator_.propagate(imu_, imu, dt, b_g_first_, s_g_first_);
   ImuPropagator::applyFirstEstimates(tr.Phi, imu_fej_, imu_, dt);
   imu_fej_ = imu_;
+  time_ += dt;
   const Eigen::Index n = dim();
   P_.topLeftCorner<kImuDim, kImuDim>() =
       tr.Phi * P_.topLeftCorner<kImuDim, kImuDim>() * tr.Phi.transpose() + tr.Q_d;
@@ -146,13 +170,181 @@ void SchmidtMsckf::augmentClone() {
   JPJt.leftCols<3>() = JP.middleCols<3>(0);
   JPJt.rightCols<3>() = JP.middleCols<3>(6);
   insertBlock(numActive(), JP, JPJt);
-  clones_.push_back({.id = next_clone_id_++, .T_wb = imu_.T_wb, .T_fej = imu_fej_.T_wb});
+  clones_.push_back({.id = next_clone_id_++,
+                     .T_wb = imu_.T_wb,
+                     .T_fej = imu_fej_.T_wb,
+                     .time = time_,
+                     .keyframe = clones_.empty(),  // the first frame anchors the window
+                     .points = {}});
 }
 
 int SchmidtMsckf::cloneIndex(int clone_id) const {
-  if (clones_.empty()) return -1;
-  const int idx = clone_id - clones_.front().id;  // ids are contiguous in the window
-  return (idx >= 0 && idx < numClones()) ? idx : -1;
+  // Ids increase along the window but have gaps where a clone was marginalised
+  const auto it = std::ranges::lower_bound(clones_, clone_id, {}, &Clone::id);
+  if (it == clones_.end() || it->id != clone_id) return -1;
+  return static_cast<int>(std::distance(clones_.begin(), it));
+}
+
+// ---------------------------------------------------------------------------
+// Keyframe selection.  A frame is judged when it leaves the two newest frames:
+//  - overlap: too few features of the last keyframe are still in view;
+//  - parallax: the median shift of its points in the image, with the rotation
+//    between the two frames taken out.  Rotation moves the points but adds no
+//    depth information, so it must not count as a baseline:
+//      p' = p + R_abᵀ t_ab,   shift = f ‖π(p') − π(p)‖,
+//    for a point p in the last keyframe's camera and T_ab = T_frame⁻¹ T_key;
+//  - interval: the last keyframe is old.
+// ---------------------------------------------------------------------------
+SchmidtMsckf::KeyframeReason SchmidtMsckf::judgeKeyframe(const Clone& frame,
+                                                         const Clone& last_keyframe) const {
+  const Sophus::SE3d T_bc = cam_.T_cam_imu.inverse();
+  const Sophus::SE3d T_ab = (frame.T_wb * T_bc).inverse() * (last_keyframe.T_wb * T_bc);
+  const Eigen::Vector3d shift = T_ab.so3().inverse() * T_ab.translation();
+  std::vector<double> parallax;
+  for (const auto& [id, p] : last_keyframe.points) {
+    const Eigen::Vector3d q = p + shift;
+    if (!frame.points.contains(id) || p.z() < kMinDepth || q.z() < kMinDepth) continue;
+    parallax.push_back(cam_.fx * (q.head<2>() / q.z() - p.head<2>() / p.z()).norm());
+  }
+  double median = 0.0;
+  if (!parallax.empty()) {
+    const auto mid = parallax.begin() + static_cast<std::ptrdiff_t>(parallax.size() / 2);
+    std::ranges::nth_element(parallax, mid);
+    median = *mid;
+  }
+  return {.overlap = overlap(last_keyframe.points, frame.points) < params_.keyframe_min_overlap,
+          .parallax = median > params_.keyframe_min_parallax,
+          .interval = frame.time - last_keyframe.time > params_.keyframe_max_interval};
+}
+
+// The keyframe that shares the smallest part of its features with the current
+// frame, the oldest of equals.  The newest keyframe is the reference for the
+// next decision and always stays.
+int SchmidtMsckf::leastCovisibleKeyframe() const {
+  int newest = -1;
+  for (const auto& c : clones_) {
+    if (c.keyframe) newest = c.id;
+  }
+  int best_id = -1;
+  double best = 2.0;  // above any overlap
+  for (const auto& c : clones_) {
+    if (!c.keyframe || c.id == newest) continue;
+    if (const double v = overlap(c.points, clones_.back().points); v < best) {
+      best = v;
+      best_id = c.id;
+    }
+  }
+  return best_id;
+}
+
+SchmidtMsckf::WindowPlan SchmidtMsckf::planWindow() {
+  WindowPlan plan;
+  const int older = numClones() - kRecentFrames;  // clones that are not among the newest
+  if (older >= 1) {
+    Clone& frame = clones_[static_cast<std::size_t>(older - 1)];
+    if (!frame.keyframe) {
+      const Clone* last_keyframe = nullptr;
+      for (const auto& c : clones_) {
+        if (c.keyframe) last_keyframe = &c;
+      }
+      stats_.keyframe = judgeKeyframe(frame, *last_keyframe);
+      frame.keyframe = stats_.keyframe.any();
+      if (numKeyframes() > params_.max_keyframes) plan.keyframe = leastCovisibleKeyframe();
+    }
+  }
+  for (int i = 0; i < older; ++i) {
+    const Clone& c = clones_[static_cast<std::size_t>(i)];
+    if (!c.keyframe) plan.regular.push_back(c.id);
+  }
+  // One stereo frame alone constrains nothing (3 rows − 3 for the point), so
+  // an ordinary frame waits for the next one and both leave as a pair.
+  if (plan.regular.size() < 2) plan.regular.clear();
+  return plan;
+}
+
+// ---------------------------------------------------------------------------
+// Tracks to use in this frame:
+//  - lost tracks, and tracks seen by the keyframe that leaves (its part of the
+//    information would be lost with the clone);
+//  - live tracks, longest first, as long as there are free landmark slots.
+// ---------------------------------------------------------------------------
+std::pair<std::vector<SchmidtMsckf::TrackTask>, std::vector<int>> SchmidtMsckf::selectTracks(
+    const std::unordered_set<int>& seen, const WindowPlan& plan) {
+  std::vector<TrackTask> tasks;
+  std::vector<int> ended;
+  std::vector<int> candidates;
+  for (const auto& [id, track] : tracks_) {
+    const bool live = seen.contains(id);
+    const bool long_enough = std::cmp_greater_equal(track.size(), params_.min_track_length);
+    const bool leaves = plan.keyframe >= 0 && std::ranges::any_of(track, [&](const TrackObs& o) {
+                          return o.clone_id == plan.keyframe;
+                        });
+    if (live && !leaves) {
+      if (long_enough) candidates.push_back(id);
+      continue;
+    }
+    ended.push_back(id);
+    if (long_enough) {
+      tasks.push_back({.feature_id = id, .live = live});
+    } else if (diagnostics_enabled_) {
+      diagnostics_.push_back({.feature_id = id,
+                              .observations = static_cast<int>(track.size()),
+                              .outcome = TrackOutcome::kTooShort,
+                              .pixel = track.back().z.head<2>()});
+    }
+  }
+
+  // tracks_ is an unordered_map, so its iteration order depends on the standard
+  // library.  Sort, so that the landmark slots and the stacking order do not:
+  // longest track first, ties by feature id.
+  const auto longest_first = [this](int a, int b) {
+    const std::size_t len_a = tracks_.at(a).size();
+    const std::size_t len_b = tracks_.at(b).size();
+    return len_a != len_b ? len_a > len_b : a < b;
+  };
+  const auto room = static_cast<std::ptrdiff_t>(params_.max_landmarks) - numLandmarks() -
+                    std::ranges::count_if(tasks, &TrackTask::live);
+  if (room > 0) {
+    std::ranges::sort(candidates, longest_first);
+    candidates.resize(std::min(candidates.size(), static_cast<std::size_t>(room)));
+    for (const int id : candidates) {
+      tasks.push_back({.feature_id = id, .live = true});
+      ended.push_back(id);
+    }
+  }
+  // Promotion candidates first, then the lost tracks by id
+  std::ranges::sort(tasks, [&](const TrackTask& a, const TrackTask& b) {
+    if (a.live != b.live) return a.live;
+    return a.live ? longest_first(a.feature_id, b.feature_id) : a.feature_id < b.feature_id;
+  });
+  return {std::move(tasks), std::move(ended)};
+}
+
+// ---------------------------------------------------------------------------
+// Ordinary frames leave the window without ending the tracks they see.  Their
+// measurements of a track form a residual of their own and are then deleted;
+// the rest of the track is used later.  The two sets of measurements are
+// disjoint and each is projected on its own nullspace, so nothing is counted
+// twice.
+// ---------------------------------------------------------------------------
+std::vector<std::pair<int, SchmidtMsckf::Track>> SchmidtMsckf::pairTracks(
+    const std::vector<int>& used, const std::vector<int>& regular) const {
+  std::vector<std::pair<int, Track>> out;
+  if (regular.empty()) return out;
+  const std::unordered_set<int> skip(used.begin(), used.end());
+  for (const auto& [id, track] : tracks_) {
+    if (skip.contains(id)) continue;
+    Track part;
+    std::ranges::copy_if(track, std::back_inserter(part), [&](const TrackObs& o) {
+      return std::ranges::find(regular, o.clone_id) != regular.end();
+    });
+    // Two observations may be below min_track_length.  That is fine: the track is still alive and a
+    // missed frame would have ended it, so the tracker followed it through this pair and the two
+    // newest frames, at least four in a row.
+    if (part.size() >= 2) out.emplace_back(id, std::move(part));
+  }
+  std::ranges::sort(out, {}, &std::pair<int, Track>::first);
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -184,62 +376,33 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
     if (!seen.contains(landmarks_[static_cast<std::size_t>(j)].feature_id)) removeLandmark(j);
   }
 
-  // 3. Tracks to process: lost this frame, or observed by the oldest clone
-  //    when the window is about to overflow (their information would be lost
-  //    with the clone).  A track that is still alive at that point outlives
-  //    the window and is promoted to a landmark if there is room.
-  const bool overflow = numClones() > params_.max_clones;
-  const int oldest_id = clones_.front().id;
-  std::vector<std::pair<int, bool>> to_process;  // (feature id, promote)
-  std::vector<int> to_erase;
-  for (const auto& [id, track] : tracks_) {
-    const bool lost = !seen.contains(id);
-    const bool sees_oldest = overflow && track.front().clone_id == oldest_id;
-    if (lost || sees_oldest) {
-      to_erase.push_back(id);
-      if (std::cmp_greater_equal(track.size(), params_.min_track_length)) {
-        to_process.emplace_back(id, !lost);
-      } else if (diagnostics_enabled_) {
-        diagnostics_.push_back({.feature_id = id,
-                                .observations = static_cast<int>(track.size()),
-                                .outcome = TrackOutcome::kTooShort,
-                                .pixel = track.back().z.head<2>()});
-      }
-    }
-  }
-
-  // tracks_ is an unordered_map, so its iteration order depends on the standard
-  // library.  Sort, so that the landmark slots and the stacking order do not:
-  // promotion candidates first, longest track first, ties by feature id.
-  // (While a missed frame ends a track, all candidates span the whole window
-  // and have equal length, so the id decides.)  Lost tracks follow, by id.
-  std::ranges::sort(to_process, [this](const auto& a, const auto& b) {
-    if (a.second != b.second) return a.second;
-    if (a.second) {
-      const std::size_t len_a = tracks_.at(a.first).size();
-      const std::size_t len_b = tracks_.at(b.first).size();
-      if (len_a != len_b) return len_a > len_b;
-    }
-    return a.first < b.first;
-  });
+  // 3. Window and tracks to process
+  for (const auto& f : features)
+    clones_.back().points.emplace(f.id, f.p_c);
+  const WindowPlan plan = planWindow();
+  const auto [tasks, ended] = selectTracks(seen, plan);
 
   // 4. Residuals
   std::vector<TrackResidual> track_res;
-  for (const auto& [id, promote] : to_process) {
+  const auto process = [&](int id, const Track& track, int min_observations, bool promote) {
     ++stats_.tracks_processed;
-    const Track& track = tracks_.at(id);
     TrackDiagnostic diag{.feature_id = id,
                          .observations = static_cast<int>(track.size()),
                          .pixel = track.back().z.head<2>()};
     TrackResidual res;
-    const bool can_promote = promote && numLandmarks() < params_.max_landmarks;
-    const bool accepted = trackResidual(track, id, can_promote, res, diag);
+    const bool accepted = trackResidual(track, min_observations, promote, res, diag);
     if (diagnostics_enabled_) diagnostics_.push_back(diag);
     if (accepted) track_res.push_back(std::move(res));
+  };
+  for (const auto& [id, live] : tasks) {
+    process(id, tracks_.at(id), params_.min_track_length,
+            live && numLandmarks() < params_.max_landmarks);
   }
+  for (const auto& [id, part] : pairTracks(ended, plan.regular))
+    process(id, part, 2, false);
   // Landmarks promoted above already used this frame's observation in their
   // track; the landmark observations below are of older landmarks only.
-  for (const int id : to_erase)
+  for (const int id : ended)
     tracks_.erase(id);
   stats_.tracks_accepted = static_cast<int>(track_res.size());
 
@@ -274,17 +437,20 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
     removeLandmark(j);
 
   // 7. Window management
-  while (numClones() > params_.max_clones)
-    marginalizeOldestClone();
+  for (const int id : plan.regular)
+    marginalizeClone(id);
+  if (plan.keyframe >= 0) marginalizeClone(plan.keyframe);
 
   get_logger()->debug(
-      "[MSCKF] clones={} landmarks={} tracks={} processed={} triangulated={} accepted={} "
+      "[MSCKF] clones={} keyframes={} span={:.2f} landmarks={} tracks={} processed={} "
+      "triangulated={} accepted={} "
       "promoted={} max_gap={:.2e} lm_obs={} lm_acc={} lm_removed={} rows={} nis_sum={:.2f} "
       "nis_dof={}",
-      numClones(), numLandmarks(), tracks_.size(), stats_.tracks_processed,
-      stats_.tracks_triangulated, stats_.tracks_accepted, stats_.landmarks_promoted,
-      stats_.max_promotion_gap, stats_.landmark_obs, stats_.landmark_obs_accepted,
-      stats_.landmarks_removed, stats_.rows, stats_.nis_sum, stats_.nis_dof);
+      numClones(), numKeyframes(), windowSpan(), numLandmarks(), tracks_.size(),
+      stats_.tracks_processed, stats_.tracks_triangulated, stats_.tracks_accepted,
+      stats_.landmarks_promoted, stats_.max_promotion_gap, stats_.landmark_obs,
+      stats_.landmark_obs_accepted, stats_.landmarks_removed, stats_.rows, stats_.nis_sum,
+      stats_.nis_dof);
 }
 
 // ---------------------------------------------------------------------------
@@ -301,7 +467,7 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
 // twice.  The landmark is added before the update so the update sees its
 // cross-covariance.
 // ---------------------------------------------------------------------------
-bool SchmidtMsckf::trackResidual(const Track& track, int feature_id, bool promote,
+bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool promote,
                                  TrackResidual& res, TrackDiagnostic& diag) {
   // Observations whose clone is still in the window
   std::vector<msckf::Observation> obs;
@@ -314,7 +480,7 @@ bool SchmidtMsckf::trackResidual(const Track& track, int feature_id, bool promot
     obs.push_back({.T_wb = clones_[static_cast<std::size_t>(k)].T_wb, .z = o.z});
     idx.push_back(k);
   }
-  if (std::cmp_less(obs.size(), params_.min_track_length)) return false;
+  if (std::cmp_less(obs.size(), min_observations)) return false;
 
   diag.outcome = TrackOutcome::kTriangulationFailed;
   Eigen::Vector3d p_f;
@@ -401,8 +567,8 @@ bool SchmidtMsckf::trackResidual(const Track& track, int feature_id, bool promot
     const Eigen::Vector3d p_new = p_f + R_f.solve(top.r_1);
     if (P_fx.allFinite() && P_ff.allFinite() && p_new.allFinite()) {
       insertBlock(dim(), P_fx, P_ff);
-      landmark_of_feature_[feature_id] = numLandmarks();
-      landmarks_.push_back({.feature_id = feature_id, .p_w = p_new, .p_fej = p_f});
+      landmark_of_feature_[diag.feature_id] = numLandmarks();
+      landmarks_.push_back({.feature_id = diag.feature_id, .p_w = p_new, .p_fej = p_f});
       ++stats_.landmarks_promoted;
       diag.promoted = true;
       stats_.max_promotion_gap = std::max(stats_.max_promotion_gap, (p_new - p_f).norm());
@@ -537,14 +703,15 @@ void SchmidtMsckf::applyUpdate(const std::vector<TrackResidual>& tracks,
 }
 
 // ---------------------------------------------------------------------------
-void SchmidtMsckf::marginalizeOldestClone() {
-  removeBlock(kImuDim, kCloneDim);
-  const int removed_id = clones_.front().id;
-  clones_.pop_front();
+void SchmidtMsckf::marginalizeClone(int clone_id) {
+  const int i = cloneIndex(clone_id);
+  if (i < 0) return;
+  removeBlock(kImuDim + (kCloneDim * i), kCloneDim);
+  clones_.erase(clones_.begin() + i);
 
   // Drop observations made by the removed clone
   for (auto& [id, track] : tracks_) {
-    std::erase_if(track, [&](const TrackObs& o) { return o.clone_id == removed_id; });
+    std::erase_if(track, [&](const TrackObs& o) { return o.clone_id == clone_id; });
   }
   std::erase_if(tracks_, [](const auto& kv) { return kv.second.empty(); });
 }

@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased: keyframe window
+
+- The filter keeps 5 keyframes and the 2 newest frames instead of the 11 newest frames. New
+  keyframes are chosen by field of view, parallax and time; the one that shares the least with the
+  current view leaves (`docs/ekf_vio_math.md` §9.1). There is no option to turn this off.
+- Frames that are not keyframes are used in pairs before they leave, so the filter also updates
+  while the camera stands still (§9.2).
+- Live tracks become Schmidt landmarks as soon as there is room.
+- **Config change:** `estimator.max_clones` is replaced by `max_keyframes`,
+  `keyframe_min_overlap`, `keyframe_min_parallax` and `keyframe_max_interval`. An old `max_clones`
+  entry is ignored, with a warning.
+- TUM-VI rooms 1–3: translation RPE 7–13 % lower, ATE clearly better only in
+  room2 (0.109 m instead of 0.137 m). No gain on EuRoC (§10.9). The update takes 0.47 ms instead
+  of 0.76 ms.
+- **Known limitation:** the filter is too sure of its yaw in TUM-VI room2 (§10.9).
+
 ## Unreleased: gyro scale estimation
 
 - The filter estimates a scale correction per gyro axis, as a slow random walk, so the IMU error state
