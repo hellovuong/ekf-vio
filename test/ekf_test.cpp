@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "ekf_vio/ekf.hpp"
-#include "ekf_vio/ekf_rk4.hpp"
 
+#include "ekf_vio/ekf_rk4.hpp"
 #include "ekf_vio/math_utils.hpp"
 #include "ekf_vio/types.hpp"
 
