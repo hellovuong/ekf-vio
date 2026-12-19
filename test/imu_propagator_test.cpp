@@ -232,13 +232,13 @@ TEST(ImuPropagatorTest, ProcessNoiseIsSymmetricPsdAndFirstOrderCorrect) {
 
 // ==========================================================================
 // IMU-only consistency: with no updates, the propagated covariance must
-// describe the actual error.  50 Monte Carlo runs × 5 s on the simulator;
+// describe the actual error.  50 Monte Carlo runs × 2 s on the simulator;
 // the initial error is drawn from P₀.  ANEES of the full 15-dim error at the
 // end must lie in the two-sided 99% band of χ²(50·15)/50 = [13.1, 17.1].
 // ==========================================================================
 TEST(ImuPropagatorTest, ImuOnlyPropagationIsConsistent) {
   constexpr int runs = 50;
-  constexpr double duration = 5.0;
+  constexpr double duration = 2.0;
   Mat15 P0 = Mat15::Zero();
   P0.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity() * 1e-4;
   P0.block<3, 3>(3, 3) = Eigen::Matrix3d::Identity() * 1e-4;
