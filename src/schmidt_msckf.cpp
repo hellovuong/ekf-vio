@@ -6,6 +6,8 @@
 #include "ekf_vio/logging.hpp"
 
 #include <algorithm>
+#include <stdexcept>
+#include <string>
 #include <unordered_set>
 #include <utility>
 
@@ -19,6 +21,20 @@ constexpr Eigen::Index kCloneDim = 6;
 // ---------------------------------------------------------------------------
 SchmidtMsckf::SchmidtMsckf(StereoCamera cam, const Params& params)
     : cam_(std::move(cam)), params_(params), propagator_(params.imu) {
+  // A stereo track of k observations gives 3k − 3 rows after the nullspace
+  // projection, so k = 1 carries no information (and a 0-dof χ² gate).
+  if (params_.min_track_length < 2) {
+    throw std::invalid_argument("SchmidtMsckf: min_track_length must be >= 2, got " +
+                                std::to_string(params_.min_track_length));
+  }
+  // The window must hold at least two poses for a track to span them.
+  if (params_.max_clones < 2) {
+    throw std::invalid_argument("SchmidtMsckf: max_clones must be >= 2, got " +
+                                std::to_string(params_.max_clones));
+  }
+  if (!(params_.sigma_pixel > 0.0)) {
+    throw std::invalid_argument("SchmidtMsckf: sigma_pixel must be > 0");
+  }
   P_ = Eigen::MatrixXd::Identity(kImuDim, kImuDim) * 1e-6;
 }
 
@@ -43,7 +59,10 @@ void SchmidtMsckf::predict(const ImuData& imu, double dt) {
     P_.topRightCorner(kImuDim, n - kImuDim) = P_IC;
     P_.bottomLeftCorner(n - kImuDim, kImuDim) = P_IC.transpose();
   }
-  P_ = 0.5 * (P_ + P_.transpose()).eval();
+  // Only the IMU block changes non-symmetrically; the cross terms are written
+  // symmetrically above and the clone block is untouched.
+  const Mat15 P_II = P_.topLeftCorner<kImuDim, kImuDim>();
+  P_.topLeftCorner<kImuDim, kImuDim>() = 0.5 * (P_II + P_II.transpose());
 }
 
 // ---------------------------------------------------------------------------
@@ -84,7 +103,7 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
   std::unordered_set<int> seen;
   seen.reserve(features.size());
   for (const auto& f : features) {
-    seen.insert(f.id);
+    if (!seen.insert(f.id).second) continue;  // duplicate id within one frame
     tracks_[f.id].push_back(
         {.clone_id = current_id, .z = Eigen::Vector3d(f.u_l, f.v_l, f.u_r), .p_c = f.p_c});
   }
@@ -123,9 +142,9 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
   stats_.tracks_accepted = static_cast<int>(Hs.size());
   stats_.rows = static_cast<int>(rows);
 
-  // 4. Stack and update
+  // 4. Stack and update (H spans the clone columns only)
   if (rows > 0) {
-    Eigen::MatrixXd H(rows, dim());
+    Eigen::MatrixXd H(rows, dim() - kImuDim);
     Eigen::VectorXd r(rows);
     Eigen::Index row = 0;
     for (std::size_t k = 0; k < Hs.size(); ++k) {
@@ -141,9 +160,10 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
     marginalizeOldestClone();
 
   get_logger()->debug(
-      "[MSCKF] clones={} tracks={} processed={} triangulated={} accepted={} rows={}", numClones(),
-      tracks_.size(), stats_.tracks_processed, stats_.tracks_triangulated, stats_.tracks_accepted,
-      stats_.rows);
+      "[MSCKF] clones={} tracks={} processed={} triangulated={} accepted={} rows={} nis_sum={:.2f} "
+      "nis_dof={}",
+      numClones(), tracks_.size(), stats_.tracks_processed, stats_.tracks_triangulated,
+      stats_.tracks_accepted, stats_.rows, stats_.nis_sum, stats_.nis_dof);
 }
 
 // ---------------------------------------------------------------------------
@@ -168,46 +188,72 @@ bool SchmidtMsckf::trackResidual(const Track& track, Eigen::MatrixXd& H_o, Eigen
   if (!msckf::triangulate(cam_, obs, first->p_c, params_.triangulation, p_f)) return false;
   ++stats_.tracks_triangulated;
 
-  const auto m = static_cast<Eigen::Index>(3 * obs.size());
-  Eigen::MatrixXd H_x = Eigen::MatrixXd::Zero(m, dim());
+  // Jacobians over the k observing clones only (local columns 6i..6i+5).
+  // The IMU columns of a clone measurement are always zero, and so are the
+  // columns of clones that did not see the feature.
+  const auto k = static_cast<Eigen::Index>(obs.size());
+  const Eigen::Index m = 3 * k;
+  Eigen::MatrixXd H_loc(m, kCloneDim * k);
+  H_loc.setZero();
   Eigen::MatrixXd H_f(m, 3);
   Eigen::VectorXd r(m);
-  for (std::size_t i = 0; i < obs.size(); ++i) {
+  for (Eigen::Index i = 0; i < k; ++i) {
+    const auto ui = static_cast<std::size_t>(i);
     Eigen::Vector3d ri;
     Eigen::Matrix<double, 3, 6> Hp;
     Eigen::Matrix3d Hf;
-    if (!msckf::linearizeObservation(cam_, obs[i].T_wb, p_f, obs[i].z, ri, Hp, Hf)) return false;
-    const auto row = static_cast<Eigen::Index>(3 * i);
-    const Eigen::Index col = kImuDim + (kCloneDim * idx[i]);
-    H_x.block<3, 6>(row, col) = Hp;
-    H_f.middleRows<3>(row) = Hf;
-    r.segment<3>(row) = ri;
+    if (!msckf::linearizeObservation(cam_, obs[ui].T_wb, p_f, obs[ui].z, ri, Hp, Hf)) return false;
+    H_loc.block<3, 6>(3 * i, kCloneDim * i) = Hp;
+    H_f.middleRows<3>(3 * i) = Hf;
+    r.segment<3>(3 * i) = ri;
   }
 
-  msckf::nullspaceProject(H_x, H_f, r);
+  msckf::nullspaceProject(H_loc, H_f, r);
 
-  // χ² gate with dof = m − 3
+  // χ² gate with dof = m − 3, using the observing clones' block of P
+  Eigen::MatrixXd P_loc(kCloneDim * k, kCloneDim * k);
+  for (Eigen::Index i = 0; i < k; ++i) {
+    const Eigen::Index ci = kImuDim + (kCloneDim * idx[static_cast<std::size_t>(i)]);
+    for (Eigen::Index j = 0; j < k; ++j) {
+      const Eigen::Index cj = kImuDim + (kCloneDim * idx[static_cast<std::size_t>(j)]);
+      P_loc.block<kCloneDim, kCloneDim>(kCloneDim * i, kCloneDim * j) =
+          P_.block<kCloneDim, kCloneDim>(ci, cj);
+    }
+  }
   const double sig2 = params_.sigma_pixel * params_.sigma_pixel;
-  Eigen::MatrixXd S = H_x * P_ * H_x.transpose();
+  Eigen::MatrixXd S = H_loc * P_loc * H_loc.transpose();
   S.diagonal().array() += sig2;
   const double gamma = r.dot(S.ldlt().solve(r));
-  if (!(gamma < msckf::chi2Quantile95(static_cast<int>(r.size())))) return false;
+  const auto dof = static_cast<int>(r.size());
+  if (!(gamma < msckf::chi2Quantile95(dof))) return false;
+  stats_.nis_sum += gamma;
+  stats_.nis_dof += dof;
 
-  H_o = std::move(H_x);
+  // Scatter into the clone columns of the full window
+  H_o = Eigen::MatrixXd::Zero(r.size(), dim() - kImuDim);
+  for (Eigen::Index i = 0; i < k; ++i) {
+    H_o.middleCols<kCloneDim>(kCloneDim * idx[static_cast<std::size_t>(i)]) =
+        H_loc.middleCols<kCloneDim>(kCloneDim * i);
+  }
   r_o = std::move(r);
   return true;
 }
 
 // ---------------------------------------------------------------------------
-// EKF update with isotropic pixel noise, Joseph form.
+// EKF update with isotropic pixel noise.  H spans the clone columns only
+// (the IMU columns of a clone measurement are zero), so with C = clone block:
+//   P Hᵀ = P[:, C] H_Cᵀ,   S = H_C P_CC H_Cᵀ + σ²I,   K = P Hᵀ S⁻¹
+//   P ← P − K (P Hᵀ)ᵀ  then symmetrise.
+// K is the optimal gain, for which this equals the Joseph form exactly; it
+// needs one n×m×n product instead of three n³ ones.
 // ---------------------------------------------------------------------------
 void SchmidtMsckf::applyUpdate(Eigen::MatrixXd H, Eigen::VectorXd r) {
   msckf::compressMeasurement(H, r);
-  const Eigen::Index n = dim();
+  const Eigen::Index nc = dim() - kImuDim;
   const double sig2 = params_.sigma_pixel * params_.sigma_pixel;
 
-  const Eigen::MatrixXd PHt = P_ * H.transpose();
-  Eigen::MatrixXd S = H * PHt;
+  const Eigen::MatrixXd PHt = P_.rightCols(nc) * H.transpose();  // n × m
+  Eigen::MatrixXd S = H * PHt.bottomRows(nc);
   S.diagonal().array() += sig2;
   const Eigen::LLT<Eigen::MatrixXd> llt(S);
   if (llt.info() != Eigen::Success) {
@@ -233,8 +279,7 @@ void SchmidtMsckf::applyUpdate(Eigen::MatrixXd H, Eigen::VectorXd r) {
     T.so3() = T.so3() * Sophus::SO3d::exp(dx.segment<3>(c + 3));
   }
 
-  const Eigen::MatrixXd IKH = Eigen::MatrixXd::Identity(n, n) - (K * H);
-  P_ = (IKH * P_ * IKH.transpose()) + (sig2 * K * K.transpose());
+  P_.noalias() -= K * PHt.transpose();
   P_ = 0.5 * (P_ + P_.transpose()).eval();
 }
 

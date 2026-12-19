@@ -457,14 +457,17 @@ algebraically the same as a SLAM update with the feature followed by marginalisi
 - **χ² gate**: `γ = r_oᵀ (H_o P H_oᵀ + σ²I)⁻¹ r_o < χ²₀.₉₅(m−3)` (Wilson–Hilferty quantile).
 - **Compression**: if the stacked rows exceed `dim(x)`, thin QR `H = Q₁ T_H` and use
   `(T_H, Q₁ᵀ r)`. Lossless because `Q₁ᵀ n` keeps covariance σ²I.
-- **Update** (Joseph form):
+- **Update**. The clone measurement has zero IMU columns, so H is built over the clone
+  columns C only (each track over just the clones that observed it):
 
 ```
-S = H P Hᵀ + σ² I,    K = P Hᵀ S⁻¹,    δx = K r
-P ← (I − K H) P (I − K H)ᵀ + σ² K Kᵀ
+P Hᵀ = P[:, C] H_Cᵀ,   S = H_C P_CC H_Cᵀ + σ² I,   K = P Hᵀ S⁻¹,   δx = K r
+P ← P − K (P Hᵀ)ᵀ,  then  P ← ½(P + Pᵀ)
 ```
 
-  applied to the IMU state and every clone (`R ← R Exp(δθ)`).
+  For the optimal gain this equals the Joseph form exactly, with one n×m×n product
+  instead of three n³ ones. Corrections go to the IMU state and every clone
+  (`R ← R Exp(δθ)`).
 
 ### 10.5 When tracks are used
 
@@ -475,12 +478,13 @@ to be marginalised; it needs at least `min_track_length` in-window observations.
 
 ## 11. Initial Covariance
 
-`P0` must describe the accuracy of the initial state. Position and yaw are unobservable in
-VIO, so whatever variance they start with is never reduced by the IMU and can be "spent" by
-visual corrections. With ground-truth initialisation on EuRoC a cold-start `P0` (1.8° per
-axis) let the first second of updates rotate the estimate by 1–2° per frame; matching `P0`
-to the GT accuracy cut 10-frame rotation RPE from 0.46° to 0.27° (V1_01) and 0.65° to
-0.28° (V1_02).
+`P0` should describe the accuracy of the initial state. With ground-truth initialisation on
+EuRoC, a cold-start `P0` (1.8° per axis) lets the first second of visual updates move the
+attitude by 1–2° per frame. That is not a bug: a consistent filter does the same in
+simulation (0.7–0.9° per update) as it uses up a loose prior. It is simply error that a
+ground-truth start does not have. With `P0` at 1 cm and 0.18°, 10-frame rotation RPE is
+0.27° (V1_01) and 0.28° (V1_02) instead of 0.46° and 0.65°. Tightening further to 1 mm and
+0.06° changes the results by less than 2 %.
 
 ---
 
@@ -489,7 +493,7 @@ to the GT accuracy cut 10-frame rotation RPE from 0.46° to 0.27° (V1_01) and 0
 | Safeguard | Where | Why |
 |-----------|-------|-----|
 | `P = ½(P + Pᵀ)` | After every covariance update | Floating-point asymmetry accumulates over thousands of steps |
-| Joseph form | Covariance update | Guarantees PSD even with imperfect `I−KH` |
+| Symmetrise after `P − K·HP` | Covariance update | Removes round-off asymmetry; PSD is checked in the unit tests |
 | Cholesky on S (not LU) | Kalman gain solve | S is PD by construction; Cholesky is faster and more stable |
 | Triangulation checks | Before linearisation | Rejects ill-conditioned or implausible feature positions |
 | `dx.allFinite()` | State correction | Skip NaN correction rather than corrupt state |

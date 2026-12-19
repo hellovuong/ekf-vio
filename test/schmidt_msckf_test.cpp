@@ -11,6 +11,7 @@
 #include <cmath>
 #include <gtest/gtest.h>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -251,6 +252,8 @@ TEST(MsckfMathTest, Chi2QuantileMatchesTables) {
   for (const auto& [dof, q] : table) {
     EXPECT_NEAR(msckf::chi2Quantile95(dof), q, 0.01 * q) << "dof=" << dof;
   }
+  // No degrees of freedom: the gate must reject (and not divide by zero)
+  EXPECT_EQ(msckf::chi2Quantile95(0), 0.0);
 }
 
 // ==========================================================================
@@ -371,4 +374,66 @@ TEST(SchmidtMsckfTest, SimulatorConsistency) {
   EXPECT_GT(anees_ori, 1.10);
   EXPECT_LT(anees_ori, 5.84);
   EXPECT_LT(rmse_pos, 0.1);
+}
+
+TEST(SchmidtMsckfTest, RejectsInvalidParameters) {
+  const StereoCamera cam = sim::defaultCamera();
+  ekf_vio::SchmidtMsckf::Params p;
+  p.min_track_length = 1;  // 3·1 − 3 = 0 rows after the nullspace projection
+  EXPECT_THROW(ekf_vio::SchmidtMsckf(cam, p), std::invalid_argument);
+  p = {};
+  p.max_clones = 1;
+  EXPECT_THROW(ekf_vio::SchmidtMsckf(cam, p), std::invalid_argument);
+  p = {};
+  p.sigma_pixel = 0.0;
+  EXPECT_THROW(ekf_vio::SchmidtMsckf(cam, p), std::invalid_argument);
+  p = {};
+  p.min_track_length = 2;
+  p.max_clones = 2;
+  EXPECT_NO_THROW(ekf_vio::SchmidtMsckf(cam, p));
+}
+
+TEST(SchmidtMsckfTest, UpdatesCorrectClonesAndKeepCovariancePsd) {
+  const sim::SimConfig cfg;
+  sim::VioSimulator simu(cfg, sim::defaultCamera(), 5U);
+  const ekf_vio::SchmidtMsckf::Params params;
+  ekf_vio::SchmidtMsckf filter(simu.camera(), params);
+  filter.initialize(simu.truth(0.0), Mat15::Identity() * 1e-6);
+
+  const double dt = simu.imuDt();
+  (void)simu.imu(0.0);
+  int clone_corrections = 0;
+  for (int k = 1; k <= 600; ++k) {
+    filter.predict(simu.imu(k * dt), dt);
+    if (k % 10 != 0) continue;
+    // Poses of the clones that exist before this update (the update adds one
+    // clone at the back and may drop the oldest one)
+    std::vector<Sophus::SE3d> before;
+    before.reserve(static_cast<std::size_t>(filter.numClones()));
+    for (int i = 0; i < filter.numClones(); ++i)
+      before.push_back(filter.clonePose(i));
+    filter.update(simu.stereoFeatures(k * dt));
+
+    const Eigen::MatrixXd& P = filter.covariance();
+    ASSERT_LT((P - P.transpose()).cwiseAbs().maxCoeff(), 1e-12);
+    const Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(P);
+    ASSERT_GT(es.eigenvalues().minCoeff(), -1e-12);
+
+    if (filter.lastStats().tracks_accepted == 0 || before.empty()) continue;
+    // Clone i before the update is clone i − dropped after it
+    const int dropped = static_cast<int>(before.size()) + 1 - filter.numClones();
+    for (int i = dropped; i < static_cast<int>(before.size()); ++i) {
+      const double moved =
+          (before[static_cast<std::size_t>(i)].inverse() * filter.clonePose(i - dropped))
+              .log()
+              .norm();
+      if (moved > 1e-12) {
+        ++clone_corrections;
+        break;
+      }
+    }
+  }
+  // Every accepted update must move the window, not only the IMU state
+  EXPECT_GT(clone_corrections, 10);
+  EXPECT_GT(filter.lastStats().nis_dof, 0);
 }

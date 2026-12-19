@@ -46,6 +46,8 @@ class SchmidtMsckf {
     msckf::TriangulationParams triangulation;
   };
 
+  // Throws std::invalid_argument if min_track_length < 2, max_clones < 2 or
+  // sigma_pixel <= 0.
   SchmidtMsckf(StereoCamera cam, const Params& params);
 
   // Set the initial IMU state and its 15×15 covariance; clears the window.
@@ -72,6 +74,8 @@ class SchmidtMsckf {
     int tracks_triangulated = 0;
     int tracks_accepted = 0;  // passed the χ² gate
     int rows = 0;             // residual rows before compression
+    double nis_sum = 0.0;     // Σ γ over accepted tracks (normalised innovation²)
+    int nis_dof = 0;          // Σ dof over accepted tracks; nis_sum/nis_dof ≈ 1 if consistent
   };
   [[nodiscard]] const UpdateStats& lastStats() const { return stats_; }
 

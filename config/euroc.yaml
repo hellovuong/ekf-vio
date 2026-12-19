@@ -72,13 +72,14 @@ vo:
 
 # ── Initial Covariance (diagonal blocks, variances) ───────────
 # The EuRoC runner initialises from the ground-truth state (pose, velocity and
-# biases), so P0 should describe how accurate that state is, not a cold start.
-# Position and yaw are unobservable in VIO: whatever variance they start with
-# stays available for the visual updates to spend, and a loose P0 (1.8 deg)
-# let the first second of updates rotate the estimate by 1-2 deg per frame.
+# biases), so P0 describes how accurate that state is, not a cold start.
+# With a loose P0 (1.8 deg) the first visual updates move the attitude by
+# 1-2 deg per frame while they use up that prior. That is correct filter
+# behaviour for an uncertain start, but the GT start is not that uncertain.
+# Results are insensitive between 1e-6 and 1e-5 rad^2 here; 1e-5 is used.
 initial_covariance:
-  position:    1.0e-6    # ~1 mm
+  position:    1.0e-4    # ~1 cm
   velocity:    1.0e-4    # ~1 cm/s
-  orientation: 1.0e-6    # ~0.06 deg
+  orientation: 1.0e-5    # ~0.18 deg
   gyro_bias:   1.0e-6    # ~1e-3 rad/s
   accel_bias:  1.0e-4    # ~0.01 m/s^2

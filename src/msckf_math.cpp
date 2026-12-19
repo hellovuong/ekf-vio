@@ -169,6 +169,7 @@ void compressMeasurement(Eigen::MatrixXd& H, Eigen::VectorXd& r) {
 }
 
 double chi2Quantile95(int dof) {
+  if (dof < 1) return 0.0;  // no degrees of freedom: nothing can pass the gate
   constexpr double z95 = 1.6448536269514722;
   const auto k = static_cast<double>(dof);
   const double a = 2.0 / (9.0 * k);

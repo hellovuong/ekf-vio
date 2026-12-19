@@ -77,23 +77,27 @@ ground truth, evaluated with `scripts/evaluate_euroc.py` (RPE over 10 frames).
 | Sequence | Estimator | ATE RMSE | RPE trans | RPE rot |
 |---|---|---|---|---|
 | V1_01_easy | former EKF (RK4) | 0.622 m | 0.056 m | 0.245° |
-| V1_01_easy | **Schmidt-MSCKF** | **0.075 m** | **0.026 m** | 0.267° |
+| V1_01_easy | **Schmidt-MSCKF** | **0.076 m** | **0.026 m** | 0.271° |
 | V1_02_medium | former EKF (RK4) | 0.316 m | 0.039 m | 0.098° |
-| V1_02_medium | **Schmidt-MSCKF** | **0.116 m** | **0.027 m** | 0.281° |
+| V1_02_medium | **Schmidt-MSCKF** | **0.117 m** | **0.027 m** | 0.284° |
 
 The former EKF's rotation RPE equals pure gyro integration with the ground-truth gyro
 bias (0.227° and 0.104° on the same pairs): its visual update barely moved the attitude.
-The MSCKF's extra short-horizon rotation error comes from visual corrections, mostly along
-yaw, which first-estimate Jacobians (FEJ) are meant to address.
+The MSCKF's extra short-horizon rotation error comes from its visual corrections. The
+visual noise is not white: mean NIS per degree of freedom is 0.12–0.14 at σ = 1.5 px, yet
+σ = 0.6–0.8 px diverges on V1_01, which points to heavy-tailed, time-correlated tracking
+errors rather than a wrong noise level.
 
-### Runtime — per-stage breakdown (V1_01_easy, cloud VM, 2 runs in parallel)
+### Runtime — per-stage breakdown (V1_01_easy, cloud VM)
 
 | Stage | ms / frame |
 |---|---|
-| Stereo rectification | 1.72 ms |
-| Feature tracking (LK + RANSAC + triangulation) | 5.99 ms |
-| MSCKF update (11-clone window) | 2.90 ms |
-| **Total** | **10.6 ms (94 Hz)** |
+| Stereo rectification | 1.7 ms |
+| Feature tracking (LK + RANSAC + triangulation) | 6.0 ms |
+| MSCKF update (11-clone window) | 2.5 ms |
+| **Total** | **10.3 ms (97 Hz)** |
+
+On an Apple-silicon Mac the update takes 1.05 ms per frame (TUM-VI).
 
 The former EKF update cost 0.26 ms on a faster desktop (total 1.96 ms there); the stage
 shares above are the comparable figure.
@@ -173,7 +177,7 @@ oldest clone is about to be marginalised:
    feature error drops out: `r_o = H_o δx + n_o`.
 4. **χ² gate** (95 %) on `r_oᵀ (H_o P H_oᵀ + σ²I)⁻¹ r_o`.
 5. Stack all accepted tracks, **QR-compress** to at most `dim(x)` rows, then a standard
-   Joseph-form Kalman update; orientation is corrected on the right, `R ← R · Exp(δθ)`.
+   Kalman update over the clone columns (`P ← P − K·HP`); orientation is corrected on the right, `R ← R · Exp(δθ)`.
 6. **Marginalise** the oldest clone when the window is full (delete its rows and columns).
 
 The MSCKF update is equivalent to adding the feature to the state, updating, and
@@ -488,8 +492,9 @@ checkbox to pin new RPE values after an intentional improvement.
 ## Known Limitations & Next Steps
 
 - **No loop closure** — drift accumulates over long runs.  Add a pose-graph backend (e.g. g2o / GTSAM).
-- **Yaw consistency** — the MSCKF has no first-estimate Jacobians yet, so it can gain spurious information along unobservable yaw (V1_02 yaw error 3.3° vs 1.1° for the old EKF). FEJ is phase 3 of the plan.
-- **Update cost** — about 2.9 ms per frame with an 11-clone window; Schmidt landmarks and FEJ come before optimisation.
+- **Non-white visual noise** — NIS per dof is about 0.13 on EuRoC while smaller σ diverges, so tracking errors are heavy-tailed and correlated in time. A robust (e.g. Huber) update or better outlier rejection is the likely fix.
+- **No first-estimate Jacobians yet** — FEJ is phase 3 of the plan. In simulation yaw NEES stays near 1 without it, so it is not the main error source today.
+- **Track segments** — long tracks are cut when the oldest clone is marginalised; Schmidt landmarks (phase 2) keep that information.
 - **Initialisation** — Currently sets identity attitude or uses ground truth.  Add a proper static initialiser that averages the first N IMU readings to estimate gravity direction.
 - **Camera-IMU calibration** — Use `kalibr` to get accurate `T_cam_imu` and time-offset.
 - **Rolling shutter** — If your camera has a rolling shutter, add per-row time correction.
