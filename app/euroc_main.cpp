@@ -5,15 +5,16 @@
 //  EuRoC dataset runner for the Schmidt-MSCKF VIO
 //
 //  Usage:  ./euroc_runner <path_to_sequence> [config.yaml] [--spawn] [--connect [url]]
-//  [--save-rerun-file [file.rrd]] [--debug]
+//  [--save-rerun-file [file.rrd]] [--layout file.rbl] [--debug]
 //
 //  Without Rerun flags: runs headless with per-stage timing.
 //  --spawn            : start a Rerun viewer (`rerun` on PATH) and stream to it.
 //  --connect [url]    : stream to an already running viewer
 //                       (default rerun+http://127.0.0.1:9876/proxy).
 //  --save-rerun-file  : write a .rrd recording to open later with `rerun file.rrd`.
-//  --debug            : sets logger to debug level; also logs per-frame track/stereo debug images
-//                       to Rerun (debug/left_track, debug/stereo_right) when a Rerun flag is given.
+//  --layout file.rbl  : viewer layout (default config/ekf_vio.rbl, see scripts/rerun_layout.py).
+//  --debug            : sets logger to debug level; with a Rerun flag, also logs the right image
+//                       and what happened to every point and feature track.
 //  Rerun support is built by default; a -DWITH_RERUN=OFF build rejects the Rerun flags.
 // ============================================================================
 
@@ -24,65 +25,33 @@
 #include "ekf_vio/stereo_rectifier.hpp"
 #include "ekf_vio/stereo_tracker.hpp"
 
+#include "thread_name.hpp"
+
+#include <algorithm>
 #include <chrono>
 #include <fstream>
 #include <iomanip>
-#include <pthread.h>
 #include <string>
 
 #ifdef EKF_VIO_WITH_RERUN
-#include <opencv2/imgproc.hpp>
+#include "rerun_logger.hpp"
 
-#include <atomic>
-#include <condition_variable>
-#include <mutex>
-#include <queue>
-#include <rerun.hpp>
-#include <thread>
-#include <vector>
-
-// Data package sent from the VIO thread to the Rerun logging thread.
-struct RerunLogData {
-  double timestamp{0.0};
-  Eigen::Vector3d est_pos;
-  bool has_gt{false};
-  Eigen::Vector3d gt_pos;
-  Sophus::SE3f twc;
-  float fx{0.f}, fy{0.f}, img_w{0.f}, img_h{0.f};
-  cv::Mat rect_left;                     // grayscale; shallow-copy is safe (ref-counted)
-  std::vector<Eigen::Vector3d> pts_cam;  // raw p_c in camera frame; transform done in log thread
-
-  // Debug-mode fields (populated only when --debug is active)
-  bool debug_mode{false};
-  cv::Mat rect_right;                           // right rectified image
-  std::vector<std::array<float, 2>> left_kps;   // tracked feature positions on left image
-  std::vector<std::array<float, 2>> right_kps;  // stereo match positions on right image
-};
+#include <optional>
+#include <sstream>
+#include <utility>
 #endif  // EKF_VIO_WITH_RERUN
 
 using namespace ekf_vio;
 
-namespace {
-// Name the calling thread (shown by vio_observer.py, top -H, debuggers).
-// macOS only supports naming the current thread and takes no thread handle.
-void set_thread_name(const char* name) {
-#ifdef __APPLE__
-  pthread_setname_np(name);
-#else
-  pthread_setname_np(pthread_self(), name);
-#endif
-}
-}  // namespace
-
 int main(int argc, char** argv) {
-  set_thread_name("vio_main");
+  setThreadName("vio_main");
   init_logging(spdlog::level::info);
   auto log = get_logger();
 
   if (argc < 2) {
     log->error(
         "Usage: {} <euroc_sequence_path> [config.yaml] [--spawn] [--connect [url]] "
-        "[--save-rerun-file [file.rrd]] [--debug]",
+        "[--save-rerun-file [file.rrd]] [--layout file.rbl] [--debug]",
         argv[0]);
     return 1;
   }
@@ -93,6 +62,7 @@ int main(int argc, char** argv) {
   std::string rerun_mode = "connect";
   std::string rerun_url = "rerun+http://127.0.0.1:9876/proxy";
   std::string rerun_file = "ekf_vio.rrd";
+  std::string rerun_layout = "config/ekf_vio.rbl";
 
   for (int i = 3; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -107,6 +77,8 @@ int main(int argc, char** argv) {
       want_rerun = true;
       rerun_mode = "save";
       if (i + 1 < argc && argv[i + 1][0] != '-') rerun_file = argv[++i];
+    } else if (arg == "--layout" && i + 1 < argc) {
+      rerun_layout = argv[++i];
     } else if (arg == "--debug") {
       debug_mode = true;
     }
@@ -187,138 +159,32 @@ int main(int argc, char** argv) {
   traj_out << "# timestamp,px,py,pz,qw,qx,qy,qz\n";
 
 #ifdef EKF_VIO_WITH_RERUN
-  // ── Initialise Rerun (when requested) ───────────────────────────────────
-  rerun::RecordingStream rec("ekf_vio");
+  // ── Rerun logging (when requested) ───────────────────────────────────────
+  // Longest ground-truth gap to interpolate over; TUM-VI ground truth is 20 Hz.
+  constexpr double kGtMaxGap = 0.06;
+  std::optional<RerunLogger> rerun_logger;
   if (want_rerun) {
-    rerun::Error err;
+    RerunLogger::Options options;
     if (rerun_mode == "save") {
-      err = rec.save(rerun_file);
-      log->info("Rerun: saving to '{}'", rerun_file);
+      options.sink = RerunLogger::Sink::kSave;
+      options.target = rerun_file;
     } else if (rerun_mode == "spawn") {
-      err = rec.spawn();
-      log->info("Rerun: spawning viewer (uses the 'rerun' executable on PATH)");
+      options.sink = RerunLogger::Sink::kSpawn;
     } else {
-      err = rec.connect_grpc(rerun_url);
-      log->info("Rerun: connecting to {} (start 'rerun' on the host first)", rerun_url);
+      options.target = rerun_url;
     }
-    if (err.is_err()) {
-      log->error("Rerun init failed (code {}): {}", static_cast<int>(err.code), err.description);
-      return 1;
-    }
-    rec.log_static("world", rerun::ViewCoordinates::RIGHT_HAND_Z_UP);
-  }
-
-  // ── Async Rerun logging thread ───────────────────────────────────────────
-  // The VIO callback packages data and pushes it; the logging thread drains
-  // it asynchronously so Rerun I/O never stalls the estimator.
-  constexpr size_t kMaxQueueSize = 8;
-  std::queue<RerunLogData> log_queue;
-  std::mutex log_mutex;
-  std::condition_variable log_cv;
-  std::atomic<bool> log_stop{false};
-
-  auto T_imu_cam = cam.T_cam_imu.inverse().cast<float>();
-
-  // Thread is started only when want_rerun is true.
-  std::thread log_thread;
-  if (want_rerun) {
-    log_thread = std::thread([&]() {
-      set_thread_name("rerun_log");
-      std::vector<rerun::Vec3D> est_traj;
-      std::vector<rerun::Vec3D> gt_traj;
-
-      while (true) {
-        RerunLogData data;
-        {
-          std::unique_lock<std::mutex> lock(log_mutex);
-          log_cv.wait(lock, [&] { return !log_queue.empty() || log_stop.load(); });
-          if (log_queue.empty()) break;
-          data = std::move(log_queue.front());
-          log_queue.pop();
-        }
-
-        rec.set_time_duration_secs("stable_time", data.timestamp);
-
-        // Estimated trajectory (red line strip)
-        est_traj.emplace_back(std::array<float, 3>{static_cast<float>(data.est_pos.x()),
-                                                   static_cast<float>(data.est_pos.y()),
-                                                   static_cast<float>(data.est_pos.z())});
-        rec.log("world/est_trajectory", rerun::LineStrips3D(est_traj)
-                                            .with_colors({rerun::Color(220, 50, 50)})
-                                            .with_radii({0.01f}));
-
-        // Ground-truth trajectory (green line strip), when the sequence has GT
-        if (data.has_gt) {
-          gt_traj.emplace_back(std::array<float, 3>{static_cast<float>(data.gt_pos.x()),
-                                                    static_cast<float>(data.gt_pos.y()),
-                                                    static_cast<float>(data.gt_pos.z())});
-          rec.log("world/gt_trajectory", rerun::LineStrips3D(gt_traj)
-                                             .with_colors({rerun::Color(50, 200, 50)})
-                                             .with_radii({0.01f}));
-        }
-
-        // Camera pose + pinhole
-        rec.log("world/camera", rerun::Transform3D::from_translation_mat3x3(
-                                    rerun::Vec3D(data.twc.translation().data()),
-                                    rerun::Mat3x3(data.twc.so3().matrix().data())));
-        rec.log("world/camera", rerun::Pinhole::from_focal_length_and_resolution(
-                                    {data.fx, data.fy}, {data.img_w, data.img_h}));
-
-        // Camera image (colour conversion off the VIO critical path)
-        cv::Mat rgb;
-        cv::cvtColor(data.rect_left, rgb, cv::COLOR_GRAY2RGB);
-        rec.log("world/camera",
-                rerun::Image::from_rgb24(
-                    rerun::borrow(rgb.data, rgb.total() * rgb.channels()),
-                    {static_cast<uint32_t>(rgb.cols), static_cast<uint32_t>(rgb.rows)}));
-
-        // 3D landmarks (yellow dots) — camera→world transform done here
-        if (!data.pts_cam.empty()) {
-          std::vector<std::array<float, 3>> pts3d;
-          pts3d.reserve(data.pts_cam.size());
-          for (const auto& pc : data.pts_cam) {
-            const Eigen::Vector3f p_w = data.twc * pc.cast<float>();
-            pts3d.push_back({p_w.x(), p_w.y(), p_w.z()});
-          }
-          rec.log(
-              "world/landmarks",
-              rerun::Points3D(pts3d).with_colors({rerun::Color(255, 200, 0)}).with_radii({0.01f}));
-        }
-
-        // Debug: per-frame tracked features and stereo matches
-        if (data.debug_mode) {
-          // Left image with tracked feature overlay (green dots)
-          cv::Mat rgb_left;
-          cv::cvtColor(data.rect_left, rgb_left, cv::COLOR_GRAY2RGB);
-          rec.log(
-              "debug/left_track",
-              rerun::Image::from_rgb24(
-                  rerun::borrow(rgb_left.data, rgb_left.total() * rgb_left.channels()),
-                  {static_cast<uint32_t>(rgb_left.cols), static_cast<uint32_t>(rgb_left.rows)}));
-          if (!data.left_kps.empty()) {
-            rec.log("debug/left_track", rerun::Points2D(data.left_kps)
-                                            .with_colors({rerun::Color(0, 230, 0)})
-                                            .with_radii({3.0f}));
-          }
-
-          // Right image with stereo match overlay (orange dots)
-          if (!data.rect_right.empty()) {
-            cv::Mat rgb_right;
-            cv::cvtColor(data.rect_right, rgb_right, cv::COLOR_GRAY2RGB);
-            rec.log("debug/stereo_right",
-                    rerun::Image::from_rgb24(
-                        rerun::borrow(rgb_right.data, rgb_right.total() * rgb_right.channels()),
-                        {static_cast<uint32_t>(rgb_right.cols),
-                         static_cast<uint32_t>(rgb_right.rows)}));
-            if (!data.right_kps.empty()) {
-              rec.log("debug/stereo_right", rerun::Points2D(data.right_kps)
-                                                .with_colors({rerun::Color(255, 140, 0)})
-                                                .with_radii({3.0f}));
-            }
-          }
-        }
-      }
+    options.layout_file = rerun_layout;
+    std::ostringstream config_text;
+    config_text << std::ifstream(config_path).rdbuf();
+    options.config_text = config_text.str();
+    options.camera = cam;
+    options.gt_has_bias = std::ranges::any_of(reader.groundTruth(), [](const GroundTruth& gt) {
+      return !gt.b_g.isZero(0.0) || !gt.b_a.isZero(0.0);
     });
+    rerun_logger.emplace(std::move(options));
+    if (!rerun_logger->start()) return 1;
+    tracker.setDiagnostics(debug_mode);
+    estimator.setDiagnostics(debug_mode);
   }
 #endif  // EKF_VIO_WITH_RERUN
 
@@ -400,6 +266,9 @@ int main(int argc, char** argv) {
           last_imu_time = stereo.timestamp;
         }
 
+#ifdef EKF_VIO_WITH_RERUN
+        const ImuState prior = estimator.state();
+#endif  // EKF_VIO_WITH_RERUN
         estimator.update(features);
         const auto t3 = Clock::now();
 
@@ -417,50 +286,42 @@ int main(int argc, char** argv) {
                  << q.z() << "\n";
 
 #ifdef EKF_VIO_WITH_RERUN
-        // ── Push data to Rerun logging thread ────────────────────────────
-        if (want_rerun) {
-          auto Twc = s.T_wb.cast<float>() * T_imu_cam;
-
-          RerunLogData log_data;
-          log_data.timestamp = stereo.timestamp;
-          log_data.est_pos = p;
-          log_data.twc = Twc;
-          log_data.fx = static_cast<float>(cfg.camera.cam0.fx);
-          log_data.fy = static_cast<float>(cfg.camera.cam0.fy);
-          log_data.img_w = static_cast<float>(cfg.camera.image_width);
-          log_data.img_h = static_cast<float>(cfg.camera.image_height);
-          log_data.rect_left = rect_left;  // shallow copy; ref-count keeps data alive
-
-          GroundTruth gt;
-          if (reader.closestGroundTruth(stereo.timestamp, gt)) {
-            log_data.has_gt = true;
-            log_data.gt_pos = gt.p;
+        // ── Hand a copy of this frame to the Rerun thread ────────────────
+        if (rerun_logger) {
+          const auto ms = [](auto d) {
+            return std::chrono::duration<double, std::milli>(d).count();
+          };
+          VioFrame frame;
+          frame.timestamp = stereo.timestamp;
+          frame.index = stereo_count;
+          frame.prior = prior;
+          frame.posterior = s;
+          frame.covariance = estimator.imuCovariance();
+          frame.clones.reserve(static_cast<std::size_t>(estimator.numClones()));
+          for (int i = 0; i < estimator.numClones(); ++i)
+            frame.clones.push_back(estimator.clonePose(i));
+          // Landmark blocks follow the IMU (15) and the clones (6 each) in P
+          const Eigen::Index landmark_start = 15 + (Eigen::Index{6} * estimator.numClones());
+          frame.landmarks.reserve(static_cast<std::size_t>(estimator.numLandmarks()));
+          for (int j = 0; j < estimator.numLandmarks(); ++j) {
+            const Eigen::Index c = landmark_start + (Eigen::Index{3} * j);
+            frame.landmarks.push_back({.position = estimator.landmarkPosition(j),
+                                       .covariance = estimator.covariance().block<3, 3>(c, c)});
           }
-          if (!features.empty()) {
-            log_data.pts_cam.reserve(features.size());
-            for (const auto& f : features)
-              log_data.pts_cam.push_back(f.p_c);
-          }
-
-          if (debug_mode) {
-            log_data.debug_mode = true;
-            log_data.rect_right = rect_right;  // shallow copy; ref-counted
-            log_data.left_kps.reserve(features.size());
-            log_data.right_kps.reserve(features.size());
-            for (const auto& f : features) {
-              log_data.left_kps.push_back({static_cast<float>(f.u_l), static_cast<float>(f.v_l)});
-              log_data.right_kps.push_back({static_cast<float>(f.u_r), static_cast<float>(f.v_r)});
-            }
-          }
-
-          {
-            const std::lock_guard<std::mutex> lock(log_mutex);
-            if (log_queue.size() < kMaxQueueSize) {
-              log_queue.push(std::move(log_data));
-              log_cv.notify_one();
-            }
-            // Queue full → drop frame (visualisation is non-critical)
-          }
+          frame.update_stats = estimator.lastStats();
+          frame.track_diagnostics = estimator.lastDiagnostics();
+          frame.landmark_diagnostics = estimator.lastLandmarkDiagnostics();
+          frame.features = features;
+          frame.track_stats = tracker.lastStats();
+          frame.point_diagnostics = tracker.lastDiagnostics();
+          frame.ground_truth =
+              interpolateGroundTruth(reader.groundTruth(), stereo.timestamp, kGtMaxGap);
+          frame.left = rect_left;  // rectify() allocates new images every frame
+          if (debug_mode) frame.right = rect_right;
+          frame.rectify_ms = ms(t1 - t0);
+          frame.track_ms = ms(t2 - t1);
+          frame.update_ms = ms(t3 - t2);
+          rerun_logger->push(std::move(frame));
         }
 #endif  // EKF_VIO_WITH_RERUN
 
@@ -472,11 +333,7 @@ int main(int argc, char** argv) {
       });
 
 #ifdef EKF_VIO_WITH_RERUN
-  if (log_thread.joinable()) {
-    log_stop = true;
-    log_cv.notify_one();
-    log_thread.join();
-  }
+  if (rerun_logger) rerun_logger->stop();
 #endif  // EKF_VIO_WITH_RERUN
 
   print_timing();

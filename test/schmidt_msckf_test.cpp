@@ -787,3 +787,87 @@ TEST(SchmidtMsckfTest, AccessorsCheckBounds) {
   EXPECT_THROW((void)filter.clonePose(1), std::out_of_range);
   EXPECT_THROW((void)filter.clonePose(-1), std::out_of_range);
 }
+
+// Per-track and per-landmark diagnostics agree with UpdateStats, and enabling them leaves the
+// estimate bit-identical.
+TEST(SchmidtMsckfTest, DiagnosticsMatchStatsAndDoNotChangeEstimate) {
+  using Filter = ekf_vio::SchmidtMsckf;
+  const sim::SimConfig cfg;
+  sim::VioSimulator simu(cfg, sim::defaultCamera(), 9U);
+  const Filter::Params params;
+  Filter plain(simu.camera(), params);
+  Filter traced(simu.camera(), params);
+  traced.setDiagnostics(true);
+  plain.initialize(simu.truth(0.0), Mat15::Identity() * 1e-6);
+  traced.initialize(simu.truth(0.0), Mat15::Identity() * 1e-6);
+
+  const double dt = simu.imuDt();
+  (void)simu.imu(0.0);
+  int accepted_total = 0;
+  int rejected_total = 0;
+  int landmarks_accepted_total = 0;
+  int landmarks_rejected_total = 0;
+  for (int k = 1; k <= 600; ++k) {
+    const auto imu = simu.imu(k * dt);
+    plain.predict(imu, dt);
+    traced.predict(imu, dt);
+    if (k % 10 != 0) continue;
+    auto features = simu.stereoFeatures(k * dt);
+    // Every tenth feature jumps in one frame, so that some tracks fail
+    if (k == 300) {
+      for (std::size_t i = 0; i < features.size(); i += 10)
+        features[i].u_l += 25.0;
+    }
+    plain.update(features);
+    traced.update(features);
+
+    const auto& s = traced.lastStats();
+    int accepted = 0;
+    int too_short = 0;
+    int untriangulated = 0;
+    int promoted = 0;
+    double nis = 0.0;
+    int dof = 0;
+    for (const auto& d : traced.lastDiagnostics()) {
+      too_short += static_cast<int>(d.outcome == Filter::TrackOutcome::kTooShort);
+      untriangulated += static_cast<int>(d.outcome == Filter::TrackOutcome::kTriangulationFailed);
+      promoted += static_cast<int>(d.promoted);
+      if (d.outcome == Filter::TrackOutcome::kAccepted) {
+        ++accepted;
+        nis += d.gamma;
+        dof += d.dof;
+      }
+    }
+    int landmarks_accepted = 0;
+    for (const auto& d : traced.lastLandmarkDiagnostics()) {
+      if (d.outcome == Filter::LandmarkOutcome::kAccepted) {
+        ++landmarks_accepted;
+        nis += d.gamma;
+        dof += 3;
+      }
+    }
+    const int landmark_obs = static_cast<int>(traced.lastLandmarkDiagnostics().size());
+    EXPECT_EQ(landmark_obs, s.landmark_obs);
+    EXPECT_EQ(landmarks_accepted, s.landmark_obs_accepted);
+    EXPECT_EQ(promoted, s.landmarks_promoted);
+    landmarks_accepted_total += landmarks_accepted;
+    landmarks_rejected_total += landmark_obs - landmarks_accepted;
+    const int processed = static_cast<int>(traced.lastDiagnostics().size()) - too_short;
+    EXPECT_EQ(processed, s.tracks_processed);
+    EXPECT_EQ(processed - untriangulated, s.tracks_triangulated);
+    EXPECT_EQ(accepted, s.tracks_accepted);
+    EXPECT_DOUBLE_EQ(nis, s.nis_sum);
+    EXPECT_EQ(dof, s.nis_dof);
+    accepted_total += accepted;
+    rejected_total += processed - accepted;
+  }
+  EXPECT_GT(accepted_total, 0);
+  EXPECT_GT(rejected_total, 0);
+  EXPECT_GT(landmarks_accepted_total, 0);
+  EXPECT_GT(landmarks_rejected_total, 0);
+  EXPECT_TRUE(plain.lastDiagnostics().empty());
+  EXPECT_TRUE(plain.lastLandmarkDiagnostics().empty());
+  EXPECT_EQ((plain.covariance() - traced.covariance()).cwiseAbs().maxCoeff(), 0.0);
+  EXPECT_EQ((plain.state().T_wb.matrix() - traced.state().T_wb.matrix()).cwiseAbs().maxCoeff(),
+            0.0);
+}

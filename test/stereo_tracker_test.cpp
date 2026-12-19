@@ -248,3 +248,55 @@ TEST(StereoTrackerTest, KeepsFeatureIdsAcrossFrames) {
   const int denom = std::min(static_cast<int>(f1.size()), static_cast<int>(f2.size()));
   EXPECT_GT(overlap, static_cast<int>(0.8 * denom));
 }
+
+// Every point ends in exactly one bin, the per-point diagnostics agree with
+// the counters, and enabling them does not change the output.
+TEST(StereoTrackerTest, DiagnosticsAccountForEveryPoint) {
+  using Outcome = ekf_vio::StereoTracker::PointOutcome;
+  ekf_vio::StereoTracker::Params p;
+  p.max_features = 200;
+  p.min_disparity = 2.0;
+  ekf_vio::StereoTracker plain(makeCamera(), p);
+  ekf_vio::StereoTracker traced(makeCamera(), p);
+  traced.setDiagnostics(true);
+
+  cv::Mat left;
+  cv::Mat right;
+  makeShiftedStereoPair(640, 480, 28, left, right);
+  cv::GaussianBlur(left, left, {5, 5}, 1.5);
+  cv::GaussianBlur(right, right, {5, 5}, 1.5);
+  int lost = 0;
+  for (int frame = 0; frame < 4; ++frame) {
+    // Frame 2 covers part of the scene, so some points cannot be followed
+    if (frame == 2) {
+      left.rowRange(0, 200).setTo(0);
+      right.rowRange(0, 200).setTo(0);
+    }
+    const auto expected = plain.track(left, right);
+    const auto features = traced.track(left, right);
+    ASSERT_EQ(features.size(), expected.size());
+    for (std::size_t i = 0; i < features.size(); ++i) {
+      EXPECT_EQ(features[i].id, expected[i].id);
+      EXPECT_EQ(features[i].u_l, expected[i].u_l);
+      EXPECT_EQ(features[i].u_r, expected[i].u_r);
+    }
+    EXPECT_TRUE(plain.lastDiagnostics().empty());
+
+    const auto& s = traced.lastStats();
+    const auto& points = traced.lastDiagnostics();
+    const auto count = [&](Outcome o) {
+      return static_cast<int>(
+          std::ranges::count(points, o, &ekf_vio::StereoTracker::PointDiagnostic::outcome));
+    };
+    EXPECT_EQ(static_cast<int>(points.size()), s.previous + s.detected);
+    EXPECT_EQ(count(Outcome::kTracked) + count(Outcome::kNew), s.output);
+    EXPECT_EQ(s.output, static_cast<int>(features.size()));
+    EXPECT_EQ(count(Outcome::kLkLost), s.lk_lost);
+    EXPECT_EQ(count(Outcome::kRansacOutlier), s.ransac_rejected);
+    EXPECT_EQ(count(Outcome::kStereoFailed), s.stereo_failed);
+    EXPECT_EQ(count(Outcome::kDisparityFailed), s.disparity_failed);
+    EXPECT_EQ(count(Outcome::kDepthFailed), s.depth_failed);
+    lost += s.previous + s.detected - s.output;
+  }
+  EXPECT_GT(lost, 0);
+}

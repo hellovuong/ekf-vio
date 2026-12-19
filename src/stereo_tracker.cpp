@@ -28,12 +28,20 @@ StereoTracker::StereoTracker(StereoCamera cam, const Params& p)
 // ---------------------------------------------------------------------------
 std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat& img_right) {
   std::vector<Feature> features;
+  stats_ = TrackStats{};
+  diagnostics_.clear();
+  const auto record = [this](int id, const cv::Point2f& prev, const cv::Point2f& curr,
+                             PointOutcome outcome) {
+    if (diagnostics_enabled_)
+      diagnostics_.push_back({.id = id, .previous = prev, .current = curr, .outcome = outcome});
+  };
 
   // -----------------------------------------------------------------------
   // 1. Track existing points from previous frame (temporal tracking)
   // -----------------------------------------------------------------------
   std::vector<cv::Point2f> curr_pts;
   std::vector<uchar> status_temporal;
+  std::vector<uchar> status_lk;  // optical flow only, before RANSAC
 
   const int n_prev = static_cast<int>(prev_pts_.size());
 
@@ -51,6 +59,7 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
 
     auto n_lk_ok = std::ranges::count_if(status_temporal, [](auto s) { return s > 0; });
     get_logger()->debug("[Tracker] temporal LK: {}/{} tracked", n_lk_ok, n_prev);
+    status_lk = status_temporal;
 
     // Reject outliers via E matrix RANSAC
     if (curr_pts.size() >= 5) {
@@ -90,18 +99,29 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
   // -----------------------------------------------------------------------
   std::vector<cv::Point2f> left_pts_all;
   std::vector<int> ids_all;
+  std::vector<cv::Point2f> origin_all;  // previous-frame pixel, for diagnostics
+  stats_.previous = n_prev;
+  stats_.detected = static_cast<int>(new_pts.size());
 
   // Add successfully tracked points (carry forward persistent IDs)
   for (size_t i = 0; i < prev_pts_.size(); ++i) {
     if (i < status_temporal.size() && status_temporal[i]) {
       left_pts_all.push_back(curr_pts[i]);
       ids_all.push_back(prev_ids_[i]);
+      origin_all.push_back(prev_pts_[i]);
+    } else if (i < status_lk.size() && status_lk[i]) {
+      ++stats_.ransac_rejected;
+      record(prev_ids_[i], prev_pts_[i], curr_pts[i], PointOutcome::kRansacOutlier);
+    } else {
+      ++stats_.lk_lost;
+      record(prev_ids_[i], prev_pts_[i], prev_pts_[i], PointOutcome::kLkLost);
     }
   }
   // Add newly detected points
   for (auto& pt : new_pts) {
     left_pts_all.push_back(pt);
     ids_all.push_back(-1);  // new feature, will be assigned below
+    origin_all.push_back(pt);
   }
 
   // -----------------------------------------------------------------------
@@ -133,7 +153,11 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
   int n_depth_fail = 0;
 
   for (size_t i = 0; i < left_pts_all.size(); ++i) {
-    if (!status_stereo[i]) continue;
+    if (!status_stereo[i]) {
+      ++stats_.stereo_failed;
+      record(ids_all[i], origin_all[i], left_pts_all[i], PointOutcome::kStereoFailed);
+      continue;
+    }
 
     const double u_l = left_pts_all[i].x;
     const double v_l = left_pts_all[i].y;
@@ -144,6 +168,7 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
     const double disparity = u_l - u_r;
     if (disparity < params_.min_disparity || disparity > params_.max_disparity) {
       ++n_disparity_fail;
+      record(ids_all[i], origin_all[i], left_pts_all[i], PointOutcome::kDisparityFailed);
       continue;
     }
 
@@ -151,6 +176,7 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
     const Eigen::Vector3d p_c = triangulate(u_l, v_l, u_r);
     if (p_c.z() < 0.2 || p_c.z() > 30.0) {
       ++n_depth_fail;
+      record(ids_all[i], origin_all[i], left_pts_all[i], PointOutcome::kDepthFailed);
       continue;
     }
 
@@ -162,9 +188,15 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
     feat.v_r = v_r;
     feat.p_c = p_c;
     features.push_back(feat);
+    record(feat.id, origin_all[i], left_pts_all[i],
+           ids_all[i] >= 0 ? PointOutcome::kTracked : PointOutcome::kNew);
 
     good_left_pts.push_back(left_pts_all[i]);
   }
+
+  stats_.disparity_failed = n_disparity_fail;
+  stats_.depth_failed = n_depth_fail;
+  stats_.output = static_cast<int>(features.size());
 
   get_logger()->debug(
       "[Tracker] triangulate: {} ok  |  disparity_fail={}  depth_fail={}  total_out={}",

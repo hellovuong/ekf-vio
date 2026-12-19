@@ -415,11 +415,30 @@ headless unless you pass one of these flags:
   --save-rerun-file ekf_vio.rrd
 ```
 
-Add `--debug` to also log per-frame tracked features (`debug/left_track`) and
-stereo matches (`debug/stereo_right`).
+The runner also sends a viewer layout (`config/ekf_vio.rbl`) with five tabs:
 
-Logged entities: EKF trajectory (red), GT trajectory (green), camera pose +
-pinhole with the rectified left image, and 3D landmarks in the world frame.
+| Tab | Shows |
+|---|---|
+| Overview | 3D world (estimated path red, ground truth green, sliding-window clones, 3σ position ellipsoid, Schmidt landmarks with 3σ ellipsoids, stereo points), feature trails, NIS, NEES |
+| Vision | What the tracker did with each point, stereo matches, what the filter did with each finished track and each landmark, points lost by cause, colour legend |
+| Consistency | Position and rotation error against ground truth with ±3σ, NEES, NIS/dof |
+| State | Gyro and accel bias with ±3σ, speed |
+| Update | Tracks processed/triangulated/accepted, landmarks active/promoted/removed, residual rows, size of each correction, time per stage, dropped frames, the config used |
+
+Add `--debug` for the right image and the outcome of every point, track and landmark (hover
+over one for its id, γ, dof and residual). Use the `frame` timeline to step one
+frame at a time.
+
+- NIS/dof should be near 1 and NEES near 3. Errors should stay inside the 3σ lines.
+- Plots against ground truth have holes where the ground truth has gaps over 0.06 s.
+- If a viewer that already holds an older `ekf_vio` recording keeps its old layout, open
+  `config/ekf_vio.rbl` in it once.
+- A live viewer that cannot keep up makes the runner drop frames (see the Update
+  tab). `--save-rerun-file` never drops frames.
+
+The layout is defined in `scripts/rerun_layout.py`. Run it again after editing it or
+changing the Rerun version. `--layout file.rbl` loads a different one. The default path
+is relative to the working directory, so run from the repository root.
 
 The viewer version must match the SDK (0.47.0). `requirements-dev.txt` installs
 the matching `rerun` into `.venv`. `--spawn` runs the first `rerun` on `PATH`,

@@ -7,6 +7,7 @@
 #include "ekf_vio/msckf_math.hpp"
 #include "ekf_vio/types.hpp"
 
+#include <cstdint>
 #include <deque>
 #include <unordered_map>
 #include <vector>
@@ -94,6 +95,45 @@ class SchmidtMsckf {
   };
   [[nodiscard]] const UpdateStats& lastStats() const { return stats_; }
 
+  // What happened to one finished feature track in the last update()
+  enum class TrackOutcome : std::uint8_t {
+    kAccepted,             // used in the filter update
+    kTooShort,             // fewer than min_track_length observations
+    kTriangulationFailed,  // badly conditioned or does not fit one point
+    kBehindCamera,         // triangulated point behind an observing camera
+    kGateRejected,         // failed the χ² gate
+  };
+  struct TrackDiagnostic {
+    int feature_id = 0;
+    int observations = 0;
+    TrackOutcome outcome = TrackOutcome::kTooShort;
+    double gamma = 0.0;  // normalised innovation², 0 if the gate was not reached
+    int dof = 0;
+    Eigen::Vector2d pixel = Eigen::Vector2d::Zero();     // last observation (left image)
+    Eigen::Vector2d residual = Eigen::Vector2d::Zero();  // its reprojection error, z − h [px]
+    Eigen::Vector3d p_w = Eigen::Vector3d::Zero();       // triangulated point, if any
+    bool promoted = false;                               // became a Schmidt landmark
+  };
+  // What happened to one landmark observation in the last update()
+  enum class LandmarkOutcome : std::uint8_t {
+    kAccepted,      // used in the filter update
+    kBehindCamera,  // landmark behind the camera; landmark dropped
+    kGateRejected,  // failed the χ² gate; landmark dropped
+  };
+  struct LandmarkDiagnostic {
+    int feature_id = 0;
+    LandmarkOutcome outcome = LandmarkOutcome::kBehindCamera;
+    double gamma = 0.0;                                  // normalised innovation² (3 dof)
+    Eigen::Vector2d pixel = Eigen::Vector2d::Zero();     // observation (left image)
+    Eigen::Vector2d residual = Eigen::Vector2d::Zero();  // z − h before the update [px]
+  };
+  // Per-track and per-landmark diagnostics are off by default and do not affect the estimate.
+  void setDiagnostics(bool enabled) { diagnostics_enabled_ = enabled; }
+  [[nodiscard]] const std::vector<TrackDiagnostic>& lastDiagnostics() const { return diagnostics_; }
+  [[nodiscard]] const std::vector<LandmarkDiagnostic>& lastLandmarkDiagnostics() const {
+    return landmark_diagnostics_;
+  }
+
  private:
   struct Clone {
     int id = 0;  // monotonically increasing frame id
@@ -131,9 +171,13 @@ class SchmidtMsckf {
   void augmentClone();
   // Nullspace residual of one track (clone columns); false if rejected.  With
   // promote, a track that passes is also added as a Schmidt landmark.
-  bool trackResidual(const Track& track, int feature_id, bool promote, TrackResidual& res);
+  // diag receives the outcome.
+  bool trackResidual(const Track& track, int feature_id, bool promote, TrackResidual& res,
+                     TrackDiagnostic& diag);
   // 3-row residual of landmark j seen from the newest clone; false if rejected.
-  bool landmarkResidual(int j, const Eigen::Vector3d& z, LandmarkResidual& res);
+  // diag receives the outcome.
+  bool landmarkResidual(int j, const Eigen::Vector3d& z, LandmarkResidual& res,
+                        LandmarkDiagnostic& diag);
   void applyUpdate(const std::vector<TrackResidual>& tracks,
                    const std::vector<LandmarkResidual>& landmarks);
   // Insert a block of `size` states at `pos` with cross-covariance rows C
@@ -155,6 +199,9 @@ class SchmidtMsckf {
   std::unordered_map<int, int> landmark_of_feature_;  // feature id → landmark index
   int next_clone_id_ = 0;
   UpdateStats stats_;
+  bool diagnostics_enabled_ = false;
+  std::vector<TrackDiagnostic> diagnostics_;
+  std::vector<LandmarkDiagnostic> landmark_diagnostics_;
 };
 
 }  // namespace ekf_vio
