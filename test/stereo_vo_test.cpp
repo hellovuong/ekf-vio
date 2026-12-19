@@ -269,6 +269,37 @@ TEST(StereoVOTest, RejectedMotionDoesNotCreateDesyncedKeyframe) {
 }
 
 // ==========================================================================
+// Test: persistently rejected motion must not freeze the pose
+//
+// Holding the keyframe is right for one bad frame, but after a real jump every
+// later motion relative to it is rejected too.  VO must restart from the current
+// frame and follow the motion from there.
+// ==========================================================================
+TEST(StereoVOTest, RecoversAfterPersistentRejection) {
+  const auto cam = makeCamera();
+  ekf_vio::StereoVO::Params p;
+  p.min_pnp_points = 6;
+  p.max_translation_m = 0.5;
+  p.max_rotation_deg = 20.0;
+  p.kf_tracked_ratio = 0.0;
+  p.kf_min_tracked = 0;
+  ekf_vio::StereoVO vo(cam, p);
+
+  auto lm_world = makeLandmarks(200, 2.0, 6.0);
+  const auto process_at = [&](double x) {
+    vo.process(buildFeatures(cam, transform(Sophus::SE3d::trans(-x, 0.0, 0.0), lm_world)));
+  };
+
+  process_at(0.0);
+  process_at(1.0);  // rejected: keyframe held
+  process_at(1.0);  // rejected again: restart here
+  EXPECT_NEAR(vo.pose().translation().x(), 0.0, 0.01);
+
+  process_at(1.2);  // 0.2 m from the new keyframe
+  EXPECT_NEAR(vo.pose().translation().x(), 0.2, 0.05);
+}
+
+// ==========================================================================
 // Test: keyframe is created when tracking ratio drops
 // ==========================================================================
 TEST(StereoVOTest, CreatesNewKeyframeWhenTrackingDrops) {

@@ -3,13 +3,13 @@
 
 #include "ekf_vio/euroc_reader.hpp"
 
-#include <gtest/gtest.h>
-
-#include <cstdio>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <gtest/gtest.h>
 #include <string>
 #include <unistd.h>
+#include <vector>
 
 namespace fs = std::filesystem;
 
