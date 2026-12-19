@@ -73,6 +73,9 @@ def main() -> int:
     parser.add_argument("--jobs", type=int, default=1, help="runs at the same time (default: 1)")
     args = parser.parse_args()
 
+    # A failed run must not leave older results for check_regression.py to pass.
+    (args.out / "metrics.csv").unlink(missing_ok=True)
+
     runs, failed = {}, False
     with ThreadPoolExecutor(args.jobs) as pool:
         futures = {skip: pool.submit(run_start, args, skip) for skip in args.starts}

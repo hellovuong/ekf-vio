@@ -29,9 +29,10 @@ on:
         default: false
         type: boolean
 
-# A new push to a pull request cancels its running checks; runs on main always finish.
+# A new push to a pull request cancels its running checks. Other runs get a group of
+# their own: in a shared one, GitHub would also drop runs that are still waiting.
 concurrency:
-  group: regression-${{ github.ref }}
+  group: regression-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -115,7 +116,7 @@ jobs:
       - name: Download test sequence
         if: steps.cache-data.outputs.cache-hit != 'true'
         run: |
-          sudo apt-get install -y --no-install-recommends wget zstd
+          sudo apt-get install -y --no-install-recommends zstd
           bash scripts/download_testdata.sh ${{ matrix.sequence }}
 
       - name: Download euroc_runner
