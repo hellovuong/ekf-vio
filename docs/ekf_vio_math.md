@@ -662,7 +662,9 @@ filter is still overconfident, for other reasons: see §10.8.
 ### 10.8 Consistency on real data (TUM-VI)
 
 On TUM-VI rooms 1–3 the errors are larger than the filter's covariance says. Median NEES
-(a consistent filter has about 0.45 for yaw and 2.4 for position), mean over 6 start frames:
+(a consistent filter has about 0.45 for yaw and 2.4 for position), mean over 6 start frames.
+These rows were measured before the filter estimated the gyro scale; section 5.1 has the results
+with it.
 
 | Room | IMU data | yaw NEES | yaw outside 3σ | position NEES | ATE |
 |---|---|---|---|---|---|
@@ -678,7 +680,8 @@ On TUM-VI rooms 1–3 the errors are larger than the filter's covariance says. M
 (the accelerometer ones on the other two rooms, the gyro one on all three), so this is a
 diagnosis and not a result the filter can reach by itself.
 
-**Yaw: gyroscope scale error.** The model `ω_m = ω + b_g + n_g` has no scale term. Fitting
+**Yaw: gyroscope scale error.** At the time of this analysis the model `ω_m = ω + b_g + n_g` had
+no scale term; the filter now estimates one (sections 2 and 5.1). Fitting
 `ω = (I + S) ω_m + b` to the mocap rotation over 2 s windows, without the filter, gives
 `S_zz` = 1.37 ± 0.30, 1.43 ± 0.72 and 1.39 ± 0.42 (× 10⁻³) in the three rooms. The yaw error
 is then `S_zz` times the net rotation, 0.5° per turn, while the filter's random-walk model
@@ -723,6 +726,11 @@ Larger noise settings do not replace a better model. Three times the gyro noise 
 `sigma_pixel` = 3 gives yaw NEES 2.9 / 0.2 / 3.1 and position NEES 28 / 20 / 6, with ATE
 between 11 % better and 7 % worse (one run per room). It would make the filter underconfident where its
 model holds, as in the simulator.
+
+**Still open with the scale estimated.** Yaw is better in rooms 1 and 3, but yaw and position stay
+overconfident (section 5.1). So does the scale itself: in room3 it moves by about 8 times its σ
+during a run. First-estimates Jacobians for the bias and scale columns (section 10.7) made no
+measurable difference to this.
 
 **Next candidate: keyframe-based cloning.** Clones further apart in time would make the
 observations of a track less correlated, which is closer to what the filter assumes, and would give
