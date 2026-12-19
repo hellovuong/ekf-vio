@@ -319,11 +319,16 @@ source build/Release/generators/conanbuild.sh
 
 # 4. Build and test
 cmake --preset conan-release
-cmake --build --preset conan-release -j
+cmake --build --preset conan-release
 ctest --preset conan-release --output-on-failure
 ```
 
 Binaries land in `build/Release/` (`euroc_runner`, `sim_nees`, tests).
+
+**Ninja is the default generator.** The Conan profiles select and install it, and it
+uses all cores without `-j`. CMake cannot switch generators in place: if a build folder
+was made with Makefiles, delete `build/` once and start again from step 2. Add
+`--verbose` to `cmake --build` to see every compiler command.
 
 Options (pass to `conan install` as `-o "&:<option>=<value>"`):
 
@@ -561,7 +566,8 @@ GitHub Actions runs on every push/PR to `main`:
 | `regression.yml` | push / PR / Monday 03:00 UTC / manual | native Conan build on Linux/GCC, then runs `euroc_runner` on EuRoC sequences, gates on RPE baselines |
 | `regression.yml` | same | **tumvi** — TUM-VI room1-3 from six start frames each, gates on the mean and standard deviation of ATE and RPE |
 
-Conan packages are cached between runs. CI does not use Docker.
+Conan packages are cached between runs. CI does not use Docker. The regression workflow
+skips changes that only touch `docs/` or Markdown files.
 Linux/GCC is compiled by `regression.yml` only; the unit tests run on macOS only.
 
 The regression workflow can be triggered manually from the GitHub Actions UI

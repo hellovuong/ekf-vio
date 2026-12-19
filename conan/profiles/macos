@@ -13,8 +13,10 @@ compiler.libcxx=libc++
 compiler.cppstd=20
 
 [conf]
+&:tools.cmake.cmaketoolchain:generator=Ninja
 tools.build:compiler_executables={"c": "/usr/bin/clang", "cpp": "/usr/bin/clang++"}
 
-# CMake comes from Conan, so no system install is needed.
+# CMake and Ninja come from Conan, so no system install is needed.
 [tool_requires]
 !cmake/*: cmake/[>=3.27 <5]
+&: ninja/[>=1.12 <2]

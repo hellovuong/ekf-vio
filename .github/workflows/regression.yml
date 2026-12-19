@@ -3,8 +3,10 @@ name: Regression
 on:
   push:
     branches: [main]
+    paths-ignore: ["docs/**", "**.md"]
   pull_request:
     branches: [main]
+    paths-ignore: ["docs/**", "**.md"]
   schedule:
     - cron: "0 3 * * 1"   # every Monday 03:00 UTC — catch noise-driven drift
   workflow_dispatch:
@@ -27,10 +29,10 @@ on:
         default: false
         type: boolean
 
-# Cancel any in-progress regression run on the same branch when a new commit arrives
+# A new push to a pull request cancels its running checks; runs on main always finish.
 concurrency:
   group: regression-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # ────────────────────────────────────────────────────────────
@@ -47,7 +49,7 @@ jobs:
           python-version: '3.12'
 
       - name: Install Conan
-        run: pip install "conan>=2.20,<3"
+        run: pip install --quiet "conan>=2.20,<3"
 
       # Dependencies built from source are cached between runs.
       - name: Cache Conan packages
@@ -56,6 +58,7 @@ jobs:
         with:
           path: ~/.conan2/p
           key: conan-linux-${{ hashFiles('conanfile.py', 'conan/profiles/linux') }}
+          restore-keys: conan-linux-
 
       - name: Install dependencies
         run: >
@@ -72,7 +75,7 @@ jobs:
         run: |
           source build/Release/generators/conanbuild.sh
           cmake --preset conan-release
-          cmake --build --preset conan-release -j"$(nproc)"
+          cmake --build --preset conan-release
 
       - name: Upload euroc_runner
         uses: actions/upload-artifact@v4

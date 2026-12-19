@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased: Ninja and faster CI
+
+- **Ninja is the default CMake generator**, set and installed by the Conan profiles. Delete
+  an existing `build/` folder once.
+- The Rerun SDK is compiled as a unity build, and coverage flags apply only to project
+  targets. Together they more than halve a clean build with Rerun.
+- CI: a new push cancels the older run of a pull request, changes to the Conan setup
+  reuse cached packages, and documentation changes skip the regression workflow.
+
 ## Unreleased: TUM-VI regression gate
 
 - The regression workflow runs TUM-VI room1-3 from six start frames each and gates the
