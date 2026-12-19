@@ -1,0 +1,87 @@
+# ============================================================
+# EKF-VIO configuration for TUM-VI room sequences (512x512)
+#
+# For sequences converted with scripts/prepare_tumvi.py, not for the raw
+# fisheye images: the camera block describes the rectified pinhole pair that
+# script writes, and the script checks it against the dataset calibration.
+# Estimator, tracker and VO settings are identical to euroc.yaml; the initial
+# covariance differs (see the comment on that block).
+# ============================================================
+
+# ── Stereo Camera (rectified, 10.1 cm baseline) ───────────────
+camera:
+  image_width:  512
+  image_height: 512
+
+  cam0:
+    fx: 200.0
+    fy: 200.0
+    cx: 255.5
+    cy: 255.5
+    distortion: [0.0, 0.0, 0.0, 0.0]
+
+  cam1:
+    fx: 200.0
+    fy: 200.0
+    cx: 255.5
+    cy: 255.5
+    distortion: [0.0, 0.0, 0.0, 0.0]
+
+  # T_BS = sensor→body (EuRoC convention), row-major 4×4
+  T_BS0: [ -0.9994451374688729,    0.027205177376433437, -0.01921706308840818,   0.04557483564969807,
+            0.018912176607657722, -0.011420242236132054, -0.9997559240350767,   -0.07116180183799713,
+           -0.027418000762051017, -0.9995646334235652,    0.010899396452433064, -0.04468125411714442,
+            0.0,                   0.0,                   0.0,                   1.0 ]
+
+  T_BS1: [ -0.9994451374688729,    0.027205177376433437, -0.01921706308840818,  -0.05545633914259552,
+            0.018912176607657722, -0.011420242236132054, -0.9997559240350767,   -0.06925002164224776,
+           -0.027418000762051017, -0.9995646334235652,    0.010899396452433064, -0.047452864807513394,
+            0.0,                   0.0,                   0.0,                   1.0 ]
+
+# ── IMU noise (inflated values from the dataset's dso/imu_config.yaml) ──
+imu:
+  noise_gyro:  1.6e-4       # rad/s/√Hz
+  noise_accel: 2.8e-3       # m/s²/√Hz
+  gyro_walk:   2.2e-5       # rad/s²/√Hz
+  accel_walk:  8.6e-4       # m/s³/√Hz
+  frequency:   200.0        # Hz
+
+# ── Estimator (Schmidt-MSCKF) ─────────────────────────────────
+estimator:
+  sigma_pixel:      1.5     # measurement noise per component of [u_l, v_l, u_r] (pixels)
+  max_clones:       11      # sliding-window size (cloned IMU poses)
+  min_track_length: 3       # observations needed before a feature track is used
+
+# ── Feature Tracker ───────────────────────────────────────────
+tracker:
+  max_features:      300
+  fast_threshold:    20
+  lk_win_size:       21
+  lk_max_level:      3
+  min_disparity:        1.0   # pixels
+  max_disparity:      200.0   # pixels
+  stereo_search_radius: 40   # ZNCC 1-D search half-width around left x (px); raise for close objects
+  use_lk_stereo:      false  # true = LK optical-flow stereo; false = ZNCC patch matching (default)
+  ransac_thresh_px:     1.0   # E-matrix RANSAC inlier threshold (px)
+  epipolar_thresh_px: 3.0   # max vertical disparity for rectified stereo (px)
+
+# ── Visual Odometry ───────────────────────────────────────────
+vo:
+  min_pnp_points:    8
+  pnp_reproj_thresh: 3.0     # pixels
+  kf_tracked_ratio:  0.60
+  kf_min_tracked:    80
+  max_translation_m: 1.0     # reject motion jump > this (m)
+  max_rotation_deg:  20.0    # reject motion jump > this (deg)
+
+# ── Initial Covariance (diagonal blocks, variances) ───────────
+# The runner starts from the ground-truth pose and velocity, which are tight.
+# The biases are not: prepare_tumvi.py writes zero biases into the ground
+# truth (the mocap does not estimate them), while the real accelerometer bias
+# is about 0.03-0.05 m/s^2. Their variances therefore stay loose.
+initial_covariance:
+  position:    1.0e-6    # ~1 mm
+  velocity:    1.0e-4    # ~1 cm/s
+  orientation: 1.0e-6    # ~0.06 deg
+  gyro_bias:   1.0e-4    # ~0.01 rad/s
+  accel_bias:  1.0e-2    # ~0.1 m/s^2

@@ -6,5 +6,7 @@
 conan>=2.20,<3
 rerun-sdk==0.47.0
 numpy
+opencv-python-headless   # scripts/prepare_tumvi.py
+pyyaml
 matplotlib
 pre-commit

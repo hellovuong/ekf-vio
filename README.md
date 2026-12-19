@@ -246,12 +246,14 @@ ekf-vio/
 │   └── regression/
 │       └── baselines.json     # RPE regression thresholds per sequence
 ├── config/
-│   └── euroc.yaml             # Parameters for EuRoC dataset
+│   ├── euroc.yaml             # Parameters for EuRoC dataset
+│   └── tumvi_room.yaml        # Parameters for converted TUM-VI room sequences
 ├── conan/profiles/           # Conan profiles: macos (Apple clang), linux (GCC)
 ├── scripts/
 │   ├── evaluate_euroc.py      # ATE/RPE evaluation + trajectory plots
 │   ├── check_regression.py    # RPE regression gate (used by CI)
 │   ├── download_testdata.sh   # Download EuRoC sequences for regression CI
+│   ├── prepare_tumvi.py       # Convert TUM-VI (fisheye) to euroc_runner input
 │   ├── compare_vo_vio.py      # Compare VO vs VIO trajectories
 │   └── vio_observer.py        # Live CPU/RSS monitor for a running VIO process
 ├── docs/
@@ -366,6 +368,27 @@ docker build --target release -t ekf-vio:release .
 ```
 
 Both runners output `euroc_traj.csv` for evaluation.
+
+### TUM-VI room sequences
+
+The 512x512 EuRoC exports (`dataset-room1_512_16` ...) from
+[TUM-VI](https://cvg.cit.tum.de/data/datasets/visual-inertial-dataset) have
+fisheye lenses and raw mocap ground truth, so convert them once first
+(about 550 MB per room):
+
+```bash
+python3 scripts/prepare_tumvi.py --src /path/to/dataset-room1_512_16 \
+  --dst ~/.cache/ekf-vio-data/tumvi_room1
+./build/Release/euroc_runner ~/.cache/ekf-vio-data/tumvi_room1 config/tumvi_room.yaml
+python3 scripts/evaluate_euroc.py --est euroc_traj.csv \
+  --gt ~/.cache/ekf-vio-data/tumvi_room1/mav0/state_groundtruth_estimate0/data.csv \
+  --out results/tumvi_room1 --max-dt 0.06
+```
+
+`config/tumvi_room.yaml` describes the rectified pinhole pair the converter
+writes; the converter checks it against the dataset calibration and refuses to
+run if they disagree. The converted ground truth is sampled at the 20 Hz image
+times, hence `--max-dt 0.06`.
 
 ### Rerun Visualization
 
