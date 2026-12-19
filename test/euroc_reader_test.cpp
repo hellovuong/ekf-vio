@@ -30,7 +30,7 @@ class EurocFixture {
     fs::remove_all(root_, ec);
   }
 
-  const fs::path& root() const { return root_; }
+  [[nodiscard]] const fs::path& root() const { return root_; }
 
   void writeImu() {
     std::ofstream f(root_ / "mav0" / "imu0" / "data.csv");
