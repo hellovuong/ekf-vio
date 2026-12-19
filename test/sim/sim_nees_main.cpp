@@ -17,7 +17,11 @@
 //  A consistent filter keeps each ANEES inside the two-sided 95% band of
 //  χ²(N·d)/N; for N = 50 runs: d=3 → [2.36, 3.72], d=1 → [0.65, 1.43].
 //
-//  Usage: sim_nees [runs=50] [duration_s=30] [out.csv] [sigma_pixel=1.0] [max_landmarks=50]
+//  Usage: sim_nees [runs=50] [duration_s=30] [out.csv] [sigma_pixel=1.0] [max_landmarks=20]
+//                  [first_run=0]
+//
+//  first_run splits a study over processes: run r uses the same seeds (2000 + r
+//  for the simulation, 99 + r for the initial noise) whether or not it is split.
 // ===========================================================================
 
 #include "ekf_vio/schmidt_msckf.hpp"
@@ -53,6 +57,7 @@ int main(int argc, char** argv) {
   cfg.duration = duration;
   if (argc > 4) cfg.sigma_pixel = std::stod(argv[4]);
   const int max_landmarks = argc > 5 ? std::stoi(argv[5]) : SchmidtMsckf::Params{}.max_landmarks;
+  const int first_run = argc > 6 ? std::stoi(argv[6]) : 0;
 
   Mat15 P0 = Mat15::Zero();
   P0.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity() * 1e-4;
@@ -68,7 +73,7 @@ int main(int argc, char** argv) {
   const int frames = steps / imu_per_cam;
   std::vector<Row> rows(static_cast<std::size_t>(frames));
 
-  for (int r = 0; r < runs; ++r) {
+  for (int r = first_run; r < first_run + runs; ++r) {
     sim::VioSimulator simu(cfg, sim::defaultCamera(), 2000U + static_cast<unsigned>(r));
 
     SchmidtMsckf::Params params;

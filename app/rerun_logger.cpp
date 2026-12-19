@@ -332,6 +332,8 @@ void RerunLogger::logStatic() {
     styleBoundedSeries(rec_, std::format("plots/accel_bias/{}", axis), "estimate [m/s2]");
   }
 
+  styleBoundedSeries(rec_, "plots/yaw_error", "error [deg]");
+
   // Lines that share a plot need colours that are easy to tell apart
   const auto color = [this](std::string_view path, rerun::Color c) {
     rec_.log_static(path, rerun::SeriesLines().with_colors(c));
@@ -624,6 +626,14 @@ void RerunLogger::logFilterPlots(const VioFrame& f) {
     bounded("rotation_error", dtheta * kRadToDeg, zero, bounds(6) * kRadToDeg);
     logScalar(rec_, "plots/nees/position", nees(P, 0, dp));
     logScalar(rec_, "plots/nees/orientation", nees(P, 6, dtheta));
+    // Yaw about gravity (world z) is unobservable: updates must not shrink its σ
+    // below the initial one.  δψ = ẑᵀ R̂ δθ, hence σ² = uᵀ P_θθ u with u = R̂ᵀ ẑ.
+    const Eigen::Vector3d u = x.T_wb.rotationMatrix().transpose() * Eigen::Vector3d::UnitZ();
+    const double yaw_error = u.dot(dtheta);
+    const double yaw_var = u.dot(P.block<3, 3>(6, 6) * u);
+    const double yaw_bound = 3.0 * std::sqrt(std::max(0.0, yaw_var)) * kRadToDeg;
+    rec_.log("plots/yaw_error", rerun::Scalars({yaw_error * kRadToDeg, yaw_bound, -yaw_bound}));
+    if (yaw_var > 0.0) logScalar(rec_, "plots/yaw_nees", yaw_error * yaw_error / yaw_var);
     logScalar(rec_, "plots/speed/ground_truth", gt.v.norm());
     if (options_.gt_has_bias) {
       for (int i = 0; i < 3; ++i) {
@@ -670,6 +680,9 @@ void RerunLogger::logCounters(const VioFrame& f) {
   count("plots/landmarks/promoted", u.landmarks_promoted);
   count("plots/landmarks/accepted", u.landmark_obs_accepted);
   count("plots/landmarks/removed", u.landmarks_removed);
+  if (u.landmarks_promoted > 0) {
+    logScalar(rec_, "plots/promotion_gap_mm", 1e3 * u.max_promotion_gap);
+  }
 
   logScalar(rec_, "plots/timing_ms/rectify", f.rectify_ms);
   logScalar(rec_, "plots/timing_ms/track", f.track_ms);

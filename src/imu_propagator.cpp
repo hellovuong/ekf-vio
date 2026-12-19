@@ -124,6 +124,17 @@ ImuPropagator::Transition ImuPropagator::propagate(ImuState& x, const ImuData& i
   return tr;
 }
 
+void ImuPropagator::applyFirstEstimates(Mat15& Phi, const ImuState& x0, const ImuState& x1,
+                                        double dt) {
+  const Eigen::Matrix3d R0 = x0.T_wb.rotationMatrix();
+  const Eigen::Vector3d dv = x1.v - x0.v - (gravity() * dt);
+  const Eigen::Vector3d dp =
+      x1.T_wb.translation() - x0.T_wb.translation() - (x0.v * dt) - (0.5 * dt * dt * gravity());
+  Phi.block<3, 3>(0, 6) = -skew(dp) * R0;
+  Phi.block<3, 3>(3, 6) = -skew(dv) * R0;
+  Phi.block<3, 3>(6, 6) = x1.T_wb.rotationMatrix().transpose() * R0;
+}
+
 // ---------------------------------------------------------------------------
 // State order: p(0:3), v(3:6), θ(6:9), b_g(9:12), b_a(12:15)
 //   ṗ  = v                 → F[0:3, 3:6]  = I

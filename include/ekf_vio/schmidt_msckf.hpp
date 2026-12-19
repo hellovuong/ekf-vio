@@ -89,6 +89,9 @@ class SchmidtMsckf {
     double nis_sum = 0.0;     // Σ γ over accepted tracks (normalised innovation²)
     int nis_dof = 0;          // Σ dof over accepted tracks; nis_sum/nis_dof ≈ 1 if consistent
     int landmarks_promoted = 0;
+    // Largest ‖p_w − p_fej‖ [m] among them: how far the initial estimate is from
+    // the point its Jacobians use.  Near 0 when the triangulation has converged.
+    double max_promotion_gap = 0.0;
     int landmark_obs = 0;           // landmark observations this frame
     int landmark_obs_accepted = 0;  // passed the χ² gate
     int landmarks_removed = 0;      // lost or rejected this frame
@@ -138,6 +141,7 @@ class SchmidtMsckf {
   struct Clone {
     int id = 0;  // monotonically increasing frame id
     Sophus::SE3d T_wb;
+    Sophus::SE3d T_fej;  // first estimate, the linearisation point of its Jacobians
   };
   struct TrackObs {
     int clone_id = 0;
@@ -147,7 +151,8 @@ class SchmidtMsckf {
   using Track = std::vector<TrackObs>;
   struct Landmark {
     int feature_id = 0;
-    Eigen::Vector3d p_w;  // fixed: Schmidt states are never corrected
+    Eigen::Vector3d p_w;    // fixed: Schmidt states are never corrected
+    Eigen::Vector3d p_fej;  // point its initial Jacobians were evaluated at
   };
   // Nullspace residual of one track, over the clone columns (rows × 6N)
   struct TrackResidual {
@@ -192,6 +197,7 @@ class SchmidtMsckf {
   ImuPropagator propagator_;
 
   ImuState imu_;
+  ImuState imu_fej_;  // IMU state as last predicted, before any update
   std::deque<Clone> clones_;
   Eigen::MatrixXd P_;
   std::unordered_map<int, Track> tracks_;

@@ -280,3 +280,62 @@ TEST(ImuPropagatorTest, ImuOnlyPropagationIsConsistent) {
   EXPECT_GT(anees, 13.1);
   EXPECT_LT(anees, 17.1);
 }
+
+// ==========================================================================
+// First-estimates Φ
+// ==========================================================================
+namespace {
+
+// Columns spanning global translation and yaw about gravity at state x
+Eigen::Matrix<double, 15, 4> unobservable(const ImuState& x) {
+  const Eigen::Vector3d g = Eigen::Vector3d::UnitZ();
+  Eigen::Matrix<double, 15, 4> N = Eigen::Matrix<double, 15, 4>::Zero();
+  N.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity();
+  N.block<3, 1>(0, 3) = g.cross(x.T_wb.translation());
+  N.block<3, 1>(3, 3) = g.cross(x.v);
+  N.block<3, 1>(6, 3) = x.T_wb.rotationMatrix().transpose() * g;
+  return N;
+}
+
+struct Step {
+  ImuState x0, x1;
+  Mat15 Phi;
+  double dt = 0.005;
+};
+
+Step movingStep() {
+  Step s;
+  s.x0.T_wb = Sophus::SE3d(Sophus::SO3d::exp(Eigen::Vector3d(0.2, -0.1, 0.8)),
+                           Eigen::Vector3d(1.0, -2.0, 1.5));
+  s.x0.v = Eigen::Vector3d(0.6, -0.4, 0.2);
+  ImuData imu;
+  imu.timestamp = s.dt;
+  imu.gyro = Eigen::Vector3d(0.3, -0.5, 0.9);
+  imu.accel = Eigen::Vector3d(0.8, -0.6, 9.5);
+  s.x1 = s.x0;
+  ImuPropagator prop(defaultNoise());
+  s.Phi = prop.propagate(s.x1, imu, s.dt).Phi;
+  return s;
+}
+
+}  // namespace
+
+TEST(ImuPropagatorTest, FirstEstimatesPhiEqualsIntegratedPhiAtTheStartState) {
+  const Step s = movingStep();
+  Mat15 Phi = s.Phi;
+  ImuPropagator::applyFirstEstimates(Phi, s.x0, s.x1, s.dt);
+  EXPECT_LT((Phi - s.Phi).cwiseAbs().maxCoeff(), 1e-8);
+}
+
+TEST(ImuPropagatorTest, FirstEstimatesPhiMapsUnobservableDirections) {
+  const Step s = movingStep();
+  // The estimate before the last update differs from the state the step started at
+  Vec15 d = Vec15::Zero();
+  d.head<9>() << 0.03, -0.02, 0.01, 0.02, 0.04, -0.01, 0.01, -0.02, 0.03;
+  const ImuState x0_first = boxplus(s.x0, d);
+  Mat15 Phi = s.Phi;
+  ImuPropagator::applyFirstEstimates(Phi, x0_first, s.x1, s.dt);
+  EXPECT_LT((Phi * unobservable(x0_first) - unobservable(s.x1)).cwiseAbs().maxCoeff(), 1e-12);
+  // The integrated Φ does not have this property
+  EXPECT_GT((s.Phi * unobservable(x0_first) - unobservable(s.x1)).cwiseAbs().maxCoeff(), 1e-3);
+}

@@ -268,6 +268,7 @@ ekf-vio/
 │   └── vio_observer.py        # Live CPU/RSS monitor for a running VIO process
 ├── docs/
 │   ├── ekf_vio_math.md        # Complete mathematical reference
+│   ├── rerun_viewer.md        # What each Rerun view shows and how to change it
 │   └── results/               # RPE/ATE plots and trajectory CSVs
 ├── Dockerfile                 # Multi-stage: deps → build → release → test → viz → dev
 ├── CMakeLists.txt
@@ -421,15 +422,15 @@ The runner also sends a viewer layout (`config/ekf_vio.rbl`) with five tabs:
 |---|---|
 | Overview | 3D world (estimated path red, ground truth green, sliding-window clones, 3σ position ellipsoid, Schmidt landmarks with 3σ ellipsoids, stereo points), feature trails, NIS, NEES |
 | Vision | What the tracker did with each point, stereo matches, what the filter did with each finished track and each landmark, points lost by cause, colour legend |
-| Consistency | Position and rotation error against ground truth with ±3σ, NEES, NIS/dof |
+| Consistency | Position, rotation and yaw error against ground truth with ±3σ, NEES, NIS/dof |
 | State | Gyro and accel bias with ±3σ, speed |
-| Update | Tracks processed/triangulated/accepted, landmarks active/promoted/removed, residual rows, size of each correction, time per stage, dropped frames, the config used |
+| Update | Tracks processed/triangulated/accepted, landmarks active/promoted/removed, landmark promotion gap, residual rows, size of each correction, time per stage, dropped frames, the config used |
 
 Add `--debug` for the right image and the outcome of every point, track and landmark (hover
 over one for its id, γ, dof and residual). Use the `frame` timeline to step one
 frame at a time.
 
-- NIS/dof should be near 1 and NEES near 3. Errors should stay inside the 3σ lines.
+- NIS/dof and yaw NEES should be near 1, position and orientation NEES near 3. Errors should stay inside the 3σ lines.
 - Plots against ground truth have holes where the ground truth has gaps over 0.06 s.
 - If a viewer that already holds an older `ekf_vio` recording keeps its old layout, open
   `config/ekf_vio.rbl` in it once.
@@ -560,7 +561,6 @@ checkbox to pin new RPE values after an intentional improvement.
 
 - **No loop closure** — drift accumulates over long runs.  Add a pose-graph backend (e.g. g2o / GTSAM).
 - **Non-white visual noise** — NIS per dof is about 0.13 on EuRoC while smaller σ diverges, so tracking errors are heavy-tailed and correlated in time. A robust (e.g. Huber) update or better outlier rejection is the likely fix.
-- **No first-estimate Jacobians yet** — FEJ is phase 3 of the plan. In simulation yaw NEES stays near 1 without it, so it is not the main error source today.
 - **Short-lived landmarks** — the tracker cannot re-identify a feature once it is lost, so Schmidt landmarks rarely live longer than 2 s and do not reduce long-term drift. Descriptor-based re-identification would let them anchor revisited areas.
 - **Initialisation** — Currently sets identity attitude or uses ground truth.  Add a proper static initialiser that averages the first N IMU readings to estimate gravity direction.
 - **Camera-IMU calibration** — Use `kalibr` to get accurate `T_cam_imu` and time-offset.
