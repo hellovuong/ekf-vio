@@ -16,7 +16,9 @@
 # repo's GitHub Releases as v0-testdata) for CI speed.
 # Set USE_ASL=1 to download the full sequences from the ETH Research Collection
 # (https://www.research-collection.ethz.ch/entities/researchdata/bcaf173e-5dac-484b-bc37-faf97a594f1f).
-# Note: the ETH collection serves grouped ZIPs (~5–12 GB per environment).
+# Note: the ETH collection serves grouped ZIPs (~5–12 GB per environment);
+# only the requested sequence's ZIP is fetched from them (HTTP range requests,
+# scripts/fetch_zip_member.py), with a Hugging Face mirror as fallback.
 #
 # Output layout in cache dir:
 #   ~/.cache/ekf-vio-data/
@@ -39,14 +41,22 @@ GH_RELEASE_BASE="https://github.com/hellovuong/ekf-vio/releases/download/v0-test
 # Official ETH Research Collection (grouped ZIPs — one ZIP per environment).
 # Source: https://www.research-collection.ethz.ch/entities/researchdata/bcaf173e-5dac-484b-bc37-faf97a594f1f
 # Each ZIP contains all sequences for that environment; only the requested
-# sequence folder is extracted.  Group ZIPs are cached to avoid re-downloading
-# when multiple sequences from the same environment are requested.
+# sequence's ZIP is read out of it with range requests.
 #   Vicon Room 1 (~5.7 GB): V1_01_easy … V1_03_difficult
 #   Vicon Room 2 (~5.7 GB): V2_01_easy … V2_03_difficult
 declare -A ETH_GROUP_URLS=(
   [vicon_room1]="https://www.research-collection.ethz.ch/bitstreams/02ecda9a-298f-498b-970c-b7c44334d880/download"
   [vicon_room2]="https://www.research-collection.ethz.ch/bitstreams/ea12bc01-3677-4b4c-853d-87c7870b8c44/download"
 )
+
+# Mirror of the same group ZIPs (identical layout), used when the ETH server
+# is unavailable — it returned HTTP 500 for vicon_room1 in Dec 2026.
+declare -A MIRROR_GROUP_URLS=(
+  [vicon_room1]="https://huggingface.co/datasets/GlowBond/EuRoC_MAV_Dataset/resolve/main/vicon_room1.zip"
+  [vicon_room2]="https://huggingface.co/datasets/GlowBond/EuRoC_MAV_Dataset/resolve/main/vicon_room2.zip"
+)
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 seq_to_group() {
   case "$1" in
@@ -74,39 +84,35 @@ download_sequence() {
   mkdir -p "$dest"
 
   if [[ "$USE_ASL" == "1" ]]; then
-    # Full dataset from ETH Research Collection (grouped ZIPs)
+    # Full sequence from the grouped EuRoC ZIP.  Only the sequence's own ZIP
+    # (<group>/<seq>/<seq>.zip, 0.7-1.2 GB) is fetched, via HTTP range
+    # requests, instead of the whole ~6 GB group archive.
     local group
     group="$(seq_to_group "$seq")"
     if [[ -z "$group" ]]; then
       echo "[ERROR] Cannot determine group ZIP for sequence: $seq" >&2
       return 1
     fi
-    local url="${ETH_GROUP_URLS[$group]}"
-    # Cache the group ZIP so a second sequence in the same group skips the download.
-    local group_zip="$CACHE_DIR/_group_${group}.zip"
-    if [[ ! -f "$group_zip" ]]; then
-      echo "[INFO] Downloading group ZIP for $group (~GB-scale) ..."
-      wget --progress=bar:force -O "$group_zip" "$url"
-    else
-      echo "[INFO] Group ZIP already cached: $group_zip"
-    fi
-    # Step 1: extract the per-sequence ZIP from the group ZIP.
-    # Layout inside group ZIP: <group>/<seq>/<seq>.zip  (plus a .bag)
-    local seq_zip_inner="${group}/${seq}/${seq}.zip"
-    local extract_dir="$CACHE_DIR/_extract_${seq}"
-    echo "[INFO] Extracting $seq_zip_inner from $group_zip ..."
-    unzip -q "$group_zip" "$seq_zip_inner" -d "$extract_dir"
-    local seq_zip="$extract_dir/${seq_zip_inner}"
-    if [[ ! -f "$seq_zip" ]]; then
-      echo "[ERROR] $seq_zip_inner not found inside $group_zip" >&2
-      rm -rf "$extract_dir"
+    local member="${group}/${seq}/${seq}.zip"
+    local seq_zip="$CACHE_DIR/_${seq}.zip"
+    local ok=0
+    local url
+    for url in "${ETH_GROUP_URLS[$group]}" "${MIRROR_GROUP_URLS[$group]}"; do
+      echo "[INFO] Fetching $member from $url ..."
+      if python3 -I "$SCRIPT_DIR/fetch_zip_member.py" "$url" "$member" "$seq_zip"; then
+        ok=1
+        break
+      fi
+      echo "[WARN] Download from $url failed — trying next source" >&2
+    done
+    if [[ "$ok" != "1" ]]; then
+      echo "[ERROR] Could not download $seq from any source" >&2
+      rm -f "$seq_zip"
       return 1
     fi
-
-    # Step 2: extract the sequence ZIP itself — produces mav0/ at the root.
     echo "[INFO] Extracting $seq.zip ..."
     unzip -q "$seq_zip" -d "$dest"
-    rm -rf "$extract_dir"
+    rm -f "$seq_zip"
   else
     # Trimmed subset from GitHub Releases
     local url="$GH_RELEASE_BASE/${seq}_60s.tar.zst"

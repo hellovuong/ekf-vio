@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "ekf_vio/imu_propagator.hpp"
 #include "ekf_vio/types.hpp"
 
 #include <unordered_map>
@@ -68,38 +69,6 @@ class EKFRk4 {
   }
 
  private:
-  // -----------------------------------------------------------------------
-  // Position-velocity-rotation bundle for RK4 intermediate states
-  // -----------------------------------------------------------------------
-  struct PVQ {
-    Eigen::Vector3d p, v;
-    Sophus::SO3d R;
-  };
-
-  // -----------------------------------------------------------------------
-  // Derivatives for one RK4 stage: state + matrix ODEs
-  //   dp  = v
-  //   dv  = R·a + g
-  //   dΦ  = F·Φ
-  //   dP  = F·P + P·F^T + GQG^T
-  // -----------------------------------------------------------------------
-  struct Deriv {
-    Eigen::Vector3d dp;
-    Eigen::Vector3d dv;
-    Eigen::Matrix<double, 15, 15> dPhi;
-    Eigen::Matrix<double, 15, 15> dP;
-  };
-
-  // Evaluate all four derivatives at a single (state, Φ, P, imu) point.
-  Deriv evalDeriv(const Eigen::Vector3d& omega_c, const Eigen::Vector3d& a_c, const PVQ& pvq,
-                  const Eigen::Matrix<double, 15, 15>& Phi,
-                  const Eigen::Matrix<double, 15, 15>& P) const;
-
-  // Continuous-time error-state Jacobian F(15×15) evaluated at rotation R.
-  // Takes R explicitly so it can be called at RK4 intermediate states.
-  void computeF(const Eigen::Vector3d& omega_c, const Eigen::Vector3d& a_c,
-                const Eigen::Matrix3d& R, Eigen::Matrix<double, 15, 15>& F) const;
-
   void project(const Eigen::Vector3d& p_c, double& u_l, double& v_l, double& u_r,
                double& v_r) const;
   Eigen::Vector3d camToWorld(const Eigen::Vector3d& p_c) const;
@@ -113,12 +82,8 @@ class EKFRk4 {
   StereoCamera cam_;
   NoiseParams noise_;
 
-  // GQG^T is constant (R cancels: R·σ²·R^T = σ²·I). Precomputed once.
-  Eigen::Matrix<double, 15, 15> gqgt_;
-
-  // Buffered previous IMU reading for start-of-interval bracketing.
-  ImuData prev_imu_{};
-  bool has_prev_imu_ = false;
+  // RK4 mechanisation; also buffers the previous IMU reading for bracketing.
+  ImuPropagator propagator_;
 
   struct Landmark {
     Eigen::Vector3d p_w;
