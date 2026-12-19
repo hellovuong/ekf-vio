@@ -58,6 +58,8 @@ class ImuPropagator {
   // At x0 = the state the step started from, this equals the integrated Φ.
   // With x0 = the estimate before the last update it keeps the unobservable
   // directions exact:  Φ N(x0) = N(x1), where N spans global position and yaw.
+  // Apply it on every step, not only the first after an update: elsewhere it
+  // changes Φ by the integration error only (~1e-8), but removes it along N.
   static void applyFirstEstimates(Mat15& Phi, const ImuState& x0, const ImuState& x1, double dt);
 
   // Forget the buffered previous reading (next step uses zero-order hold).

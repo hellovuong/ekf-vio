@@ -268,6 +268,7 @@ ekf-vio/
 │   └── vio_observer.py        # Live CPU/RSS monitor for a running VIO process
 ├── docs/
 │   ├── ekf_vio_math.md        # Complete mathematical reference
+│   ├── rerun_viewer.md        # What each Rerun view shows and how to change it
 │   └── results/               # RPE/ATE plots and trajectory CSVs
 ├── Dockerfile                 # Multi-stage: deps → build → release → test → viz → dev
 ├── CMakeLists.txt
@@ -421,15 +422,15 @@ The runner also sends a viewer layout (`config/ekf_vio.rbl`) with five tabs:
 |---|---|
 | Overview | 3D world (estimated path red, ground truth green, sliding-window clones, 3σ position ellipsoid, Schmidt landmarks with 3σ ellipsoids, stereo points), feature trails, NIS, NEES |
 | Vision | What the tracker did with each point, stereo matches, what the filter did with each finished track and each landmark, points lost by cause, colour legend |
-| Consistency | Position and rotation error against ground truth with ±3σ, NEES, NIS/dof |
+| Consistency | Position, rotation and yaw error against ground truth with ±3σ, NEES, NIS/dof |
 | State | Gyro and accel bias with ±3σ, speed |
-| Update | Tracks processed/triangulated/accepted, landmarks active/promoted/removed, residual rows, size of each correction, time per stage, dropped frames, the config used |
+| Update | Tracks processed/triangulated/accepted, landmarks active/promoted/removed, landmark promotion gap, residual rows, size of each correction, time per stage, dropped frames, the config used |
 
 Add `--debug` for the right image and the outcome of every point, track and landmark (hover
 over one for its id, γ, dof and residual). Use the `frame` timeline to step one
 frame at a time.
 
-- NIS/dof should be near 1 and NEES near 3. Errors should stay inside the 3σ lines.
+- NIS/dof and yaw NEES should be near 1, position and orientation NEES near 3. Errors should stay inside the 3σ lines.
 - Plots against ground truth have holes where the ground truth has gaps over 0.06 s.
 - If a viewer that already holds an older `ekf_vio` recording keeps its old layout, open
   `config/ekf_vio.rbl` in it once.
@@ -495,7 +496,6 @@ ctest --preset conan-release --output-on-failure
 | `max_clones` | Sliding-window length (frames) | 11 |
 | `min_track_length` | Observations before a track is used | 3 |
 | `max_landmarks` | Schmidt landmarks kept (0 = window only) | 20 |
-| `use_fej` | First-estimates Jacobians (keeps global position and yaw unobservable) | true |
 | Initial `P` | Match the accuracy of the initial state (GT init → small) | see `initial_covariance` |
 
 Use **Allan variance** plots from `imu_utils` or `kalibr` to get your actual

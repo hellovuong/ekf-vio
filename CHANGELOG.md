@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased: first-estimates Jacobians
+
+- **Consistent yaw:** propagation, clones and Schmidt landmarks are linearised at their
+  first estimates, so updates add no false information on global position and yaw
+  (`docs/ekf_vio_math.md` §10.7). There is no option to turn this off.
+- `UpdateStats::max_promotion_gap`, and Rerun plots for yaw error, yaw NEES and the
+  promotion gap.
+
 ## Unreleased: Rerun debugging view
 
 - **Rerun view for debugging the filter:** errors against ground truth with ±3σ, NEES,

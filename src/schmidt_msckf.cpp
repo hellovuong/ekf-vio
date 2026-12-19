@@ -69,7 +69,7 @@ Eigen::Index SchmidtMsckf::landmarkCol(int j) const {
 // ---------------------------------------------------------------------------
 void SchmidtMsckf::predict(const ImuData& imu, double dt) {
   ImuPropagator::Transition tr = propagator_.propagate(imu_, imu, dt);
-  if (params_.use_fej) ImuPropagator::applyFirstEstimates(tr.Phi, imu_fej_, imu_, dt);
+  ImuPropagator::applyFirstEstimates(tr.Phi, imu_fej_, imu_, dt);
   imu_fej_ = imu_;
   const Eigen::Index n = dim();
   P_.topLeftCorner<kImuDim, kImuDim>() =
@@ -277,11 +277,12 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
 
   get_logger()->debug(
       "[MSCKF] clones={} landmarks={} tracks={} processed={} triangulated={} accepted={} "
-      "promoted={} lm_obs={} lm_acc={} lm_removed={} rows={} nis_sum={:.2f} nis_dof={}",
+      "promoted={} max_gap={:.2e} lm_obs={} lm_acc={} lm_removed={} rows={} nis_sum={:.2f} "
+      "nis_dof={}",
       numClones(), numLandmarks(), tracks_.size(), stats_.tracks_processed,
       stats_.tracks_triangulated, stats_.tracks_accepted, stats_.landmarks_promoted,
-      stats_.landmark_obs, stats_.landmark_obs_accepted, stats_.landmarks_removed, stats_.rows,
-      stats_.nis_sum, stats_.nis_dof);
+      stats_.max_promotion_gap, stats_.landmark_obs, stats_.landmark_obs_accepted,
+      stats_.landmarks_removed, stats_.rows, stats_.nis_sum, stats_.nis_dof);
 }
 
 // ---------------------------------------------------------------------------
@@ -338,8 +339,7 @@ bool SchmidtMsckf::trackResidual(const Track& track, int feature_id, bool promot
     Eigen::Matrix<double, 3, 6> Hp;
     Eigen::Matrix3d Hf;
     const Clone& c = clones_[static_cast<std::size_t>(idx[ui])];
-    const Sophus::SE3d& T_lin = params_.use_fej ? c.T_fej : c.T_wb;
-    if (!msckf::linearizeObservation(cam_, c.T_wb, p_f, T_lin, p_f, obs[ui].z, ri, Hp, Hf)) {
+    if (!msckf::linearizeObservation(cam_, c.T_wb, p_f, c.T_fej, p_f, obs[ui].z, ri, Hp, Hf)) {
       return false;
     }
     H_loc.block<3, 6>(3 * i, kCloneDim * i) = Hp;
@@ -403,6 +403,7 @@ bool SchmidtMsckf::trackResidual(const Track& track, int feature_id, bool promot
       landmarks_.push_back({.feature_id = feature_id, .p_w = p_new, .p_fej = p_f});
       ++stats_.landmarks_promoted;
       diag.promoted = true;
+      stats_.max_promotion_gap = std::max(stats_.max_promotion_gap, (p_new - p_f).norm());
     }
   }
   return true;
@@ -417,12 +418,10 @@ bool SchmidtMsckf::landmarkResidual(int j, const Eigen::Vector3d& z, LandmarkRes
   const int c = numClones() - 1;
   const Landmark& lm = landmarks_[static_cast<std::size_t>(j)];
   const Clone& clone = clones_.back();
-  const Sophus::SE3d& T_lin = params_.use_fej ? clone.T_fej : clone.T_wb;
-  const Eigen::Vector3d& p_lin = params_.use_fej ? lm.p_fej : lm.p_w;
   Eigen::Vector3d r;
   Eigen::Matrix<double, 3, 6> Hp;
   Eigen::Matrix3d Hf;
-  if (!msckf::linearizeObservation(cam_, clone.T_wb, lm.p_w, T_lin, p_lin, z, r, Hp, Hf)) {
+  if (!msckf::linearizeObservation(cam_, clone.T_wb, lm.p_w, clone.T_fej, lm.p_fej, z, r, Hp, Hf)) {
     return false;
   }
 

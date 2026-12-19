@@ -206,6 +206,8 @@ TEST(MsckfMathTest, FirstEstimatesJacobianKeepsUnobservableDirections) {
   ASSERT_TRUE(
       msckf::linearizeObservation(cam, T_wb, p_f, Eigen::Vector3d::Zero(), r_ref, Hp_ref, Hf_ref));
   EXPECT_LT((r - r_ref).cwiseAbs().maxCoeff(), 1e-12);
+  // Jacobians at the current estimates do not keep the same directions
+  EXPECT_GT((Hp_ref * n_pose + Hf_ref * g.cross(p_fej)).cwiseAbs().maxCoeff(), 1.0);
 }
 
 // ==========================================================================
@@ -911,36 +913,94 @@ TEST(SchmidtMsckfTest, DiagnosticsMatchStatsAndDoNotChangeEstimate) {
 // first-estimates Jacobians remove.
 TEST(SchmidtMsckfTest, FirstEstimatesJacobiansAddNoYawInformation) {
   constexpr double s2 = 0.25;  // (0.5 rad)²
-  double min_ratio[2] = {1e9, 1e9};
-  for (const bool use_fej : {false, true}) {
-    const sim::SimConfig cfg;
-    sim::VioSimulator simu(cfg, sim::defaultCamera(), 21U);
-    ekf_vio::SchmidtMsckf::Params params;
-    params.use_fej = use_fej;
-    ekf_vio::SchmidtMsckf filter(simu.camera(), params);
-    const ekf_vio::ImuState x0 = simu.truth(0.0);
-    const Eigen::Vector3d g = Eigen::Vector3d::UnitZ();
-    Eigen::Matrix<double, 15, 1> N = Eigen::Matrix<double, 15, 1>::Zero();
-    N.segment<3>(0) = g.cross(x0.T_wb.translation());
-    N.segment<3>(3) = g.cross(x0.v);
-    N.segment<3>(6) = x0.T_wb.rotationMatrix().transpose() * g;
-    filter.initialize(x0, Mat15(Mat15::Identity() * 1e-6 + s2 * N * N.transpose()));
+  double min_ratio = 1e9;
+  const sim::SimConfig cfg;
+  sim::VioSimulator simu(cfg, sim::defaultCamera(), 21U);
+  const ekf_vio::SchmidtMsckf::Params params;
+  ekf_vio::SchmidtMsckf filter(simu.camera(), params);
+  const ekf_vio::ImuState x0 = simu.truth(0.0);
+  const Eigen::Vector3d g = Eigen::Vector3d::UnitZ();
+  Eigen::Matrix<double, 15, 1> N = Eigen::Matrix<double, 15, 1>::Zero();
+  N.segment<3>(0) = g.cross(x0.T_wb.translation());
+  N.segment<3>(3) = g.cross(x0.v);
+  N.segment<3>(6) = x0.T_wb.rotationMatrix().transpose() * g;
+  filter.initialize(x0, Mat15(Mat15::Identity() * 1e-6 + s2 * N * N.transpose()));
 
-    const double dt = simu.imuDt();
-    (void)simu.imu(0.0);
-    for (int k = 1; k <= 1000; ++k) {
-      filter.predict(simu.imu(k * dt), dt);
-      if (k % 10 != 0) continue;
-      filter.update(simu.stereoFeatures(k * dt));
-      const Eigen::Vector3d g_b = filter.state().T_wb.rotationMatrix().transpose() * g;
-      const double yaw_var = g_b.dot(filter.imuCovariance().block<3, 3>(6, 6) * g_b);
-      double& m = min_ratio[use_fej ? 1 : 0];
-      m = std::min(m, yaw_var / s2);
-    }
-    EXPECT_GT(filter.numLandmarks(), 0);
+  const double dt = simu.imuDt();
+  (void)simu.imu(0.0);
+  for (int k = 1; k <= 1000; ++k) {
+    filter.predict(simu.imu(k * dt), dt);
+    if (k % 10 != 0) continue;
+    filter.update(simu.stereoFeatures(k * dt));
+    const Eigen::Vector3d g_b = filter.state().T_wb.rotationMatrix().transpose() * g;
+    const double yaw_var = g_b.dot(filter.imuCovariance().block<3, 3>(6, 6) * g_b);
+    min_ratio = std::min(min_ratio, yaw_var / s2);
   }
-  RecordProperty("min_yaw_var_ratio_fej", std::to_string(min_ratio[1]));
-  RecordProperty("min_yaw_var_ratio_no_fej", std::to_string(min_ratio[0]));
-  EXPECT_GT(min_ratio[1], 0.999);
-  EXPECT_LT(min_ratio[0], 0.99);
+  EXPECT_GT(filter.numLandmarks(), 0);
+  RecordProperty("min_yaw_var_ratio", std::to_string(min_ratio));
+  EXPECT_GT(min_ratio, 0.999);  // 0.001 with Jacobians at the latest estimates
+}
+
+// The same property over the full state, after clones were marginalised and
+// landmarks promoted.  Filters a and b start with P0 and P0 + s² n nᵀ, with n
+// the yaw direction at x0.  If Φ N = N' and H N = 0 hold everywhere, the extra
+// term never enters a gain: both filters make the same estimates, and P_b − P_a
+// stays s² n nᵀ with n the yaw direction of the current IMU, clones and landmarks.
+TEST(SchmidtMsckfTest, FirstEstimatesJacobiansKeepYawDirectionOfFullState) {
+  constexpr double s2 = 0.25;
+  const Eigen::Vector3d g = Eigen::Vector3d::UnitZ();
+  const sim::SimConfig cfg;
+  sim::VioSimulator simu(cfg, sim::defaultCamera(), 33U);
+  const ekf_vio::SchmidtMsckf::Params params;
+  ekf_vio::SchmidtMsckf a(simu.camera(), params);
+  ekf_vio::SchmidtMsckf b(simu.camera(), params);
+  const ekf_vio::ImuState x0 = simu.truth(0.0);
+  Eigen::Matrix<double, 15, 1> n0 = Eigen::Matrix<double, 15, 1>::Zero();
+  n0.segment<3>(0) = g.cross(x0.T_wb.translation());
+  n0.segment<3>(3) = g.cross(x0.v);
+  n0.segment<3>(6) = x0.T_wb.rotationMatrix().transpose() * g;
+  const Mat15 P0 = Mat15::Identity() * 1e-6;
+  a.initialize(x0, P0);
+  b.initialize(x0, Mat15(P0 + s2 * n0 * n0.transpose()));
+
+  const double dt = simu.imuDt();
+  (void)simu.imu(0.0);
+  for (int k = 1; k <= 600; ++k) {
+    const ekf_vio::ImuData imu = simu.imu(k * dt);
+    a.predict(imu, dt);
+    b.predict(imu, dt);
+    if (k % 10 != 0) continue;
+    const auto features = simu.stereoFeatures(k * dt);
+    a.update(features);
+    b.update(features);
+  }
+  const double state_diff = (a.state().T_wb.inverse() * b.state().T_wb).log().norm();
+  EXPECT_LT(state_diff, 1e-8);
+  ASSERT_EQ(a.covariance().rows(), b.covariance().rows());
+  ASSERT_EQ(a.numClones(), params.max_clones);
+  ASSERT_GT(a.numLandmarks(), 0);
+
+  // D = n nᵀ.  The clone and landmark blocks of n follow from the IMU's
+  // orientation block, whose scale along ĝ is 1.
+  const Eigen::MatrixXd D = (b.covariance() - a.covariance()) / s2;
+  const Eigen::Vector3d n_th = a.state().T_wb.rotationMatrix().transpose() * g;
+  const Eigen::VectorXd n =
+      D.middleCols<3>(6) * n_th / std::sqrt(n_th.dot(D.block<3, 3>(6, 6) * n_th));
+  EXPECT_LT((D - n * n.transpose()).cwiseAbs().maxCoeff(), 1e-6);
+  // First and current estimates differ by one update at most, so n must match
+  // the directions at the current estimates to within the size of corrections.
+  constexpr double tol = 0.02;
+  for (int i = 0; i < a.numClones(); ++i) {
+    const Sophus::SE3d T = a.clonePose(i);
+    EXPECT_LT((n.segment<3>(15 + (6 * i)) - g.cross(T.translation())).norm(), tol) << i;
+    EXPECT_LT((n.segment<3>(18 + (6 * i)) - T.rotationMatrix().transpose() * g).norm(), tol) << i;
+  }
+  const Eigen::Index l0 = 15 + (6 * static_cast<Eigen::Index>(a.numClones()));
+  for (int j = 0; j < a.numLandmarks(); ++j) {
+    EXPECT_LT(
+        (n.segment<3>(l0 + (3 * static_cast<Eigen::Index>(j))) - g.cross(a.landmarkPosition(j)))
+            .norm(),
+        tol)
+        << j;
+  }
 }

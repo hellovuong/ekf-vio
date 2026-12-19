@@ -98,6 +98,8 @@ def layout() -> rrb.Blueprint:
             per_axis("Rotation error [deg]", "rotation_error"),
         ),
         rrb.Horizontal(
+            plot("Yaw error [deg]", "yaw_error"),
+            plot("Yaw NEES (expect 1)", "yaw_nees", y_range=(0.0, 10.0)),
             plot("NEES (expect 3)", "nees", y_range=(0.0, 50.0)),
             plot("NIS / dof (expect 1)", "nis_per_dof", y_range=(0.0, 2.0)),
         ),
@@ -116,6 +118,7 @@ def layout() -> rrb.Blueprint:
     update = rrb.Grid(
         plot("Feature tracks", "filter_tracks"),
         plot("Schmidt landmarks", "landmarks"),
+        plot("Landmark promotion gap [mm]", "promotion_gap_mm"),
         plot("Residual rows", "filter_rows"),
         plot("Correction: position [mm], rotation [mdeg]", "correction"),
         plot("Time per stage [ms]", "timing_ms"),

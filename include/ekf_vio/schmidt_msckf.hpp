@@ -49,9 +49,6 @@ class SchmidtMsckf {
     int max_clones = 11;       // sliding-window size N
     int min_track_length = 3;  // observations (from distinct clones) to use a track
     int max_landmarks = 20;    // Schmidt landmark cap M; 0 = MSCKF window only
-    // First-estimates Jacobians: linearise every state where it was first
-    // estimated, so updates add no information on global position and yaw.
-    bool use_fej = true;
     msckf::TriangulationParams triangulation;
   };
 
@@ -92,6 +89,9 @@ class SchmidtMsckf {
     double nis_sum = 0.0;     // Σ γ over accepted tracks (normalised innovation²)
     int nis_dof = 0;          // Σ dof over accepted tracks; nis_sum/nis_dof ≈ 1 if consistent
     int landmarks_promoted = 0;
+    // Largest ‖p_w − p_fej‖ [m] among them: how far the initial estimate is from
+    // the point its Jacobians use.  Near 0 when the triangulation has converged.
+    double max_promotion_gap = 0.0;
     int landmark_obs = 0;           // landmark observations this frame
     int landmark_obs_accepted = 0;  // passed the χ² gate
     int landmarks_removed = 0;      // lost or rejected this frame
@@ -141,7 +141,7 @@ class SchmidtMsckf {
   struct Clone {
     int id = 0;  // monotonically increasing frame id
     Sophus::SE3d T_wb;
-    Sophus::SE3d T_fej;  // first estimate, the linearisation point with use_fej
+    Sophus::SE3d T_fej;  // first estimate, the linearisation point of its Jacobians
   };
   struct TrackObs {
     int clone_id = 0;

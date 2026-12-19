@@ -552,17 +552,25 @@ IJRR 2013). Evaluating every state at its *first* estimate keeps N fixed:
   because `P_fx = −R_f⁻¹ H_x1 P` was formed there.
 
 The residual and `J_π` still use the current estimates. `H N = 0` does not depend on `J_π`,
-which multiplies from the left. `estimator.use_fej: false` restores the latest-estimate
-Jacobians.
+which multiplies from the left.
 
-**Effect.** Simulator, 50 runs of 300 s, σ = 1 px, 20 landmarks. Mean NEES over the last
-100 s (95 % band for a single time: [2.36, 3.72] for position and orientation, [0.65, 1.43]
-for yaw):
+**Effect.** Measured while both variants existed in the code. Simulator, 50 runs of 300 s, σ = 1 px, 20 landmarks. The table gives the mean
+NEES over the last 100 s of the 300 s, where the false information has built up (95 % band
+for a single time: [2.36, 3.72] for position and orientation, [0.65, 1.43] for yaw):
 
-| `use_fej` | position | orientation | yaw | orientation RMSE, last 10 s |
+| Jacobians | position | orientation | yaw | orientation RMSE, last 10 s |
 |---|---|---|---|---|
-| false | 3.58 | 4.96 | 2.87 | 2.10° |
-| true | 3.01 | 2.98 | 0.90 | 0.96° |
+| latest estimates (before) | 3.58 | 4.96 | 2.87 | 2.10° |
+| first estimates | 3.01 | 2.98 | 0.90 | 0.96° |
+
+Averaged over the whole 300 s, position / orientation / yaw NEES is 3.21 / 3.81 / 1.77 with
+the latest estimates and 2.97 / 2.96 / 0.91 with the first estimates.
+
+This holds for the simulator, whose noise matches the filter's model. On TUM-VI rooms 1–3
+(one run each) the filter stays overconfident with either choice. First estimates widen the
+yaw σ near the end by 11–48 %, yet the median yaw NEES is 8.8 / 1.7 / 10.6 (4.8 / 1.2 / 23.3
+before) and the median position NEES 102 / 72 / 16. Something other than false yaw
+information dominates there. It has not been identified.
 
 ---
 
