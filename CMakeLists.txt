@@ -1,15 +1,28 @@
-cmake_minimum_required(VERSION 3.14)
-project(ekf_vio)
+cmake_minimum_required(VERSION 3.24)
+project(ekf_vio VERSION 0.1.0 LANGUAGES CXX)
+
+# Dependencies are provided by Conan (see conanfile.py):
+#   conan install . -pr:a conan/profiles/macos --build=missing   # or conan/profiles/linux
+#   cmake --preset conan-release && cmake --build --preset conan-release
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Build type
 # ──────────────────────────────────────────────────────────────────────────────
-if(NOT CMAKE_BUILD_TYPE)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE RelWithDebInfo)
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Options
+# ──────────────────────────────────────────────────────────────────────────────
+option(WITH_RERUN "Build euroc_runner with Rerun visualization" ON)
+option(BUILD_TESTING "Build unit tests" ON)
+option(USE_COVERAGE "Instrument for gcov/lcov coverage" OFF)
+option(EKF_VIO_CLANG_TIDY "Run clang-tidy on project targets while compiling" OFF)
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Warning flags (applied per-target below to avoid leaking into dependencies)
@@ -24,29 +37,31 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
 endif()
 
 if(USE_COVERAGE)
-    add_compile_options(--coverage)
-    add_link_options(--coverage) # <--- This is the critical line for the linker
+  add_compile_options(--coverage)
+  add_link_options(--coverage)
 endif()
 
-# ──────────────────────────────────────────────────────────────────────────────
-# VISUALIZATION OPTION WITH RERUN
-# ──────────────────────────────────────────────────────────────────────────────
-option(WITH_RERUN "Build with Rerun visualization by rerun" OFF)
+if(EKF_VIO_CLANG_TIDY)
+  find_program(CLANG_TIDY_EXE NAMES clang-tidy REQUIRED)
+endif()
+
+# Apply the project's warning flags (and clang-tidy, when enabled) to a target.
+# Extra arguments are appended to the clang-tidy command line.
+function(ekf_vio_target_defaults target)
+  target_compile_options(${target} PRIVATE ${EKF_VIO_WARN_FLAGS})
+  if(EKF_VIO_CLANG_TIDY)
+    # Build the command as a list: an empty ARGN must not leave a trailing ""
+    # argument, which clang-tidy would treat as an input file.
+    set(tidy_cmd "${CLANG_TIDY_EXE}" "--warnings-as-errors=*" ${ARGN})
+    set_target_properties(${target} PROPERTIES CXX_CLANG_TIDY "${tidy_cmd}")
+  endif()
+endfunction()
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Dependencies
 # ──────────────────────────────────────────────────────────────────────────────
-find_package(ament_cmake REQUIRED)
-find_package(rclcpp REQUIRED)
-find_package(sensor_msgs REQUIRED)
-find_package(nav_msgs REQUIRED)
-find_package(geometry_msgs REQUIRED)
-find_package(tf2_ros REQUIRED)
-find_package(cv_bridge REQUIRED)
-find_package(message_filters REQUIRED)
 find_package(Eigen3 3.3 REQUIRED NO_MODULE)
-find_package(OpenCV 4 REQUIRED
-    COMPONENTS core imgproc features2d video calib3d)
+find_package(OpenCV 4 REQUIRED)
 find_package(Sophus REQUIRED)
 find_package(spdlog REQUIRED)
 find_package(yaml-cpp REQUIRED)
@@ -71,121 +86,99 @@ target_include_directories(ekf_vio_core PUBLIC
 
 target_link_libraries(ekf_vio_core PUBLIC
     Eigen3::Eigen
-    ${OpenCV_LIBS}
+    opencv::opencv
     Sophus::Sophus
     spdlog::spdlog
-    yaml-cpp
+    yaml-cpp::yaml-cpp
 )
-target_compile_options(ekf_vio_core PRIVATE ${EKF_VIO_WARN_FLAGS})
-set_target_properties(ekf_vio_core PROPERTIES CXX_CLANG_TIDY "clang-tidy;--warnings-as-errors=*")
+ekf_vio_target_defaults(ekf_vio_core)
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Executable: euroc_runner  (standalone, no ROS2 dependency)
+# Executables: euroc_runner (EKF-VIO) and euroc_vo_runner (stereo VO only)
 # ──────────────────────────────────────────────────────────────────────────────
 add_executable(euroc_runner app/euroc_main.cpp)
 target_link_libraries(euroc_runner PRIVATE ekf_vio_core)
-target_compile_options(euroc_runner PRIVATE ${EKF_VIO_WARN_FLAGS})
 if(WITH_RERUN)
-  set_target_properties(euroc_runner PROPERTIES CXX_CLANG_TIDY "clang-tidy;--warnings-as-errors=*;-checks=-performance-move-const-arg")
+  ekf_vio_target_defaults(euroc_runner -checks=-performance-move-const-arg)
 else()
-
-  set_target_properties(euroc_runner PROPERTIES CXX_CLANG_TIDY "clang-tidy;--warnings-as-errors=*")
+  ekf_vio_target_defaults(euroc_runner)
 endif()
 
 add_executable(euroc_vo_runner app/euroc_vo_main.cpp)
 target_link_libraries(euroc_vo_runner PRIVATE ekf_vio_core)
-target_compile_options(euroc_vo_runner PRIVATE ${EKF_VIO_WARN_FLAGS})
-set_target_properties(euroc_vo_runner PROPERTIES CXX_CLANG_TIDY "clang-tidy;--warnings-as-errors=*")
+ekf_vio_target_defaults(euroc_vo_runner)
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Executable: vio_node
-# ──────────────────────────────────────────────────────────────────────────────
-add_executable(vio_node app/vio_node.cpp)
-
-target_link_libraries(vio_node PRIVATE ekf_vio_core
-    rclcpp::rclcpp
-    ${sensor_msgs_TARGETS}
-    ${nav_msgs_TARGETS}
-    ${geometry_msgs_TARGETS}
-    ${tf2_ros_TARGETS}
-    ${cv_bridge_TARGETS}
-    ${message_filters_TARGETS}
-)
-target_compile_options(vio_node PRIVATE ${EKF_VIO_WARN_FLAGS})
-set_target_properties(vio_node PROPERTIES CXX_CLANG_TIDY "clang-tidy;--warnings-as-errors=*")
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Optional: Rerun visualization runner
+# Rerun visualization (default ON)
 #
-# Build with:
-#   colcon build --cmake-args -DWITH_RERUN=ON
+# The Rerun C++ SDK is not packaged on ConanCenter: fetch the release archive and
+# build it against the Arrow C++ library that Conan provides.
+# Configure with -DWITH_RERUN=OFF (conan: -o with_rerun=False) for a headless build.
 # ──────────────────────────────────────────────────────────────────────────────
-
 if(WITH_RERUN)
+  set(EKF_VIO_RERUN_VERSION 0.47.0)
+  set(RERUN_DOWNLOAD_AND_BUILD_ARROW OFF CACHE BOOL "" FORCE)
+
   include(FetchContent)
   FetchContent_Declare(rerun_sdk
-    URL https://github.com/rerun-io/rerun/releases/download/0.19.0/rerun_cpp_sdk.zip
+    URL https://github.com/rerun-io/rerun/releases/download/${EKF_VIO_RERUN_VERSION}/rerun_cpp_sdk.zip
+    URL_HASH SHA256=4a85141465008e875c8d845104e996f1b1d506f866bea3e70973eede55de1bce
+    DOWNLOAD_EXTRACT_TIMESTAMP ON
   )
   FetchContent_MakeAvailable(rerun_sdk)
-  set_target_properties(rerun_sdk PROPERTIES INTERFACE_SYSTEM_INCLUDE_DIRECTORIES $<TARGET_PROPERTY:rerun_sdk,INTERFACE_INCLUDE_DIRECTORIES>)
+  # Treat Rerun headers as system headers so -Werror/clang-tidy ignore them.
+  set_target_properties(rerun_sdk PROPERTIES
+      INTERFACE_SYSTEM_INCLUDE_DIRECTORIES $<TARGET_PROPERTY:rerun_sdk,INTERFACE_INCLUDE_DIRECTORIES>)
 
-  # euroc_runner gains optional Rerun support when built with WITH_RERUN=ON
   target_link_libraries(euroc_runner PRIVATE rerun_sdk)
   target_compile_definitions(euroc_runner PRIVATE EKF_VIO_WITH_RERUN)
-endif(WITH_RERUN)
+endif()
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Install
 # ──────────────────────────────────────────────────────────────────────────────
-install(TARGETS ekf_vio_core vio_node euroc_runner euroc_vo_runner
-    ARCHIVE DESTINATION lib
-    LIBRARY DESTINATION lib
-    RUNTIME DESTINATION lib/${PROJECT_NAME}
+include(GNUInstallDirs)
+install(TARGETS ekf_vio_core euroc_runner euroc_vo_runner
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
-install(DIRECTORY include/ DESTINATION include)
-install(DIRECTORY launch config DESTINATION share/${PROJECT_NAME})
+install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(DIRECTORY config DESTINATION ${CMAKE_INSTALL_DATADIR}/${PROJECT_NAME})
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Tests
 # ──────────────────────────────────────────────────────────────────────────────
 if(BUILD_TESTING)
-  find_package(ament_cmake_gtest REQUIRED)
+  enable_testing()
+  find_package(GTest REQUIRED)
+  include(GoogleTest)
 
-  ament_add_gtest(stereo_tracker_test test/stereo_tracker_test.cpp)
-  target_link_libraries(stereo_tracker_test ekf_vio_core)
-  target_compile_options(stereo_tracker_test PRIVATE ${EKF_VIO_WARN_FLAGS})
-  set_target_properties(stereo_tracker_test PROPERTIES CXX_CLANG_TIDY "clang-tidy;--warnings-as-errors=*")
+  function(ekf_vio_add_gtest name)
+    add_executable(${name} test/${name}.cpp)
+    target_link_libraries(${name} PRIVATE ekf_vio_core GTest::gtest_main)
+    ekf_vio_target_defaults(${name})
+    # One ctest entry per binary, so a per-test TIMEOUT applies to the whole suite.
+    add_test(NAME ${name} COMMAND ${name})
+  endfunction()
 
-  ament_add_gtest(stereo_vo_test test/stereo_vo_test.cpp)
-  target_link_libraries(stereo_vo_test ekf_vio_core)
-  target_compile_options(stereo_vo_test PRIVATE ${EKF_VIO_WARN_FLAGS})
-  set_target_properties(stereo_vo_test PROPERTIES CXX_CLANG_TIDY "clang-tidy;--warnings-as-errors=*")
+  ekf_vio_add_gtest(stereo_tracker_test)
+  ekf_vio_add_gtest(stereo_vo_test)
+  ekf_vio_add_gtest(euroc_reader_test)
 
   # Includes a Monte Carlo simulator run: allow for Debug + coverage builds
-  ament_add_gtest(schmidt_msckf_test test/schmidt_msckf_test.cpp TIMEOUT 600)
+  ekf_vio_add_gtest(schmidt_msckf_test)
   target_include_directories(schmidt_msckf_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test)
-  target_link_libraries(schmidt_msckf_test ekf_vio_core)
-  target_compile_options(schmidt_msckf_test PRIVATE ${EKF_VIO_WARN_FLAGS})
-  set_target_properties(schmidt_msckf_test PROPERTIES CXX_CLANG_TIDY "clang-tidy;--warnings-as-errors=*")
+  set_tests_properties(schmidt_msckf_test PROPERTIES TIMEOUT 600)
 
   # Monte Carlo consistency test: allow for Debug builds (unoptimised Eigen)
-  ament_add_gtest(imu_propagator_test test/imu_propagator_test.cpp TIMEOUT 300)
+  ekf_vio_add_gtest(imu_propagator_test)
   target_include_directories(imu_propagator_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test)
-  target_link_libraries(imu_propagator_test ekf_vio_core)
-  target_compile_options(imu_propagator_test PRIVATE ${EKF_VIO_WARN_FLAGS})
-  set_target_properties(imu_propagator_test PROPERTIES CXX_CLANG_TIDY "clang-tidy;--warnings-as-errors=*")
+  set_tests_properties(imu_propagator_test PROPERTIES TIMEOUT 300)
 
   # Monte Carlo NEES tool on the synthetic simulator (not a test; run by hand)
   add_executable(sim_nees test/sim/sim_nees_main.cpp)
   target_include_directories(sim_nees PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test/sim)
   target_link_libraries(sim_nees PRIVATE ekf_vio_core)
-  target_compile_options(sim_nees PRIVATE ${EKF_VIO_WARN_FLAGS})
-  set_target_properties(sim_nees PROPERTIES CXX_CLANG_TIDY "clang-tidy;--warnings-as-errors=*")
-
-  ament_add_gtest(euroc_reader_test test/euroc_reader_test.cpp)
-  target_link_libraries(euroc_reader_test ekf_vio_core)
-  target_compile_options(euroc_reader_test PRIVATE ${EKF_VIO_WARN_FLAGS})
-  set_target_properties(euroc_reader_test PROPERTIES CXX_CLANG_TIDY "clang-tidy;--warnings-as-errors=*")
+  ekf_vio_target_defaults(sim_nees)
 endif()
-
-ament_package()

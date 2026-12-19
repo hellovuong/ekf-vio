@@ -83,12 +83,9 @@ jobs:
             -v ${{ github.workspace }}/results/${{ matrix.sequence }}:/results \
             ekf-vio:regression \
             bash -c "
-              source /opt/ros/jazzy/setup.bash &&
-              cd /ws &&
-              install/ekf_vio/lib/ekf_vio/euroc_runner \
-                /data \
-                src/ekf-vio/config/euroc.yaml \
-              && mv euroc_traj.csv /results/euroc_traj.csv
+              cd /ws/src/ekf-vio &&
+              build/Release/euroc_runner /data config/euroc.yaml &&
+              mv euroc_traj.csv /results/euroc_traj.csv
             "
 
       # ── Compute RPE / ATE metrics ────────────────────────────────────────

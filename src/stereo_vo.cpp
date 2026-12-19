@@ -127,7 +127,7 @@ bool StereoVO::solvePose(const std::vector<Eigen::Vector3d>& pts_3d,
 
   // Camera matrix (rectified intrinsics, no distortion)
   const cv::Mat K =
-      (cv::Mat_<double>(3, 3) << cam_.fx, 0.0, cam_.cx, 0.0, cam_.fy, cam_.cy, 0.0, 0.0, 1.0);
+      cv::Mat(cv::Matx33d(cam_.fx, 0.0, cam_.cx, 0.0, cam_.fy, cam_.cy, 0.0, 0.0, 1.0));
   const cv::Mat dist_coeffs;  // empty = no distortion (already rectified)
 
   cv::Mat rvec;

@@ -334,7 +334,7 @@ void StereoTracker::rejectOutliers(std::vector<cv::Point2f>& prev, std::vector<c
   if (p_in.size() < 5) return;
 
   const cv::Mat K =
-      (cv::Mat_<double>(3, 3) << cam_.fx, 0.0, cam_.cx, 0.0, cam_.fy, cam_.cy, 0.0, 0.0, 1.0);
+      cv::Mat(cv::Matx33d(cam_.fx, 0.0, cam_.cx, 0.0, cam_.fy, cam_.cy, 0.0, 0.0, 1.0));
   std::vector<uchar> ransac_status;
   cv::findEssentialMat(p_in, c_in, K, cv::RANSAC, 0.99, params_.ransac_thresh_px, ransac_status);
 

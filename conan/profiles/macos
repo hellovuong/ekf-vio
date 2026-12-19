@@ -1,0 +1,20 @@
+# Conan host/build profile for native macOS builds.
+#
+# Pins Apple clang explicitly: a Homebrew LLVM earlier on PATH would otherwise be
+# auto-detected, which mixes libc++ headers and gets no prebuilt ConanCenter binaries.
+{% set compiler, version, compiler_exe = detect_api.detect_clang_compiler("/usr/bin/clang") %}
+[settings]
+os=Macos
+arch={{ detect_api.detect_arch() }}
+build_type=Release
+compiler={{ compiler }}
+compiler.version={{ detect_api.default_compiler_version(compiler, version) }}
+compiler.libcxx=libc++
+compiler.cppstd=20
+
+[conf]
+tools.build:compiler_executables={"c": "/usr/bin/clang", "cpp": "/usr/bin/clang++"}
+
+# CMake comes from Conan, so no system install is needed.
+[tool_requires]
+!cmake/*: cmake/[>=3.27 <5]

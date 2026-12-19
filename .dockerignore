@@ -1,0 +1,9 @@
+.git
+.venv
+build
+results
+CMakeUserPresets.json
+compile_commands.json
+*.rrd
+*.csv
+!config/**/*.csv

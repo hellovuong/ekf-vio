@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased: drop ROS, Conan + native macOS, Rerun by default
+
+- **No ROS dependency.** Removed the untested ROS 2 node (`app/vio_node.cpp`,
+  including its port to `SchmidtMsckf`), `launch/` and `package.xml`. The project
+  is now a plain CMake project; `euroc_runner` is the only VIO front end.
+- **Conan 2** (`conanfile.py`, `conan/profiles/{macos,linux}`) provides every C++
+  dependency (Eigen, OpenCV 4.14 trimmed to the modules used, Sophus, spdlog,
+  yaml-cpp, GoogleTest, Arrow) and CMake itself. `requirements-dev.txt` holds the
+  Python tooling, including the Rerun viewer.
+- **Native macOS build.** The `macos` profile pins Apple clang. Thread naming is
+  portable (`pthread_setname_np` differs on macOS). A new `macos` CI job builds
+  with Rerun and runs ctest.
+- **Rerun is the default visualizer**, upgraded from 0.19.0 to 0.47.0 and built
+  against Conan's Arrow. `euroc_runner` gains `--spawn`; `--connect` now takes a
+  gRPC URL (default `rerun+http://127.0.0.1:9876/proxy`). The ground-truth
+  trajectory is now actually logged (`world/gt_trajectory`); it was documented
+  before but never logged.
+- **OpenCV 4.14:** replaced the deprecated `Mat_ << ...` comma initializers with
+  `cv::Matx33d`/`cv::Vec4d`.
+- **CMake:** GoogleTest via `find_package(GTest)` + CTest instead of
+  `ament_add_gtest`. clang-tidy is opt-in with `-DEKF_VIO_CLANG_TIDY=ON`, which
+  CI turns on. Standard `GNUInstallDirs` install layout.
+- **Docker/CI:** the image is now Ubuntu 24.04 + Conan instead of `ros:jazzy`. The
+  regression binary moved to `build/Release/euroc_runner`.
+
 ## v0.0.1
 
 All changes are on branch `feat/rerun`, based on commit `c02f342`.

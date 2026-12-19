@@ -20,7 +20,8 @@ import time
 # Process names to search for when no --pid/--name given
 VIO_PROC_NAMES = [
     "vio_main",
-    "vio_node",
+    "euroc_runner",
+    "euroc_vo_runner",
 ]
 
 # ── ANSI helpers ─────────────────────────────────────────────────────────────
