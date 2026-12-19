@@ -59,6 +59,20 @@ bool triangulate(const StereoCamera& cam, const std::vector<Observation>& obs,
                  const Eigen::Vector3d& p_c_init, const TriangulationParams& params,
                  Eigen::Vector3d& p_w);
 
+// QR split of a linearised feature system  r = H_x δx + H_f δp_f + n  by the
+// Householder QR of H_f (m×3, rank 3):
+//   Qᵀ[H_x | H_f | r] = [[H_x1, R_f, r_1],
+//                        [H_x2,  0 , r_2]]
+// On output H_x and r hold the bottom part (H_x2, r_2: the nullspace residual,
+// m−3 rows) and the returned struct the top part.  Q is orthonormal, so the
+// noise of both parts stays σ²I and the two parts are independent.
+struct FeatureSplit {
+  Eigen::MatrixXd H_x1;  // 3×n
+  Eigen::Matrix3d R_f;   // upper triangular
+  Eigen::Vector3d r_1;
+};
+FeatureSplit splitFeature(Eigen::MatrixXd& H_x, const Eigen::MatrixXd& H_f, Eigen::VectorXd& r);
+
 // Left-nullspace projection of H_f.  On input H_x (m×n), H_f (m×3, rank 3)
 // and r (m).  On output H_x and r hold Q₂ᵀH_x and Q₂ᵀr ((m−3) rows), where Q₂
 // spans the left nullspace of H_f.  Q₂ has orthonormal columns, so isotropic
@@ -68,6 +82,26 @@ void nullspaceProject(Eigen::MatrixXd& H_x, const Eigen::MatrixXd& H_f, Eigen::V
 // If H has more rows than columns, replace (H, r) by (T_H, Q₁ᵀr) from the
 // thin QR H = Q₁ T_H.  Exact for isotropic noise: the update is unchanged.
 void compressMeasurement(Eigen::MatrixXd& H, Eigen::VectorXd& r);
+
+// Schmidt-Kalman update with isotropic noise σ²I.
+//   P (n×n) is ordered [active (n_active) | consider (n − n_active)].
+//   H (m × (n − h0)) holds the Jacobian columns h0..n−1; columns before h0
+//   are zero (e.g. the IMU block for clone and landmark measurements).
+// Active states get the optimal gain K_A = (P Hᵀ)_A S⁻¹; consider states get
+// K = 0 and their mean is not changed.  The covariance is the Joseph form for
+// that gain, which reduces to
+//   P_AA ← P_AA − K_A S K_Aᵀ,   P_AC ← P_AC − K_A (H P)_C,   P_CC unchanged.
+// With n_active = n this is the ordinary EKF update.
+// Returns false (and leaves P unchanged) if S is not positive definite or the
+// correction is not finite.  dx has size n, zero for consider states.
+bool schmidtUpdate(Eigen::MatrixXd& P, Eigen::Index n_active, Eigen::Index h0,
+                   const Eigen::MatrixXd& H, const Eigen::VectorXd& r, double sigma2,
+                   Eigen::VectorXd& dx);
+
+// The same update from precomputed PHt = P Hᵀ (n×m) and S = H P Hᵀ + σ²I,
+// for callers that exploit the sparsity of H to form them.
+bool schmidtUpdate(Eigen::MatrixXd& P, Eigen::Index n_active, const Eigen::MatrixXd& PHt,
+                   const Eigen::MatrixXd& S, const Eigen::VectorXd& r, Eigen::VectorXd& dx);
 
 // 95th percentile of χ²(dof) (Wilson–Hilferty approximation, <1% error for
 // dof ≥ 2).

@@ -229,6 +229,123 @@ TEST(MsckfMathTest, MsckfUpdateEqualsSlamUpdateThenMarginalize) {
   EXPECT_LT((slam.dx.head(n) - msckf_post.dx).cwiseAbs().maxCoeff(), 1e-6);
 }
 
+// ==========================================================================
+// Schmidt update and delayed landmark initialisation
+// ==========================================================================
+TEST(SchmidtUpdateTest, ReducesToEkfWhenLandmarksAreExact) {
+  // P_AL = 0 and P_LL = 0: the landmark columns carry no uncertainty, so the
+  // Schmidt update must equal a plain EKF update of the active block.
+  std::mt19937 rng(21U);
+  const Eigen::Index na = 27;
+  const Eigen::Index nl = 9;
+  const Eigen::Index n = na + nl;
+  const Eigen::Index h0 = 15;
+  const Eigen::Index m = 10;
+  const double sig2 = 2.25;
+  Eigen::MatrixXd P = Eigen::MatrixXd::Zero(n, n);
+  P.topLeftCorner(na, na) = randomSpd(na, rng);
+  Eigen::MatrixXd H = randomMatrix(m, n - h0, rng);
+  const Eigen::VectorXd r = randomMatrix(m, 1, rng);
+
+  const Eigen::MatrixXd H_A = H.leftCols(na - h0);
+  Eigen::MatrixXd H_ref = Eigen::MatrixXd::Zero(m, na);
+  H_ref.rightCols(na - h0) = H_A;
+  const Posterior ref = kalman(P.topLeftCorner(na, na), H_ref, r, sig2);
+
+  Eigen::VectorXd dx;
+  ASSERT_TRUE(msckf::schmidtUpdate(P, na, h0, H, r, sig2, dx));
+  EXPECT_LT((P.topLeftCorner(na, na) - ref.P).cwiseAbs().maxCoeff(), 1e-12);
+  EXPECT_LT((dx.head(na) - ref.dx).cwiseAbs().maxCoeff(), 1e-12);
+  EXPECT_EQ(dx.tail(nl).cwiseAbs().maxCoeff(), 0.0);
+}
+
+TEST(SchmidtUpdateTest, LeavesConsiderStatesUntouchedAndMatchesJoseph) {
+  std::mt19937 rng(22U);
+  const Eigen::Index na = 21;
+  const Eigen::Index nl = 12;
+  const Eigen::Index n = na + nl;
+  const Eigen::Index h0 = 15;
+  const Eigen::Index m = 15;
+  const double sig2 = 1.0;
+  const Eigen::MatrixXd P0 = randomSpd(n, rng);
+  const Eigen::MatrixXd H = randomMatrix(m, n - h0, rng);
+  const Eigen::VectorXd r = randomMatrix(m, 1, rng);
+
+  Eigen::MatrixXd P = P0;
+  Eigen::VectorXd dx;
+  ASSERT_TRUE(msckf::schmidtUpdate(P, na, h0, H, r, sig2, dx));
+
+  // Consider block and mean: bit-identical
+  EXPECT_TRUE((P.bottomRightCorner(nl, nl).array() == P0.bottomRightCorner(nl, nl).array()).all());
+  EXPECT_EQ(dx.tail(nl).cwiseAbs().maxCoeff(), 0.0);
+
+  // Full Joseph form with K = [K_A; 0]
+  Eigen::MatrixXd H_full = Eigen::MatrixXd::Zero(m, n);
+  H_full.rightCols(n - h0) = H;
+  Eigen::MatrixXd S = H_full * P0 * H_full.transpose();
+  S.diagonal().array() += sig2;
+  Eigen::MatrixXd K = P0 * H_full.transpose() * S.inverse();
+  K.bottomRows(nl).setZero();
+  const Eigen::MatrixXd IKH = Eigen::MatrixXd::Identity(n, n) - (K * H_full);
+  const Eigen::MatrixXd P_joseph = (IKH * P0 * IKH.transpose()) + (sig2 * K * K.transpose());
+  EXPECT_LT((P - P_joseph).cwiseAbs().maxCoeff(), 1e-10);
+  EXPECT_LT((dx - K * r).cwiseAbs().maxCoeff(), 1e-10);
+
+  // The Schmidt covariance is never smaller than the optimal one
+  const Posterior opt = kalman(P0, H_full, r, sig2);
+  const Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(P - opt.P);
+  EXPECT_GT(es.eigenvalues().minCoeff(), -1e-12);
+}
+
+TEST(SchmidtUpdateTest, DelayedInitThenOptimalUpdateEqualsSlam) {
+  // Initialising the feature from the top QR rows and then updating with the
+  // nullspace rows (with the optimal gain) must give the same joint posterior
+  // over [x, f] as EKF-SLAM with a flat prior on f and all rows.
+  std::mt19937 rng(23U);
+  const Eigen::Index n = 27;
+  const Eigen::Index m = 12;
+  const double sig2 = 1.5 * 1.5;
+  const Eigen::MatrixXd P = randomSpd(n, rng);
+  const Eigen::MatrixXd H_x = randomMatrix(m, n, rng);
+  const Eigen::MatrixXd H_f = randomMatrix(m, 3, rng);
+  const Eigen::VectorXd r = randomMatrix(m, 1, rng);
+
+  // EKF-SLAM posterior in information form, which takes an exactly flat
+  // prior on f (a covariance form with a 1e9 prior loses ~1e2 to round-off):
+  //   Λ = blkdiag(P⁻¹, 0) + Hᵀ H / σ²,   P⁺ = Λ⁻¹,   δx⁺ = P⁺ Hᵀ r / σ²
+  Eigen::MatrixXd H_aug(m, n + 3);
+  H_aug << H_x, H_f;
+  Eigen::MatrixXd Lambda = H_aug.transpose() * H_aug / sig2;
+  Lambda.topLeftCorner(n, n) += P.inverse();
+  Posterior slam;
+  slam.P = Lambda.inverse();
+  slam.dx = slam.P * H_aug.transpose() * r / sig2;
+
+  Eigen::MatrixXd H2 = H_x;
+  Eigen::VectorXd r2 = r;
+  const msckf::FeatureSplit top = msckf::splitFeature(H2, H_f, r2);
+  const Eigen::Matrix3d Rinv = top.R_f.inverse();
+  Eigen::MatrixXd P_dl(n + 3, n + 3);
+  P_dl.topLeftCorner(n, n) = P;
+  const Eigen::MatrixXd P_fx = -Rinv * top.H_x1 * P;
+  P_dl.bottomLeftCorner(3, n) = P_fx;
+  P_dl.topRightCorner(n, 3) = P_fx.transpose();
+  Eigen::Matrix3d M = top.H_x1 * P * top.H_x1.transpose();
+  M.diagonal().array() += sig2;
+  P_dl.bottomRightCorner(3, 3) = Rinv * M * Rinv.transpose();
+  const Eigen::Vector3d df0 = Rinv * top.r_1;
+
+  Eigen::MatrixXd H2_aug = Eigen::MatrixXd::Zero(H2.rows(), n + 3);
+  H2_aug.leftCols(n) = H2;
+  Eigen::VectorXd dx;
+  ASSERT_TRUE(msckf::schmidtUpdate(P_dl, n + 3, 0, H2_aug, r2, sig2, dx));  // all active
+
+  const double scale = P.cwiseAbs().maxCoeff();
+  EXPECT_LT((P_dl - slam.P).cwiseAbs().maxCoeff(), 1e-10 * scale);
+  EXPECT_LT((dx.head(n) - slam.dx.head(n)).cwiseAbs().maxCoeff(), 1e-10);
+  EXPECT_LT((df0 + dx.tail(3) - slam.dx.tail(3)).cwiseAbs().maxCoeff(), 1e-10);
+}
+
 TEST(MsckfMathTest, QrCompressionIsLossless) {
   std::mt19937 rng(6U);
   const Eigen::Index n = 21;
@@ -296,7 +413,8 @@ TEST(SchmidtMsckfTest, WindowStaysBoundedAndPropagationKeepsCrossTerms) {
     if (k % 10 == 0) {
       filter.update(simu.stereoFeatures(k * dt));
       ASSERT_LE(filter.numClones(), 5);
-      ASSERT_EQ(filter.covariance().rows(), 15 + (6 * filter.numClones()));
+      ASSERT_EQ(filter.covariance().rows(),
+                15 + (6 * filter.numClones()) + (3 * filter.numLandmarks()));
     }
   }
   EXPECT_EQ(filter.numClones(), 5);
@@ -388,6 +506,9 @@ TEST(SchmidtMsckfTest, RejectsInvalidParameters) {
   p.sigma_pixel = 0.0;
   EXPECT_THROW(ekf_vio::SchmidtMsckf(cam, p), std::invalid_argument);
   p = {};
+  p.max_landmarks = -1;
+  EXPECT_THROW(ekf_vio::SchmidtMsckf(cam, p), std::invalid_argument);
+  p = {};
   p.min_track_length = 2;
   p.max_clones = 2;
   EXPECT_NO_THROW(ekf_vio::SchmidtMsckf(cam, p));
@@ -436,4 +557,31 @@ TEST(SchmidtMsckfTest, UpdatesCorrectClonesAndKeepCovariancePsd) {
   // Every accepted update must move the window, not only the IMU state
   EXPECT_GT(clone_corrections, 10);
   EXPECT_GT(filter.lastStats().nis_dof, 0);
+}
+
+TEST(SchmidtMsckfTest, PromotesLongTracksToLandmarksWithinTheCap) {
+  const sim::SimConfig cfg;
+  for (const int cap : {0, 5}) {
+    sim::VioSimulator simu(cfg, sim::defaultCamera(), 7U);
+    ekf_vio::SchmidtMsckf::Params params;
+    params.max_landmarks = cap;
+    ekf_vio::SchmidtMsckf filter(simu.camera(), params);
+    filter.initialize(simu.truth(0.0), Mat15::Identity() * 1e-6);
+    const double dt = simu.imuDt();
+    (void)simu.imu(0.0);
+    int landmark_updates = 0;
+    for (int k = 1; k <= 600; ++k) {
+      filter.predict(simu.imu(k * dt), dt);
+      if (k % 10 != 0) continue;
+      filter.update(simu.stereoFeatures(k * dt));
+      ASSERT_LE(filter.numLandmarks(), cap);
+      landmark_updates += filter.lastStats().landmark_obs_accepted;
+    }
+    if (cap == 0) {
+      EXPECT_EQ(landmark_updates, 0);
+    } else {
+      EXPECT_GT(filter.numLandmarks(), 0);
+      EXPECT_GT(landmark_updates, 0);
+    }
+  }
 }

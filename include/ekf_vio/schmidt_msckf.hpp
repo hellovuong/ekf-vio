@@ -14,27 +14,31 @@
 namespace ekf_vio {
 
 // ===========================================================================
-//  SchmidtMsckf — sliding-window visual-inertial estimator (MSCKF).
+//  SchmidtMsckf — sliding-window visual-inertial estimator (MSCKF) with
+//  Schmidt ("consider") landmarks.
 //
-//  State:  x = [x_I; π_1 … π_N]
+//  State:  x = [x_I; π_1 … π_N; f_1 … f_M]
 //    x_I = [p, v, R, b_g, b_a]           error state 15 (see types.hpp)
 //    π_i = (p_i, R_i) cloned IMU poses,  error state [δp_i; δθ_i] (6 each)
-//  Covariance P is (15 + 6N)².
+//    f_j = world point of a long-lived feature, error state δp_f (3 each)
+//  Active states A = [x_I; π] are corrected; landmarks L are consider states
+//  with Kalman gain 0.  Covariance P is (15 + 6N + 3M)².
 //
 //  Per IMU sample  (predict):
-//    x_I ← RK4 mechanisation;  P_II ← Φ P_II Φᵀ + Q_d;  P_IC ← Φ P_IC
+//    x_I ← RK4 mechanisation;  P_II ← Φ P_II Φᵀ + Q_d;  P_I,· ← Φ P_I,·
 //
 //  Per image  (update):
 //    1. clone the current pose:  P ← [[P, P Jᵀ], [J P, J P Jᵀ]]
-//    2. append observations to feature tracks (feature id → observations)
-//    3. process tracks that ended this frame, plus tracks seen by the clone
-//       about to leave the window: triangulate, linearise, project onto the
-//       left nullspace of H_f, χ²-gate
-//    4. stack, QR-compress, one EKF update of IMU state and all clones
-//    5. marginalise the oldest clone if the window is over size
-//
-//  "Schmidt" landmarks (long tracks kept as consider states) are added in a
-//  later phase; this class currently runs the MSCKF window alone.
+//    2. sort observations: features that are landmarks give a 3-row residual
+//       against the new clone; the rest are appended to feature tracks
+//    3. marginalise landmarks that were not seen (delete rows/columns)
+//    4. process tracks that ended this frame, plus tracks seen by the clone
+//       about to leave the window: triangulate, linearise, split by the QR of
+//       H_f, χ²-gate the nullspace rows.  A track that is still being tracked
+//       when its oldest clone leaves is promoted to a landmark (if under the
+//       cap) by delayed initialisation from the top QR rows.
+//    5. stack, QR-compress, one Schmidt update (K_L = 0)
+//    6. marginalise the oldest clone if the window is over size
 // ===========================================================================
 class SchmidtMsckf {
  public:
@@ -43,11 +47,12 @@ class SchmidtMsckf {
     double sigma_pixel = 1.5;  // px, per component of [u_l, v_l, u_r]
     int max_clones = 11;       // sliding-window size N
     int min_track_length = 3;  // observations (from distinct clones) to use a track
+    int max_landmarks = 20;    // Schmidt landmark cap M; 0 = MSCKF window only
     msckf::TriangulationParams triangulation;
   };
 
-  // Throws std::invalid_argument if min_track_length < 2, max_clones < 2 or
-  // sigma_pixel <= 0.
+  // Throws std::invalid_argument if min_track_length < 2, max_clones < 2,
+  // max_landmarks < 0 or sigma_pixel <= 0.
   SchmidtMsckf(StereoCamera cam, const Params& params);
 
   // Set the initial IMU state and its 15×15 covariance; clears the window.
@@ -67,6 +72,10 @@ class SchmidtMsckf {
   [[nodiscard]] Sophus::SE3d clonePose(int i) const {
     return clones_[static_cast<std::size_t>(i)].T_wb;
   }
+  [[nodiscard]] int numLandmarks() const { return static_cast<int>(landmarks_.size()); }
+  [[nodiscard]] Eigen::Vector3d landmarkPosition(int j) const {
+    return landmarks_[static_cast<std::size_t>(j)].p_w;
+  }
 
   // Statistics of the last update(), for logging and tests
   struct UpdateStats {
@@ -76,6 +85,10 @@ class SchmidtMsckf {
     int rows = 0;             // residual rows before compression
     double nis_sum = 0.0;     // Σ γ over accepted tracks (normalised innovation²)
     int nis_dof = 0;          // Σ dof over accepted tracks; nis_sum/nis_dof ≈ 1 if consistent
+    int landmarks_promoted = 0;
+    int landmark_obs = 0;           // landmark observations this frame
+    int landmark_obs_accepted = 0;  // passed the χ² gate
+    int landmarks_removed = 0;      // lost or rejected this frame
   };
   [[nodiscard]] const UpdateStats& lastStats() const { return stats_; }
 
@@ -90,14 +103,42 @@ class SchmidtMsckf {
     Eigen::Vector3d p_c;  // stereo-triangulated point (triangulation seed)
   };
   using Track = std::vector<TrackObs>;
+  struct Landmark {
+    int feature_id = 0;
+    Eigen::Vector3d p_w;  // fixed: Schmidt states are never corrected
+  };
+  // Nullspace residual of one track, over the clone columns (rows × 6N)
+  struct TrackResidual {
+    Eigen::MatrixXd H_c;
+    Eigen::VectorXd r;
+  };
+  // 3-row residual of a landmark seen from the newest clone
+  struct LandmarkResidual {
+    int landmark = 0;
+    Eigen::Matrix<double, 3, 6> H_pose;  // on the newest clone
+    Eigen::Matrix3d H_f;                 // on the landmark
+    Eigen::Vector3d r;
+  };
 
   [[nodiscard]] Eigen::Index dim() const { return P_.rows(); }
   [[nodiscard]] int cloneIndex(int clone_id) const;  // −1 if not in the window
 
+  [[nodiscard]] Eigen::Index numActive() const;         // 15 + 6N
+  [[nodiscard]] Eigen::Index landmarkCol(int j) const;  // first column of landmark j
+
   void augmentClone();
-  // Build the nullspace-projected residual of one track; false if rejected.
-  bool trackResidual(const Track& track, Eigen::MatrixXd& H_o, Eigen::VectorXd& r_o);
-  void applyUpdate(Eigen::MatrixXd H, Eigen::VectorXd r);
+  // Nullspace residual of one track (clone columns); false if rejected.  With
+  // promote, a track that passes is also added as a Schmidt landmark.
+  bool trackResidual(const Track& track, int feature_id, bool promote, TrackResidual& res);
+  // 3-row residual of landmark j seen from the newest clone; false if rejected.
+  bool landmarkResidual(int j, const Eigen::Vector3d& z, LandmarkResidual& res);
+  void applyUpdate(const std::vector<TrackResidual>& tracks,
+                   const std::vector<LandmarkResidual>& landmarks);
+  // Insert a block of `size` states at `pos` with cross-covariance rows C
+  // (size × n_old) and diagonal block D.
+  void insertBlock(Eigen::Index pos, const Eigen::MatrixXd& C, const Eigen::MatrixXd& D);
+  void removeBlock(Eigen::Index pos, Eigen::Index size);
+  void removeLandmark(int j);
   void marginalizeOldestClone();
 
   StereoCamera cam_;
@@ -108,6 +149,8 @@ class SchmidtMsckf {
   std::deque<Clone> clones_;
   Eigen::MatrixXd P_;
   std::unordered_map<int, Track> tracks_;
+  std::vector<Landmark> landmarks_;
+  std::unordered_map<int, int> landmark_of_feature_;  // feature id → landmark index
   int next_clone_id_ = 0;
   UpdateStats stats_;
 };

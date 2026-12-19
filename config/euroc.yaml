@@ -47,6 +47,7 @@ estimator:
   sigma_pixel:      1.5     # measurement noise per component of [u_l, v_l, u_r] (pixels)
   max_clones:       11      # sliding-window size (cloned IMU poses)
   min_track_length: 3       # observations needed before a feature track is used
+  max_landmarks:    20      # Schmidt landmarks (tracks that outlive the window); 0 = window only
 
 # ── Feature Tracker ───────────────────────────────────────────
 tracker:
