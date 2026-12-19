@@ -572,8 +572,7 @@ filter is still overconfident, for other reasons: see §10.8.
 ### 10.8 Consistency on real data (TUM-VI)
 
 On TUM-VI rooms 1–3 the errors are larger than the filter's covariance says. Median NEES
-(a consistent filter has about 0.45 for yaw and 2.4 for position), mean over 6 start frames, for
-the filter without a gyro scale state:
+(a consistent filter has about 0.45 for yaw and 2.4 for position), mean over 6 start frames:
 
 | Room | IMU data | yaw NEES | yaw outside 3σ | position NEES | ATE |
 |---|---|---|---|---|---|
@@ -589,8 +588,7 @@ the filter without a gyro scale state:
 (the accelerometer ones on the other two rooms, the gyro one on all three), so this is a
 diagnosis and not a result the filter can reach by itself.
 
-**Yaw: gyroscope scale error.** At the time of this analysis the gyro model
-`ω_m = ω + b_g + n_g` had no scale term (PR #30 adds one, see the follow-up below). Fitting
+**Yaw: gyroscope scale error.** The model `ω_m = ω + b_g + n_g` has no scale term. Fitting
 `ω = (I + S) ω_m + b` to the mocap rotation over 2 s windows, without the filter, gives
 `S_zz` = 1.37 ± 0.30, 1.43 ± 0.72 and 1.39 ± 0.42 (× 10⁻³) in the three rooms. The yaw error
 is then `S_zz` times the net rotation, 0.5° per turn, while the filter's random-walk model
@@ -635,22 +633,6 @@ Larger noise settings do not replace a better model. Three times the gyro noise 
 `sigma_pixel` = 3 gives yaw NEES 2.9 / 0.2 / 3.1 and position NEES 28 / 20 / 6, with ATE
 between 11 % better and 7 % worse (one run per room). It would make the filter underconfident where its
 model holds, as in the simulator.
-
-**Follow-up: gyro scale in the filter (PR #30).** The filter then estimates one scale per gyro
-axis, as a random walk. Mean over the same 6 start frames, without → with the scale state:
-
-| Room | yaw NEES | yaw outside 3σ | position NEES | ATE |
-|---|---|---|---|---|
-| room1 | 7.1 → 4.6 | 34 → 13 % | 100 → 92 | 0.150 → 0.142 m |
-| room2 | 1.3 → 2.0 | 13 → 5 % | 91 → 93 | 0.136 → 0.136 m |
-| room3 | 5.7 → 2.3 | 38 → 13 % | 10 → 8 | 0.100 → 0.064 m |
-
-- The random walk is 1×10⁻⁵ 1/s/√Hz. 3×10⁻⁵ raises the yaw NEES in every room and moves the final
-  scale away from the mocap value in rooms 2 and 3.
-- First-estimates Jacobians for the bias and scale columns are correct in theory, but change
-  nothing measurable.
-- The scale estimate is itself overconfident. In room3 it moves by about 8 times its σ during a
-  run. The cause is open.
 
 **Next candidate: keyframe-based cloning.** Clones further apart in time would make the
 observations of a track less correlated, which is closer to what the filter assumes, and would give
