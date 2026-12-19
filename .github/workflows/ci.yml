@@ -8,49 +8,10 @@ on:
 
 jobs:
   # ────────────────────────────────────────────────────────────
-  # Build & test via the multi-stage Dockerfile
+  # Native macOS (Apple Silicon) build and test via Conan, with
+  # Rerun, clang-tidy and coverage.
   #
-  # deps → build → test
-  #
-  # The Dockerfile is the single source of truth for
-  # dependencies, compilation, and test execution.
-  # ────────────────────────────────────────────────────────────
-  build-and-test:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: docker/setup-buildx-action@v3
-
-      # Build the 'test' target and name it 'reporter' so we can access it
-      - name: Build and test (Docker)
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          target: test
-          load: true  # This loads the image into the local docker registry
-          tags: ekf-vio:test
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      # Copy the coverage file out of the finished container
-      - name: Extract coverage report
-        run: |
-          docker create --name extract ekf-vio:test
-          docker cp extract:/ws/coverage.info ./coverage.info
-          docker rm extract
-
-      # Upload to Codecov (Recommended for nice PR comments)
-      - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v4
-        with:
-          files: ./coverage.info
-          fail_ci_if_error: true
-          token: ${{ secrets.CODECOV_TOKEN }} # Get this from codecov.io
-
-  # ────────────────────────────────────────────────────────────
-  # Native macOS (Apple Silicon) build with the default options,
-  # including Rerun visualization, via Conan.
+  # Linux/GCC is compiled by regression.yml.
   # ────────────────────────────────────────────────────────────
   macos:
     runs-on: macos-15
@@ -61,8 +22,9 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install Conan
-        run: pip install "conan>=2.20,<3"
+      # clang-tidy must be recent enough to parse Xcode's libc++ headers.
+      - name: Install Conan and clang-tidy
+        run: pip install "conan>=2.20,<3" "clang-tidy==22.1.8"
 
       # Dependencies built from source are cached between runs.
       - name: Cache Conan packages
@@ -72,19 +34,32 @@ jobs:
           key: conan-macos-${{ hashFiles('conanfile.py', 'conan/profiles/macos') }}
 
       - name: Install dependencies
-        run: conan install . -pr:a conan/profiles/macos --build=missing
+        run: conan install . -pr:a conan/profiles/macos --build=missing -o "&:coverage=True"
 
       # conanbuild.sh puts Conan's CMake (from the profile's tool_requires) on PATH.
-      - name: Build
+      # CMAKE_CXX_FLAGS_RELEASE leaves out -DNDEBUG, so the tests run with asserts on.
+      - name: Build (with clang-tidy)
         run: |
           source build/Release/generators/conanbuild.sh
-          cmake --preset conan-release
+          cmake --preset conan-release -DEKF_VIO_CLANG_TIDY=ON -DCMAKE_CXX_FLAGS_RELEASE=-O3
           cmake --build --preset conan-release -j"$(sysctl -n hw.ncpu)"
 
       - name: Test
+        env:
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/build/Release/profraw/%p.profraw
         run: |
           source build/Release/generators/conanbuild.sh
-          ctest --preset conan-release --output-on-failure
+          ctest --preset conan-release --output-on-failure -j"$(sysctl -n hw.ncpu)"
+
+      - name: Export coverage report
+        run: python3 scripts/export_coverage.py --build build/Release --out coverage.info
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: ./coverage.info
+          fail_ci_if_error: true
+          token: ${{ secrets.CODECOV_TOKEN }}
 
   # ────────────────────────────────────────────────────────────
   # Lint: run all pre-commit hooks

@@ -627,7 +627,7 @@ TEST(SchmidtMsckfTest, UpdatesCorrectClonesAndKeepCovariancePsd) {
     if (filter.lastStats().tracks_accepted == 0 || before.empty()) continue;
     // Clone i before the update is clone i − dropped after it
     const int dropped = static_cast<int>(before.size()) + 1 - filter.numClones();
-    for (int i = dropped; i < static_cast<int>(before.size()); ++i) {
+    for (int i = dropped; std::cmp_less(i, before.size()); ++i) {
       const double moved =
           (before[static_cast<std::size_t>(i)].inverse() * filter.clonePose(i - dropped))
               .log()

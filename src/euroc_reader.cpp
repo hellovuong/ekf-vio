@@ -211,10 +211,10 @@ void EurocReader::buildTimeline() {
   events_.reserve(imu_data_.size() + stereo_timestamps_.size());
 
   for (size_t i = 0; i < imu_data_.size(); ++i)
-    events_.push_back({DataEvent::IMU, i});
+    events_.push_back({.type = DataEvent::IMU, .index = i});
 
   for (size_t i = 0; i < stereo_timestamps_.size(); ++i)
-    events_.push_back({DataEvent::STEREO, i});
+    events_.push_back({.type = DataEvent::STEREO, .index = i});
 
   // Sort by timestamp
   std::ranges::sort(events_, [this](const DataEvent& a, const DataEvent& b) {

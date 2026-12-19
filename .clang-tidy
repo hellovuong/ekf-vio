@@ -1,9 +1,11 @@
 ---
+# bugprone-random-generator-seed is off: the tests use fixed seeds on purpose.
 Checks: >
   -*,
   bugprone-*,
   -bugprone-easily-swappable-parameters,
   -bugprone-exception-escape,
+  -bugprone-random-generator-seed,
   misc-*,
   -misc-non-private-member-variables-in-classes,
   -misc-include-cleaner,
