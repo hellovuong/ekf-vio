@@ -316,12 +316,15 @@ Key blocks:
 
 **Important:** F is re-evaluated at each RK4 stage using the stage's intermediate rotation R,
 not the current state rotation. This is what makes the full RK4 accurate — F(x) changes as
-R evolves through the interval.
+R evolves through the interval. The `δb_g` and `δs_g` columns are the exception: the filter takes
+`b_g` and `s_g` in them at their initial values (section 10.7).
 
 ### 5.1 Effect of the gyro scale state
 
-The unobservable directions (section 10.7) have zero `s_g` rows, and the first-estimates form of Φ
-only replaces the θ column, so both are unchanged.
+The four unobservable directions of section 10.7 have zero `s_g` rows, so they are unchanged. The
+scale adds directions of its own at a constant turn rate, also described there. The tables below
+were measured before the `b_g` and `s_g` columns used first estimates, which changes none of the
+TUM-VI values in them beyond the last digit.
 
 **Simulator, NEES averaged over time** (position and orientation expect 3, yaw expects 1; the
 simulated scale is constant):
@@ -615,9 +618,31 @@ IJRR 2013). Evaluating every state at its *first* estimate keeps N fixed:
 - **Clones** are linearised at the pose they had when cloned (the predicted pose).
 - **Landmarks** are linearised at the triangulated point used for their initialisation,
   because `P_fx = −R_f⁻¹ H_x1 P` was formed there.
+- **Gyro bias and scale** columns of F use the initial `b_g` and `s_g` for the whole run (below).
 
 The residual and `J_π` still use the current estimates. `H N = 0` does not depend on `J_π`,
 which multiplies from the left.
+
+**Gyro bias and scale.** At a constant rate `ω_meas` a bias error and a scale error cannot be told
+apart. They cancel in `δθ̇` along
+
+```
+N_bs:   δb_g = diag((ω_meas − b_g) / (1 + s_g)) δs_g,   all other blocks 0
+```
+
+This direction depends on `b_g` and `s_g`, so updates move it and the filter can gain false
+information on how the error splits between the two. Φ is the identity on bias and scale, so
+`Φ N_bs = N_bs` needs the *same* linearisation point in every step. The last predicted value is not
+enough: it equals the current estimate, because prediction does not change bias and scale. F
+therefore uses the initial `b_g` and `s_g` in these two columns. The nominal state still uses the
+current estimates. The price is a relative error in the columns of the size of the change in `s_g`,
+and of `b_g` over the rate. When the rate changes, N_bs is observable and there is nothing to protect.
+
+This keeps the math consistent but has no measurable effect. On TUM-VI rooms 1–3 with
+six start frames each, ATE, yaw NEES and the final scale agree with the version that uses the
+current estimates to the digits in section 5.1. In the simulator (50 × 300 s, 0.14 % on z)
+position / orientation / yaw NEES is 2.93 / 2.93 / 0.90 instead of 2.95 / 2.93 / 0.90, and the NEES
+of the z scale 1.17 instead of 1.10. So it does not explain the overconfident scale on real data.
 
 **Effect.** Measured while both variants existed in the code. Simulator, 50 runs of 300 s, σ = 1 px, 20 landmarks. The table gives the mean
 NEES over the last 100 s of the 300 s, where the false information has built up (95 % band

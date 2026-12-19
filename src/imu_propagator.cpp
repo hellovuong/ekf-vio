@@ -27,12 +27,12 @@ struct Deriv {
 };
 
 Deriv evalDeriv(const Eigen::Vector3d& omega_c, const Eigen::Vector3d& a_c, const PVQ& pvq,
-                const Eigen::Vector3d& s_g, const ImuMat& Phi, const ImuMat& Q,
-                const ImuMat& gqgt) {
+                const Eigen::Vector3d& omega_lin, const Eigen::Vector3d& s_lin, const ImuMat& Phi,
+                const ImuMat& Q, const ImuMat& gqgt) {
   Deriv d;
   d.dp = pvq.v;
   d.dv = pvq.R.matrix() * a_c + gravity();
-  const ImuMat F = ImuPropagator::computeF(omega_c, a_c, pvq.R.matrix(), s_g);
+  const ImuMat F = ImuPropagator::computeF(omega_c, a_c, pvq.R.matrix(), omega_lin, s_lin);
   d.dPhi = F * Phi;
   d.dQ = F * Q + Q * F.transpose() + gqgt;
   return d;
@@ -61,7 +61,9 @@ ImuPropagator::ImuPropagator(const NoiseParams& noise) {
 }
 
 // ---------------------------------------------------------------------------
-ImuPropagator::Transition ImuPropagator::propagate(ImuState& x, const ImuData& imu, double dt) {
+ImuPropagator::Transition ImuPropagator::propagate(ImuState& x, const ImuData& imu, double dt,
+                                                   const Eigen::Vector3d& b_lin,
+                                                   const Eigen::Vector3d& s_lin) {
   // ── Invalidate stale buffered IMU ───────────────────────────────────────
   // Callers skip steps when dt<=0 or dt>0.5 but still advance their clock.
   // Without this check the next step would midpoint-interpolate against a
@@ -83,6 +85,11 @@ ImuPropagator::Transition ImuPropagator::propagate(ImuState& x, const ImuData& i
   const Eigen::Vector3d omega_mid = 0.5 * (omega_start + omega_end);
   const Eigen::Vector3d a_mid = 0.5 * (a_start + a_end);
 
+  // Rates for the gyro bias and scale columns of F
+  const Eigen::Vector3d lin_start = (has_prev_imu_ ? prev_imu_.gyro : imu.gyro) - b_lin;
+  const Eigen::Vector3d lin_end = imu.gyro - b_lin;
+  const Eigen::Vector3d lin_mid = 0.5 * (lin_start + lin_end);
+
   const PVQ pvq0{.p = x.T_wb.translation(), .v = x.v, .R = x.T_wb.so3()};
 
   // Exact midpoint and end rotations under linear ω(t): ∫ω dt = ω_mid·dt.
@@ -94,28 +101,28 @@ ImuPropagator::Transition ImuPropagator::propagate(ImuState& x, const ImuData& i
   const ImuMat Phi0 = ImuMat::Identity();
   const ImuMat Q0 = ImuMat::Zero();
 
-  const Deriv d1 = evalDeriv(omega_start, a_start, pvq0, x.s_g, Phi0, Q0, gqgt_);
+  const Deriv d1 = evalDeriv(omega_start, a_start, pvq0, lin_start, s_lin, Phi0, Q0, gqgt_);
 
   PVQ pvq2;
   pvq2.p = pvq0.p + 0.5 * dt * d1.dp;
   pvq2.v = pvq0.v + 0.5 * dt * d1.dv;
   pvq2.R = R_mid;
-  const Deriv d2 = evalDeriv(omega_mid, a_mid, pvq2, x.s_g, Phi0 + 0.5 * dt * d1.dPhi,
+  const Deriv d2 = evalDeriv(omega_mid, a_mid, pvq2, lin_mid, s_lin, Phi0 + 0.5 * dt * d1.dPhi,
                              Q0 + 0.5 * dt * d1.dQ, gqgt_);
 
   PVQ pvq3;
   pvq3.p = pvq0.p + 0.5 * dt * d2.dp;
   pvq3.v = pvq0.v + 0.5 * dt * d2.dv;
   pvq3.R = R_mid;
-  const Deriv d3 = evalDeriv(omega_mid, a_mid, pvq3, x.s_g, Phi0 + 0.5 * dt * d2.dPhi,
+  const Deriv d3 = evalDeriv(omega_mid, a_mid, pvq3, lin_mid, s_lin, Phi0 + 0.5 * dt * d2.dPhi,
                              Q0 + 0.5 * dt * d2.dQ, gqgt_);
 
   PVQ pvq4;
   pvq4.p = pvq0.p + dt * d3.dp;
   pvq4.v = pvq0.v + dt * d3.dv;
   pvq4.R = R_end;
-  const Deriv d4 =
-      evalDeriv(omega_end, a_end, pvq4, x.s_g, Phi0 + dt * d3.dPhi, Q0 + dt * d3.dQ, gqgt_);
+  const Deriv d4 = evalDeriv(omega_end, a_end, pvq4, lin_end, s_lin, Phi0 + dt * d3.dPhi,
+                             Q0 + dt * d3.dQ, gqgt_);
 
   constexpr double k1_6 = 1.0 / 6.0;
   x.T_wb.translation() = pvq0.p + dt * k1_6 * (d1.dp + 2.0 * d2.dp + 2.0 * d3.dp + d4.dp);
@@ -147,19 +154,19 @@ void ImuPropagator::applyFirstEstimates(ImuMat& Phi, const ImuState& x0, const I
 // State order: p(0:3), v(3:6), θ(6:9), b_g(9:12), b_a(12:15), s_g(15:18)
 //   ṗ  = v                 → F[0:3, 3:6]  = I
 //   v̇  = R·a + g           → F[3:6, 6:9]  = −R·[a]×,  F[3:6,12:15] = −R
-//   θ̇  = ω                 → F[6:9, 6:9]  = −[ω]×,    F[6:9, 9:12] = −diag(1+s_g),
-//                          F[6:9,15:18] = diag(ω_meas − b_g) = diag(ω/(1+s_g))
+//   θ̇  = ω                 → F[6:9, 6:9]  = −[ω]×,    F[6:9, 9:12] = −diag(1+s_lin),
+//                          F[6:9,15:18] = diag(ω_meas − b_lin)
 // ---------------------------------------------------------------------------
 ImuMat ImuPropagator::computeF(const Eigen::Vector3d& omega_c, const Eigen::Vector3d& a_c,
-                               const Eigen::Matrix3d& R, const Eigen::Vector3d& s_g) {
-  const Eigen::Vector3d scale = Eigen::Vector3d::Ones() + s_g;
+                               const Eigen::Matrix3d& R, const Eigen::Vector3d& omega_lin,
+                               const Eigen::Vector3d& s_lin) {
   ImuMat F = ImuMat::Zero();
   F.block<3, 3>(0, 3) = Eigen::Matrix3d::Identity();
   F.block<3, 3>(3, 6) = -R * skew(a_c);
   F.block<3, 3>(3, 12) = -R;
   F.block<3, 3>(6, 6) = -skew(omega_c);
-  F.block<3, 3>(6, 9) = -Eigen::Matrix3d(scale.asDiagonal());
-  F.block<3, 3>(6, 15) = Eigen::Matrix3d(omega_c.cwiseQuotient(scale).asDiagonal());
+  F.block<3, 3>(6, 9) = -Eigen::Matrix3d((Eigen::Vector3d::Ones() + s_lin).asDiagonal());
+  F.block<3, 3>(6, 15) = Eigen::Matrix3d(omega_lin.asDiagonal());
   return F;
 }
 

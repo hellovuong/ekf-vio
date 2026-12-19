@@ -6,6 +6,8 @@
   has 18 dimensions instead of 15 (`docs/ekf_vio_math.md` §2 and §5.1). There is no option
   to turn this off.
 - **Config change:** `initial_covariance.gyro_scale` and `imu.gyro_scale_walk` are required.
+- The gyro bias and scale columns of Φ are linearised at the initial bias and scale, so
+  updates add no false information on how an error splits between the two (§10.7).
 - Rerun plot `plots/gyro_scale`.
 
 ## Unreleased: Ninja and faster CI

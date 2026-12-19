@@ -347,3 +347,41 @@ TEST(ImuPropagatorTest, FirstEstimatesPhiMapsUnobservableDirections) {
   // The integrated Φ does not have this property
   EXPECT_GT((s.Phi * unobservable(x0_first) - unobservable(s.x1)).cwiseAbs().maxCoeff(), 1e-3);
 }
+
+// At a constant rate, gyro bias and scale cannot be told apart: the direction
+// δb_g = diag((ω_meas − b) / (1 + s)) δs_g has no effect on the motion.  It depends
+// on the estimates, so it is only kept over an update if the bias and scale
+// columns of Φ stay at one linearisation point.
+TEST(ImuPropagatorTest, FixedBiasAndScalePointKeepsTheirUnobservableDirection) {
+  ImuData imu;
+  imu.gyro = Eigen::Vector3d(0.3, -0.5, 0.9);
+  imu.accel = Eigen::Vector3d(0.8, -0.6, 9.5);
+  const Eigen::Vector3d b0(0.01, -0.02, 0.005);
+  const Eigen::Vector3d s0(0.002, 0.001, -0.003);
+  Eigen::Matrix<double, ERR_DIM, 3> N = Eigen::Matrix<double, ERR_DIM, 3>::Zero();
+  N.block<3, 3>(9, 0) =
+      (imu.gyro - b0).cwiseQuotient(Eigen::Vector3d::Ones() + s0).asDiagonal().toDenseMatrix();
+  N.block<3, 3>(15, 0) = Eigen::Matrix3d::Identity();
+
+  const auto drift = [&](bool fixed_point) {
+    ImuPropagator prop(defaultNoise());
+    ImuState x = movingStep().x0;
+    x.b_g = b0;
+    x.s_g = s0;
+    constexpr double dt = 0.005;
+    ImuMat Phi = ImuMat::Identity();
+    for (int k = 1; k <= 200; ++k) {
+      if (k == 101) {  // an update moves both estimates
+        x.b_g += Eigen::Vector3d(0.004, 0.003, -0.005);
+        x.s_g += Eigen::Vector3d(-0.001, 0.002, 0.002);
+      }
+      imu.timestamp = k * dt;
+      const ImuPropagator::Transition tr =
+          fixed_point ? prop.propagate(x, imu, dt, b0, s0) : prop.propagate(x, imu, dt);
+      Phi = tr.Phi * Phi;
+    }
+    return (Phi * N - N).cwiseAbs().maxCoeff();
+  };
+  EXPECT_LT(drift(true), 1e-12);
+  EXPECT_GT(drift(false), 1e-3);
+}

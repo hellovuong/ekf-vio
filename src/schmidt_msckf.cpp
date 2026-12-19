@@ -47,6 +47,8 @@ SchmidtMsckf::SchmidtMsckf(StereoCamera cam, const Params& params)
 void SchmidtMsckf::initialize(const ImuState& x0, const ImuMat& P0) {
   imu_ = x0;
   imu_fej_ = x0;
+  b_g_first_ = x0.b_g;
+  s_g_first_ = x0.s_g;
   P_ = P0;
   clones_.clear();
   tracks_.clear();
@@ -68,7 +70,7 @@ Eigen::Index SchmidtMsckf::landmarkCol(int j) const {
 // which are static.
 // ---------------------------------------------------------------------------
 void SchmidtMsckf::predict(const ImuData& imu, double dt) {
-  ImuPropagator::Transition tr = propagator_.propagate(imu_, imu, dt);
+  ImuPropagator::Transition tr = propagator_.propagate(imu_, imu, dt, b_g_first_, s_g_first_);
   ImuPropagator::applyFirstEstimates(tr.Phi, imu_fej_, imu_, dt);
   imu_fej_ = imu_;
   const Eigen::Index n = dim();

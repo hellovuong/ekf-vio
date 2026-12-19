@@ -198,6 +198,9 @@ class SchmidtMsckf {
 
   ImuState imu_;
   ImuState imu_fej_;  // IMU state as last predicted, before any update
+  // Initial gyro bias and scale, the fixed linearisation point of their columns in Φ
+  Eigen::Vector3d b_g_first_ = Eigen::Vector3d::Zero();
+  Eigen::Vector3d s_g_first_ = Eigen::Vector3d::Zero();
   std::deque<Clone> clones_;
   Eigen::MatrixXd P_;
   std::unordered_map<int, Track> tracks_;

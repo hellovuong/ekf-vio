@@ -53,7 +53,15 @@ class ImuPropagator {
   // Integrate the nominal state over dt [s] using the reading `imu` (taken at
   // the end of the interval) and the buffered previous reading.  Biases and
   // scale are held constant.  Returns Φ and Q_d for the step.
-  Transition propagate(ImuState& x, const ImuData& imu, double dt);
+  Transition propagate(ImuState& x, const ImuData& imu, double dt) {
+    return propagate(x, imu, dt, x.b_g, x.s_g);
+  }
+  // The same with the gyro bias and scale columns of Φ evaluated at (b_lin, s_lin).
+  // At a constant rate, δb_g = diag((ω_meas − b_g) / (1 + s_g)) δs_g is unobservable.
+  // Bias and scale have the identity in Φ, so this direction must not change between
+  // steps: b_lin and s_lin must stay the same for the whole run.
+  Transition propagate(ImuState& x, const ImuData& imu, double dt, const Eigen::Vector3d& b_lin,
+                       const Eigen::Vector3d& s_lin);
 
   // First-estimates form of the θ column of Φ for a step x0 → x1:
   //   Φ_θθ = R1ᵀ R0
@@ -69,10 +77,12 @@ class ImuPropagator {
   // Forget the buffered previous reading (next step uses zero-order hold).
   void reset() { has_prev_imu_ = false; }
 
-  // Continuous-time error-state Jacobian F (18×18) at rotation R, for the
-  // corrected readings omega_c = (1 + s_g) ∘ (ω_meas − b_g) and a_c = a_meas − b_a.
+  // Continuous-time error-state Jacobian F (18×18) at rotation R, for the corrected
+  // readings omega_c = (1 + s_g) ∘ (ω_meas − b_g) and a_c = a_meas − b_a.  omega_lin =
+  // ω_meas − b_lin and s_lin are used in the gyro bias and scale columns.
   static ImuMat computeF(const Eigen::Vector3d& omega_c, const Eigen::Vector3d& a_c,
-                         const Eigen::Matrix3d& R, const Eigen::Vector3d& s_g);
+                         const Eigen::Matrix3d& R, const Eigen::Vector3d& omega_lin,
+                         const Eigen::Vector3d& s_lin);
 
   // GQGᵀ — constant because every G block is ±I or ±R and R Rᵀ = I.
   [[nodiscard]] const ImuMat& gqgt() const { return gqgt_; }
