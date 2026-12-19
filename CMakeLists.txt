@@ -50,8 +50,10 @@ endif()
 function(ekf_vio_target_defaults target)
   target_compile_options(${target} PRIVATE ${EKF_VIO_WARN_FLAGS})
   if(EKF_VIO_CLANG_TIDY)
-    set_target_properties(${target} PROPERTIES
-        CXX_CLANG_TIDY "${CLANG_TIDY_EXE};--warnings-as-errors=*;${ARGN}")
+    # Build the command as a list: an empty ARGN must not leave a trailing ""
+    # argument, which clang-tidy would treat as an input file.
+    set(tidy_cmd "${CLANG_TIDY_EXE}" "--warnings-as-errors=*" ${ARGN})
+    set_target_properties(${target} PROPERTIES CXX_CLANG_TIDY "${tidy_cmd}")
   endif()
 endfunction()
 
