@@ -44,6 +44,7 @@ imu:
   noise_accel: 2.8e-3       # m/s²/√Hz
   gyro_walk:   2.2e-5       # rad/s²/√Hz
   accel_walk:  8.6e-4       # m/s³/√Hz
+  gyro_scale_walk: 1.0e-5   # 1/s/√Hz, scale drift (temperature); see ekf_vio_math.md 5.1
   frequency:   200.0        # Hz
 
 # ── Estimator (Schmidt-MSCKF) ─────────────────────────────────

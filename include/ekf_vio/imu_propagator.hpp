@@ -28,8 +28,8 @@ namespace ekf_vio {
 //
 //  Error-state order: [δp, δv, δθ, δb_g, δb_a, δs_g], with R_true = R̂ Exp(δθ).
 //
-//  Gyro model:  ω = (1 + s_g) ∘ (ω_meas − b_g).  The scale s_g is constant: it
-//  has no process noise.
+//  Gyro model:  ω = (1 + s_g) ∘ (ω_meas − b_g).  The scale s_g is a
+//  random walk, like the biases.
 //
 //  Reference: maplab imu_integrator (imu-integrator-inl.h)
 // ===========================================================================
@@ -40,6 +40,7 @@ class ImuPropagator {
     double sigma_accel = 2.0000e-3;       // m/s²/√Hz
     double sigma_gyro_bias = 1.9393e-5;   // rad/s²/√Hz
     double sigma_accel_bias = 3.0000e-5;  // m/s³/√Hz
+    double sigma_gyro_scale = 0.0;        // 1/s/√Hz; 0 = constant scale
   };
 
   struct Transition {

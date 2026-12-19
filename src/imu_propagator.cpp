@@ -47,7 +47,7 @@ ImuPropagator::ImuPropagator(const NoiseParams& noise) {
   //  [6:9,  6:9]   -I  * σ_g        σ_g² * I
   //  [9:12, 9:12]   I  * σ_gb       σ_gb² * I
   //  [12:15,12:15]  I  * σ_ab       σ_ab² * I
-  //  [15:18,15:18]  0  (constant gyro scale)
+  //  [15:18,15:18]  I  * σ_gs       σ_gs² * I
   // The gyro noise enters θ as (1 + s_g) σ_g; the factor (< 1 %) is left out.
   gqgt_.setZero();
   gqgt_.block<3, 3>(3, 3) = Eigen::Matrix3d::Identity() * (noise.sigma_accel * noise.sigma_accel);
@@ -56,6 +56,8 @@ ImuPropagator::ImuPropagator(const NoiseParams& noise) {
       Eigen::Matrix3d::Identity() * (noise.sigma_gyro_bias * noise.sigma_gyro_bias);
   gqgt_.block<3, 3>(12, 12) =
       Eigen::Matrix3d::Identity() * (noise.sigma_accel_bias * noise.sigma_accel_bias);
+  gqgt_.block<3, 3>(15, 15) =
+      Eigen::Matrix3d::Identity() * (noise.sigma_gyro_scale * noise.sigma_gyro_scale);
 }
 
 // ---------------------------------------------------------------------------

@@ -8,7 +8,7 @@ The filter fuses two sensors running at different rates:
 
 | Sensor | Rate | Role |
 |--------|------|------|
-| IMU (gyro + accel) | ~200 Hz | **Predict** — propagates pose, velocity; biases and gyro scale are constant |
+| IMU (gyro + accel) | ~200 Hz | **Predict** — propagates pose, velocity; biases and gyro scale keep their value |
 | Stereo camera | ~20–30 Hz | **Update** — corrects state via reprojection residuals |
 
 The architecture is a **tightly-coupled Error-State EKF** (ES-EKF):
@@ -61,7 +61,7 @@ Indexed in the same order as δx above.
 ## 2. IMU Measurement Model
 
 Raw IMU readings contain sensor noise and slowly-varying biases. The gyroscope also has
-a small constant scale error per axis:
+a small scale error per axis:
 
 ```
 ω_meas = ω_true / (1 + s_g) + b_g + n_g   (gyroscope, per axis)
@@ -77,7 +77,8 @@ a_c = a_meas − b_a                   (corrected specific force)
 
 **Gyro scale.** An unmodelled scale error `s` gives a yaw error of `s` times the net rotation:
 0.14 % is 0.5° per turn. Random-walk noise cannot describe that, since it grows with √t. `s_g`
-starts at zero with a σ of 0.5 % (`initial_covariance.gyro_scale`) and has no process noise. While
+starts at zero with a σ of 0.5 % (`initial_covariance.gyro_scale`) and is a random walk, `ṡ_g = n_gs`, because the real scale drifts
+slowly, mainly with temperature. While
 the rate is constant, scale and bias have the same effect, so `s_g` is only observable when the
 rate changes. Section 5.1 has the results.
 
@@ -89,6 +90,7 @@ rate changes. Section 5.1 has the results.
 | Accel noise | σ_a | 2.0×10⁻³ | m/s²/√Hz |
 | Gyro bias walk | σ_bg | 1.9×10⁻⁵ | rad/s²/√Hz |
 | Accel bias walk | σ_ba | 3.0×10⁻³ | m/s³/√Hz |
+| Gyro scale walk | σ_gs | 1.0×10⁻⁵ | 1/s/√Hz |
 
 ---
 
@@ -287,7 +289,7 @@ Linearising the kinematics around the nominal trajectory gives the error-state O
 δẋ = F(x) · δx + G · n
 ```
 
-where `n = [n_a, n_g, n_bg, n_ba]ᵀ` is the stacked noise vector.
+where `n = [n_a, n_g, n_bg, n_ba, n_gs]ᵀ` is the stacked noise vector.
 
 **F matrix** (only non-zero 3×3 blocks shown):
 
@@ -321,14 +323,16 @@ R evolves through the interval.
 The unobservable directions (section 10.7) have zero `s_g` rows, and the first-estimates form of Φ
 only replaces the θ column, so both are unchanged.
 
-**Simulator, NEES averaged over time** (position and orientation expect 3, yaw expects 1):
+**Simulator, NEES averaged over time** (position and orientation expect 3, yaw expects 1; the
+simulated scale is constant):
 
-| Case | position | orientation | yaw | `s_g` NEES (z, at the end, expect 1) |
-|---|---|---|---|---|
-| 50 × 300 s, no scale error, initial estimate off by 0.5 % (1σ) | 2.95 | 2.96 | 0.91 | 1.17 |
-| 50 × 300 s, 0.14 % on z | 2.98 | 2.90 | 0.86 | 1.21 |
-| 20 × 100 s, 0.14 % on z, yaw rate changes sign: without `s_g` | 4.53 | 5.28 | 1.79 | – |
-| the same, with `s_g` | 3.15 | 3.05 | 1.00 | 1.24 |
+| Case | σ_gs | position | orientation | yaw | `s_g` NEES (z, at the end, expect 1) |
+|---|---|---|---|---|---|
+| 50 × 300 s, no scale error, initial estimate off by 0.5 % (1σ) | 0 | 2.95 | 2.96 | 0.91 | 1.17 |
+| 50 × 300 s, 0.14 % on z | 0 | 2.98 | 2.90 | 0.86 | 1.21 |
+| 50 × 300 s, 0.14 % on z | 1×10⁻⁵ | 2.95 | 2.93 | 0.90 | 1.10 |
+| 20 × 100 s, 0.14 % on z, yaw rate changes sign: without `s_g` | – | 4.53 | 5.28 | 1.79 | – |
+| the same, with `s_g` | 1×10⁻⁵ | 3.08 | 3.06 | 1.02 | 0.94 |
 
 **TUM-VI**, mean over 6 start frames. Yaw NEES is the median over time (a consistent filter has
 about 0.45), against a mocap orientation smoothed with the gyro:
@@ -336,18 +340,33 @@ about 0.45), against a mocap orientation smoothed with the gyro:
 | Room | `s_g` | ATE [m] | RPE [m] | RPE [°] | yaw NEES | yaw outside 3σ | position NEES |
 |---|---|---|---|---|---|---|---|
 | room1 | without | 0.150 | 0.0145 | 0.424 | 7.1 | 34 % | 100 |
-| room1 | with | 0.142 | 0.0143 | 0.420 | 4.5 | 13 % | 93 |
+| room1 | with | 0.142 | 0.0143 | 0.420 | 4.6 | 13 % | 92 |
 | room2 | without | 0.136 | 0.0152 | 0.651 | 1.3 | 13 % | 91 |
-| room2 | with | 0.137 | 0.0152 | 0.650 | 2.0 | 5 % | 93 |
+| room2 | with | 0.136 | 0.0152 | 0.649 | 2.0 | 5 % | 93 |
 | room3 | without | 0.100 | 0.0147 | 0.717 | 5.7 | 38 % | 10 |
-| room3 | with | 0.064 | 0.0130 | 0.710 | 2.3 | 13 % | 8 |
+| room3 | with | 0.064 | 0.0130 | 0.711 | 2.3 | 13 % | 8 |
 
-The z estimate ends at 0.8–0.9, 1.0–1.3 and 1.4–1.5 × 10⁻³ in rooms 1, 2 and 3. A fit of the raw
+The z estimate ends at 0.8–0.9, 1.0–1.2 and 1.3–1.4 × 10⁻³ in rooms 1, 2 and 3. A fit of the raw
 gyro to the mocap gives 1.37 ± 0.30, 1.43 ± 0.72 and 1.39 ± 0.42 × 10⁻³.
 
-**Limits.** On real data `s_g` is overconfident too. In room3 it moves from 2.8 to 1.5 × 10⁻³ during
-the run, with a final σ of 0.11 × 10⁻³. It probably absorbs other errors that the filter does not
-model. Yaw and position remain overconfident, and room2 does not improve clearly.
+**Random walk.** `σ_gs` (`imu.gyro_scale_walk`) lets the scale drift with temperature and keeps its
+σ from shrinking without limit. The value was chosen on the same TUM-VI rooms (ATE [m] / yaw NEES /
+final z estimate [10⁻³]):
+
+| σ_gs [1/s/√Hz] | start frames | room1 | room2 | room3 |
+|---|---|---|---|---|
+| 0 | 1 | 0.1397 / 5.8 / 0.79 | 0.1294 / 1.6 / 1.08 | 0.0614 / 3.4 / 1.49 |
+| 1×10⁻⁵ | 1 | 0.1390 / 5.8 / 0.81 | 0.1286 / 1.6 / 1.00 | 0.0610 / 3.5 / 1.41 |
+| 3×10⁻⁵ | 1 | 0.1386 / 6.1 / 0.86 | 0.1271 / 1.9 / 0.69 | 0.0614 / 4.4 / 0.75 |
+| 0 | 6 | 0.1422 / 4.5 / 0.83 | 0.1369 / 2.0 / 1.12 | 0.0642 / 2.3 / 1.46 |
+| 1×10⁻⁵ | 6 | 0.1416 / 4.6 / 0.85 | 0.1365 / 2.0 / 1.04 | 0.0638 / 2.3 / 1.37 |
+
+With 3×10⁻⁵ yaw NEES rises in every room and the final scale leaves the mocap value in rooms 2 and
+3, so 1×10⁻⁵ is used. Its effect is small.
+
+**Limits.** On real data `s_g` stays overconfident, also with the random walk. In room3 it moves from
+2.8 to 1.4 × 10⁻³ during the run, about 8 times its σ. It probably absorbs other errors that the
+filter does not model. Yaw and position remain overconfident, and room2 does not improve clearly.
 
 ---
 
@@ -356,12 +375,12 @@ model. Yaw and position remain overconfident, and room2 does not improve clearly
 The noise input matrix G maps raw sensor noises into error-state space:
 
 ```
-G =  [ 0    0    0    0  ]   rows 0:3   (position — not directly excited)
-     [-R    0    0    0  ]   rows 3:6   (velocity ← accel noise)
-     [ 0   -I    0    0  ]   rows 6:9   (rotation ← gyro noise)
-     [ 0    0    I    0  ]   rows 9:12  (gyro bias ← bias walk)
-     [ 0    0    0    I  ]   rows 12:15 (accel bias ← bias walk)
-     [ 0    0    0    0  ]   rows 15:18 (gyro scale — constant)
+G =  [ 0    0    0    0    0  ]   rows 0:3   (position — not directly excited)
+     [-R    0    0    0    0  ]   rows 3:6   (velocity ← accel noise)
+     [ 0   -I    0    0    0  ]   rows 6:9   (rotation ← gyro noise)
+     [ 0    0    I    0    0  ]   rows 9:12  (gyro bias ← bias walk)
+     [ 0    0    0    I    0  ]   rows 12:15 (accel bias ← bias walk)
+     [ 0    0    0    0    I  ]   rows 15:18 (gyro scale ← scale walk)
 ```
 
 The gyro noise strictly enters as `−diag(1 + s_g)`. That factor is below 1 % and is left out.
@@ -369,7 +388,7 @@ The gyro noise strictly enters as `−diag(1 + s_g)`. That factor is below 1 % a
 **Continuous process noise covariance Q_c:**
 
 ```
-Q_c = diag(σ_a²·I₃, σ_g²·I₃, σ_bg²·I₃, σ_ba²·I₃)    (12×12)
+Q_c = diag(σ_a²·I₃, σ_g²·I₃, σ_bg²·I₃, σ_ba²·I₃, σ_gs²·I₃)    (15×15)
 ```
 
 **Key insight — GQ_cGᵀ is rotation-invariant:**
@@ -379,7 +398,7 @@ Since `R · σ²I · Rᵀ = σ²·R·Rᵀ = σ²·I`, rotation cancels out.
 Therefore **GQ_cGᵀ is a constant matrix** — computed once in the constructor:
 
 ```
-GQGᵀ = diag(0,  σ_a²·I₃,  σ_g²·I₃,  σ_bg²·I₃,  σ_ba²·I₃,  0)    (18×18)
+GQGᵀ = diag(0,  σ_a²·I₃,  σ_g²·I₃,  σ_bg²·I₃,  σ_ba²·I₃,  σ_gs²·I₃)    (18×18)
          p     v           θ          b_g          b_a      s_g
 ```
 

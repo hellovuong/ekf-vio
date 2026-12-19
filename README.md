@@ -135,7 +135,7 @@ The filter maintains a **19-dimensional nominal state** and a
 | Orientation | `q` | 4 | Quaternion, world←body |
 | Gyro bias | `b_g` | 3 | Body frame |
 | Accel bias | `b_a` | 3 | Body frame |
-| Gyro scale correction | `s_g` | 3 | Per axis, constant |
+| Gyro scale correction | `s_g` | 3 | Per axis |
 
 The **error state** δx ∈ ℝ¹⁸ uses a rotation-vector for orientation error
 (SO(3) parameterisation via Sophus), shrinking the quaternion's 4 DOF down to 3.
@@ -160,7 +160,7 @@ Continuous-time kinematics (nominal state):
 v̇ = R_wb · a_c + g        (specific force rotated to world + gravity)
 Ṙ = R_wb · [ω_c]×         (rotation ODE on SO(3))
 ḃ_g = 0,  ḃ_a = 0         (random-walk biases, driven by noise only)
-ṡ_g = 0                   (constant gyro scale)
+ṡ_g = 0                   (random-walk gyro scale, driven by noise only)
 ```
 
 **4th-order Runge-Kutta** integrates the nominal state (p, v, R), the

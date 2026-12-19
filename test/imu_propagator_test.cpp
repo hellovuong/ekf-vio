@@ -28,7 +28,8 @@ ImuPropagator::NoiseParams defaultNoise() {
   return {.sigma_gyro = 1.7e-4,
           .sigma_accel = 2.0e-3,
           .sigma_gyro_bias = 1.9e-5,
-          .sigma_accel_bias = 3.0e-5};
+          .sigma_accel_bias = 3.0e-5,
+          .sigma_gyro_scale = 1.0e-5};
 }
 
 // x ⊞ δx with the filter's convention (R ← R Exp(δθ))
@@ -231,6 +232,9 @@ TEST(ImuPropagatorTest, ProcessNoiseIsSymmetricPsdAndFirstOrderCorrect) {
   EXPECT_GE(es.eigenvalues().minCoeff(), -1e-20);
   const ImuMat first_order = prop.gqgt() * dt;
   EXPECT_LT((tr.Q_d - first_order).cwiseAbs().maxCoeff(), 1e-3 * first_order.cwiseAbs().maxCoeff());
+  // Too small for the check above: the random walk of the gyro scale
+  for (int i = 15; i < ERR_DIM; ++i)
+    EXPECT_NEAR(tr.Q_d(i, i), 1.0e-5 * 1.0e-5 * dt, 1e-3 * 1.0e-10 * dt);
 }
 
 // ==========================================================================
