@@ -16,15 +16,13 @@ void StereoRectifier::init(const CameraConfig& ccfg) {
   const auto& c0 = ccfg.cam0;
   const auto& c1 = ccfg.cam1;
 
-  const cv::Mat K0 =
-      (cv::Mat_<double>(3, 3) << c0.fx, 0.0, c0.cx, 0.0, c0.fy, c0.cy, 0.0, 0.0, 1.0);
-  const cv::Mat D0 = (cv::Mat_<double>(4, 1) << c0.distortion[0], c0.distortion[1],
-                      c0.distortion[2], c0.distortion[3]);
+  const cv::Mat K0 = cv::Mat(cv::Matx33d(c0.fx, 0.0, c0.cx, 0.0, c0.fy, c0.cy, 0.0, 0.0, 1.0));
+  const cv::Mat D0 =
+      cv::Mat(cv::Vec4d(c0.distortion[0], c0.distortion[1], c0.distortion[2], c0.distortion[3]));
 
-  const cv::Mat K1 =
-      (cv::Mat_<double>(3, 3) << c1.fx, 0.0, c1.cx, 0.0, c1.fy, c1.cy, 0.0, 0.0, 1.0);
-  const cv::Mat D1 = (cv::Mat_<double>(4, 1) << c1.distortion[0], c1.distortion[1],
-                      c1.distortion[2], c1.distortion[3]);
+  const cv::Mat K1 = cv::Mat(cv::Matx33d(c1.fx, 0.0, c1.cx, 0.0, c1.fy, c1.cy, 0.0, 0.0, 1.0));
+  const cv::Mat D1 =
+      cv::Mat(cv::Vec4d(c1.distortion[0], c1.distortion[1], c1.distortion[2], c1.distortion[3]));
 
   // T_{cam1<-cam0} = inv(T_BS1) * T_BS0
   Eigen::Matrix4d T_rel = ccfg.T_BS1.inverse() * ccfg.T_BS0;

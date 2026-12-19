@@ -39,9 +39,6 @@ IncludeCategories:
     Priority: 3
   - Regex: '^<opencv2/'
     Priority: 4
-  # ROS headers
-  - Regex: '^<(rclcpp|sensor_msgs|nav_msgs|geometry_msgs|tf2_ros|cv_bridge|message_filters)/'
-    Priority: 5
   # System / STL headers
   - Regex: '^<'
     Priority: 6

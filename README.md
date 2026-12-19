@@ -19,12 +19,11 @@
 - [File Layout](#file-layout)
 - [Dependencies](#dependencies)
 - [Building](#building)
-  - [ROS 2 Workspace](#ros-2-workspace-full-build)
+  - [Native (macOS / Linux) with Conan](#native-macos--linux-with-conan)
   - [Docker](#docker)
 - [Running](#running)
-  - [ROS 2 Node](#ros-2-node-have-not-tested)
-  - [Standalone EuRoC Runner](#standalone-euroc-runner-tested-with-v1_01_easy)
-  - [Rerun Visualization](#rerun-visualization-requires--dwith_rerunon)
+  - [EuRoC Runner](#euroc-runner-tested-with-v1_01_easy)
+  - [Rerun Visualization](#rerun-visualization)
   - [Process Monitor](#process-monitor)
   - [Evaluation](#evaluation)
 - [Testing](#testing)
@@ -44,7 +43,9 @@
 A filter-based visual-inertial odometry system for a **stereo camera + 6-DOF IMU** rig,
 built on a single estimator: a **Schmidt-MSCKF** (multi-state constraint Kalman filter
 over a sliding window of cloned IMU poses; Schmidt landmarks follow in a later phase),
-written in modern C++20 with Eigen, Sophus, spdlog, and ROS 2.
+written in modern C++20 with Eigen, Sophus, OpenCV and spdlog, with
+[Rerun](https://rerun.io) for visualization. It has no ROS dependency and
+builds natively on macOS and Linux; Conan manages the C++ dependencies.
 
 Includes a standalone **keyframe-based stereo VO** pipeline and offline
 evaluation tools for the [EuRoC MAV dataset](https://projects.asl.ethz.ch/datasets/doku.php?id=kmavvisualinertialdatasets).
@@ -234,8 +235,7 @@ ekf-vio/
 │   ├── stereo_rectifier.cpp   # OpenCV stereo rectification
 │   └── euroc_reader.cpp       # CSV parsing + timeline merge
 ├── app/
-│   ├── vio_node.cpp           # ROS 2 VIO node
-│   ├── euroc_main.cpp         # Standalone EuRoC runner (MSCKF VIO; Rerun optional)
+│   ├── euroc_main.cpp         # EuRoC runner (MSCKF VIO, Rerun visualization)
 │   └── euroc_vo_main.cpp      # Standalone EuRoC runner (VO-only)
 ├── test/
 │   ├── imu_propagator_test.cpp
@@ -247,8 +247,7 @@ ekf-vio/
 │       └── baselines.json     # RPE regression thresholds per sequence
 ├── config/
 │   └── euroc.yaml             # Parameters for EuRoC dataset
-├── launch/
-│   └── vio.launch.py          # ROS 2 launch file
+├── conan/profiles/           # Conan profiles: macos (Apple clang), linux (GCC)
 ├── scripts/
 │   ├── evaluate_euroc.py      # ATE/RPE evaluation + trajectory plots
 │   ├── check_regression.py    # RPE regression gate (used by CI)
@@ -258,9 +257,10 @@ ekf-vio/
 ├── docs/
 │   ├── ekf_vio_math.md        # Complete mathematical reference
 │   └── results/               # RPE/ATE plots and trajectory CSVs
-├── Dockerfile                 # Multi-stage: deps → build → release → test → dev
+├── Dockerfile                 # Multi-stage: deps → build → release → test → viz → dev
 ├── CMakeLists.txt
-├── package.xml
+├── conanfile.py               # Conan 2 dependencies + dev environment
+├── requirements-dev.txt       # Python tools: conan, rerun viewer, eval scripts
 └── LICENSE                    # BSD 3-Clause
 ```
 
@@ -275,53 +275,72 @@ ekf-vio/
 | Sophus | — | SO(3)/SE(3) Lie group operations |
 | spdlog | — | Structured logging (info, debug, warn) |
 | yaml-cpp | — | Configuration file parsing |
-| ROS 2 Jazzy | — | `rclcpp`, `sensor_msgs`, `cv_bridge`, `tf2_ros`, etc. |
-| Rerun C++ SDK | 0.19.0 (optional) | Live trajectory + feature visualization (`-DWITH_RERUN=ON`, fetched automatically via CMake FetchContent) |
+| Apache Arrow | 26 | Required by the Rerun SDK |
+| Rerun C++ SDK | 0.47.0 | Visualization (on by default). Fetched by CMake `FetchContent`, because ConanCenter has no Rerun package |
+| GoogleTest | 1.18 | Unit tests |
+
+All C++ libraries come from [Conan 2](https://conan.io) (`conanfile.py`), and so
+does CMake itself. You only need a C++20 compiler and Python 3.10+.
 
 ---
 
 ## Building
 
-### ROS 2 Workspace (full build)
+### Native (macOS / Linux) with Conan
+
+Prerequisites: a C++20 compiler (Xcode Command Line Tools on macOS,
+`build-essential` on Linux) and Python 3.10 or newer.
 
 ```bash
-# 1. Place in your ROS 2 workspace
-cd ~/ros2_ws/src
-git clone https://github.com/hellovuong/ekf-vio.git
+git clone https://github.com/hellovuong/ekf-vio.git && cd ekf-vio
 
-# 2. Install dependencies
-sudo apt install \
-  ros-jazzy-cv-bridge ros-jazzy-message-filters ros-jazzy-tf2-ros \
-  libeigen3-dev libopencv-dev libspdlog-dev libyaml-cpp-dev
+# 1. Python tooling: Conan, the Rerun viewer, evaluation scripts
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements-dev.txt
 
-# 3. Install Sophus (header-only, not in Ubuntu apt repos)
-git clone --depth 1 --branch 1.22.10 https://github.com/strasdat/Sophus.git /tmp/sophus
-cmake -S /tmp/sophus -B /tmp/sophus/build -DBUILD_TESTS=OFF -DBUILD_EXAMPLES=OFF
-sudo cmake --build /tmp/sophus/build --target install
+# 2. C++ dependencies (first run builds OpenCV/Arrow from source, ~15 min)
+conan install . -pr:a conan/profiles/macos --build=missing   # Linux: conan/profiles/linux
 
-# 4. Build
-cd ~/ros2_ws
-colcon build --packages-select ekf_vio --cmake-args -DCMAKE_BUILD_TYPE=Release
-source install/setup.bash
+# 3. Development environment: puts Conan's CMake on PATH
+source build/Release/generators/conanbuild.sh
 
-# Optional: build with Rerun visualization support (downloads SDK automatically)
-colcon build --packages-select ekf_vio \
-  --cmake-args -DCMAKE_BUILD_TYPE=Release -DWITH_RERUN=ON
+# 4. Build and test
+cmake --preset conan-release
+cmake --build --preset conan-release -j
+ctest --preset conan-release --output-on-failure
 ```
+
+Binaries land in `build/Release/` (`euroc_runner`, `euroc_vo_runner`, tests).
+
+Options (pass to `conan install` as `-o "&:<option>=<value>"`):
+
+| Option | Default | Effect |
+|---|---|---|
+| `with_rerun` | `True` | Build `euroc_runner` with Rerun. `False` gives a headless build with no Arrow/Rerun |
+| `with_tests` | `True` | Build the GTest suite and `sim_nees` |
+| `coverage` | `False` | gcov instrumentation |
+
+For a Debug build of the project, with dependencies still in Release, add
+`-s "&:build_type=Debug"` and use the `conan-debug` presets.
+
+> **macOS note:** the `macos` profile pins Apple clang (`/usr/bin/clang`). A
+> Homebrew LLVM earlier on `PATH` would otherwise be auto-detected; it mixes
+> libc++ headers and gets no prebuilt ConanCenter binaries.
 
 ### Docker
 
-The Dockerfile is multi-stage (`deps` → `build` → `release` → `test` → `dev`):
+The Dockerfile (Ubuntu 24.04 + Conan) is multi-stage (`deps` → `build` → `release` → `test` → `viz` → `dev`):
 
 | Target | Build type | Use case |
 |--------|-----------|----------|
 | `build` | Debug + coverage | Unit-test CI |
 | `release` | Release, no coverage | Regression / benchmarks |
 | `test` | Debug + coverage | Runs GTest suite + lcov |
-| `dev` | — | Local development (nvim, rosdep) |
+| `viz` | Release + Rerun | Linux build with visualization |
+| `dev` | — | Local development (nvim) |
 
 ```bash
-# Local development (default target — includes nvim, rosdep, etc.)
+# Local development (default target — includes nvim, etc.)
 docker build -t ekf-vio-dev .
 docker run -it --rm -v $(pwd):/workspace/src/ekf-vio ekf-vio-dev
 
@@ -336,45 +355,45 @@ docker build --target release -t ekf-vio:release .
 
 ## Running
 
-### ROS 2 Node (Have not tested)
+### EuRoC Runner (Tested with V1_01_easy)
 
 ```bash
-# Terminal 1 — launch VIO
-ros2 launch ekf_vio vio.launch.py config:=src/ekf_vio/config/euroc.yaml
-
-# Terminal 2 — play bag
-ros2 bag play MH_01_easy.bag
-
-# Terminal 3 — visualise
-rviz2
-# Add: TF, Odometry (/vio/odometry), Image (/camera/left/image_raw)
-```
-
-### Standalone EuRoC Runner (Tested with V1_01_easy)
-
-```bash
-# EKF-VIO (IMU + stereo)
-./install/lib/ekf_vio/euroc_runner /path/to/MH_01_easy config/euroc.yaml
+# MSCKF VIO (IMU + stereo), headless
+./build/Release/euroc_runner /path/to/MH_01_easy config/euroc.yaml
 
 # VO-only (stereo, no IMU)
-./install/lib/ekf_vio/euroc_vo_runner /path/to/MH_01_easy config/euroc.yaml
+./build/Release/euroc_vo_runner /path/to/MH_01_easy config/euroc.yaml
 ```
 
 Both runners output `euroc_traj.csv` for evaluation.
 
-### Rerun Visualization (requires `-DWITH_RERUN=ON`)
+### Rerun Visualization
+
+Rerun is the project's visualizer and is built in by default. The runner stays
+headless unless you pass one of these flags:
 
 ```bash
-# Stream live to Rerun desktop app (Linux, same machine)
-./install/lib/ekf_vio/euroc_runner /path/to/V1_01_easy config/euroc.yaml \
-  --connect 127.0.0.1:9876
+# Open a viewer and stream to it live
+./build/Release/euroc_runner /path/to/V1_01_easy config/euroc.yaml --spawn
 
-# Save to file for replay anywhere (cross-platform)
-./install/lib/ekf_vio/euroc_runner /path/to/V1_01_easy config/euroc.yaml \
+# Stream to a viewer that is already running (e.g. `rerun` on another terminal/host)
+./build/Release/euroc_runner /path/to/V1_01_easy config/euroc.yaml \
+  --connect rerun+http://127.0.0.1:9876/proxy
+
+# Save a recording, open it later with `rerun ekf_vio.rrd`
+./build/Release/euroc_runner /path/to/V1_01_easy config/euroc.yaml \
   --save-rerun-file ekf_vio.rrd
 ```
 
-Logged channels: GT trajectory (green), EKF trajectory (red), body position (blue), left camera image, 2D feature tracks, 3D landmarks in world frame.
+Add `--debug` to also log per-frame tracked features (`debug/left_track`) and
+stereo matches (`debug/stereo_right`).
+
+Logged entities: EKF trajectory (red), GT trajectory (green), camera pose +
+pinhole with the rectified left image, and 3D landmarks in the world frame.
+
+The viewer version must match the SDK (0.47.0). `requirements-dev.txt` installs
+the matching `rerun` into `.venv`. `--spawn` runs the first `rerun` on `PATH`,
+so activate the venv first if another `rerun` is installed (e.g. via cargo).
 
 ### Process Monitor
 
@@ -410,13 +429,11 @@ python3 scripts/compare_vo_vio.py vo_traj.csv vio_traj.csv gt_data.csv
 
 ## Testing
 
-Tests use Google Test via `ament_cmake_gtest`:
+Tests use GoogleTest (from Conan) and are registered with CTest:
 
 ```bash
-cd ~/ros2_ws
-colcon build --packages-select ekf_vio --cmake-args -DBUILD_TESTING=ON
-colcon test --packages-select ekf_vio --return-code-on-test-failure
-colcon test-result --verbose
+source build/Release/generators/conanbuild.sh
+ctest --preset conan-release --output-on-failure
 ```
 
 ---
@@ -466,9 +483,11 @@ find . -name '*.cpp' -o -name '*.hpp' | xargs clang-format -i
 ### Static Analysis
 
 ```bash
-# Run clang-tidy (requires compile_commands.json)
-colcon build --cmake-args -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-clang-tidy -p build/ekf_vio src/*.cpp
+# Run clang-tidy over the exported compile_commands.json
+clang-tidy -p build/Release src/*.cpp
+
+# Or run clang-tidy as part of the build (what CI does)
+cmake --preset conan-release -DEKF_VIO_CLANG_TIDY=ON
 ```
 
 ### CI
@@ -477,7 +496,8 @@ GitHub Actions runs on every push/PR to `main`:
 
 | Workflow | Trigger | What it does |
 |----------|---------|--------------|
-| `ci.yml` | push / PR | `docker build --target test` — builds (Debug + coverage) and runs GTest suite |
+| `ci.yml` | push / PR | `docker build --target test` — builds (Debug + coverage + clang-tidy) and runs GTest suite |
+| `ci.yml` | push / PR | **macos** — native Conan build with Rerun on Apple Silicon, runs ctest |
 | `ci.yml` | push / PR | **lint** — all pre-commit hooks |
 | `regression.yml` | push / PR / Monday 03:00 UTC / manual | `docker build --target release` — runs `euroc_runner` on EuRoC sequences, gates on RPE baselines |
 

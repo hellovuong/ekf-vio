@@ -38,7 +38,7 @@ void makeShiftedStereoPair(int w, int h, int disparity_px, cv::Mat& left, cv::Ma
 void makeShiftedStereoPairWithRowOffset(int w, int h, int disparity_px, int row_shift_px,
                                         cv::Mat& left, cv::Mat& right) {
   makeShiftedStereoPair(w, h, disparity_px, left, right);
-  const cv::Mat M = (cv::Mat_<double>(2, 3) << 1, 0, 0, 0, 1, static_cast<double>(row_shift_px));
+  const cv::Mat M = cv::Mat(cv::Matx23d(1, 0, 0, 0, 1, static_cast<double>(row_shift_px)));
   cv::warpAffine(right, right, M, right.size());
 }
 

@@ -2,15 +2,19 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 // ============================================================================
-//  Standalone EuRoC dataset runner for EKF-VIO
+//  EuRoC dataset runner for the Schmidt-MSCKF VIO
 //
-//  Usage:  ./euroc_runner <path_to_sequence> [config.yaml] [--connect [host:port]]
+//  Usage:  ./euroc_runner <path_to_sequence> [config.yaml] [--spawn] [--connect [url]]
 //  [--save-rerun-file [file.rrd]] [--debug]
 //
 //  Without Rerun flags: runs headless with per-stage timing.
-//  With --connect / --save-rerun-file: streams visualisation to Rerun (requires -DWITH_RERUN=ON).
-//  With --debug: sets logger to debug level; also logs per-frame track/stereo debug images to
-//  Rerun (debug/left_track, debug/stereo_right) when a Rerun flag is also given.
+//  --spawn            : start a Rerun viewer (`rerun` on PATH) and stream to it.
+//  --connect [url]    : stream to an already running viewer
+//                       (default rerun+http://127.0.0.1:9876/proxy).
+//  --save-rerun-file  : write a .rrd recording to open later with `rerun file.rrd`.
+//  --debug            : sets logger to debug level; also logs per-frame track/stereo debug images
+//                       to Rerun (debug/left_track, debug/stereo_right) when a Rerun flag is given.
+//  Rerun support is built by default; a -DWITH_RERUN=OFF build rejects the Rerun flags.
 // ============================================================================
 
 #include "ekf_vio/config.hpp"
@@ -58,15 +62,27 @@ struct RerunLogData {
 
 using namespace ekf_vio;
 
+namespace {
+// Name the calling thread (shown by vio_observer.py, top -H, debuggers).
+// macOS only supports naming the current thread and takes no thread handle.
+void set_thread_name(const char* name) {
+#ifdef __APPLE__
+  pthread_setname_np(name);
+#else
+  pthread_setname_np(pthread_self(), name);
+#endif
+}
+}  // namespace
+
 int main(int argc, char** argv) {
-  pthread_setname_np(pthread_self(), "vio_main");
+  set_thread_name("vio_main");
   init_logging(spdlog::level::info);
   auto log = get_logger();
 
   if (argc < 2) {
     log->error(
-        "Usage: {} <euroc_sequence_path> [config.yaml] [--connect [host:port]] [--save-rerun-file "
-        "[file.rrd]] [--debug]",
+        "Usage: {} <euroc_sequence_path> [config.yaml] [--spawn] [--connect [url]] "
+        "[--save-rerun-file [file.rrd]] [--debug]",
         argv[0]);
     return 1;
   }
@@ -75,15 +91,18 @@ int main(int argc, char** argv) {
   bool want_rerun = false;
   bool debug_mode = false;
   std::string rerun_mode = "connect";
-  std::string rerun_addr = "127.0.0.1:9876";
+  std::string rerun_url = "rerun+http://127.0.0.1:9876/proxy";
   std::string rerun_file = "ekf_vio.rrd";
 
   for (int i = 3; i < argc; ++i) {
     const std::string arg = argv[i];
-    if (arg == "--connect") {
+    if (arg == "--spawn") {
+      want_rerun = true;
+      rerun_mode = "spawn";
+    } else if (arg == "--connect") {
       want_rerun = true;
       rerun_mode = "connect";
-      if (i + 1 < argc && argv[i + 1][0] != '-') rerun_addr = argv[++i];
+      if (i + 1 < argc && argv[i + 1][0] != '-') rerun_url = argv[++i];
     } else if (arg == "--save-rerun-file") {
       want_rerun = true;
       rerun_mode = "save";
@@ -102,7 +121,7 @@ int main(int argc, char** argv) {
   if (want_rerun) {
     log->error(
         "Rerun visualisation requested but this binary was built without Rerun support.\n"
-        "Rebuild with:  colcon build --cmake-args -DWITH_RERUN=ON");
+        "Rebuild with:  conan install . -o with_rerun=True ... (or cmake -DWITH_RERUN=ON)");
     return 1;
   }
 #endif
@@ -175,9 +194,12 @@ int main(int argc, char** argv) {
     if (rerun_mode == "save") {
       err = rec.save(rerun_file);
       log->info("Rerun: saving to '{}'", rerun_file);
+    } else if (rerun_mode == "spawn") {
+      err = rec.spawn();
+      log->info("Rerun: spawning viewer (uses the 'rerun' executable on PATH)");
     } else {
-      err = rec.connect(rerun_addr);
-      log->info("Rerun: connecting to {} (start 'rerun' on the host first)", rerun_addr);
+      err = rec.connect_grpc(rerun_url);
+      log->info("Rerun: connecting to {} (start 'rerun' on the host first)", rerun_url);
     }
     if (err.is_err()) {
       log->error("Rerun init failed (code {}): {}", static_cast<int>(err.code), err.description);
@@ -201,8 +223,9 @@ int main(int argc, char** argv) {
   std::thread log_thread;
   if (want_rerun) {
     log_thread = std::thread([&]() {
-      pthread_setname_np(pthread_self(), "rerun_log");
+      set_thread_name("rerun_log");
       std::vector<rerun::Vec3D> est_traj;
+      std::vector<rerun::Vec3D> gt_traj;
 
       while (true) {
         RerunLogData data;
@@ -214,7 +237,7 @@ int main(int argc, char** argv) {
           log_queue.pop();
         }
 
-        rec.set_time_seconds("stable_time", data.timestamp);
+        rec.set_time_duration_secs("stable_time", data.timestamp);
 
         // Estimated trajectory (red line strip)
         est_traj.emplace_back(std::array<float, 3>{static_cast<float>(data.est_pos.x()),
@@ -224,9 +247,20 @@ int main(int argc, char** argv) {
                                             .with_colors({rerun::Color(220, 50, 50)})
                                             .with_radii({0.01f}));
 
+        // Ground-truth trajectory (green line strip), when the sequence has GT
+        if (data.has_gt) {
+          gt_traj.emplace_back(std::array<float, 3>{static_cast<float>(data.gt_pos.x()),
+                                                    static_cast<float>(data.gt_pos.y()),
+                                                    static_cast<float>(data.gt_pos.z())});
+          rec.log("world/gt_trajectory", rerun::LineStrips3D(gt_traj)
+                                             .with_colors({rerun::Color(50, 200, 50)})
+                                             .with_radii({0.01f}));
+        }
+
         // Camera pose + pinhole
-        rec.log("world/camera", rerun::Transform3D(rerun::Vec3D(data.twc.translation().data()),
-                                                   rerun::Mat3x3(data.twc.so3().matrix().data())));
+        rec.log("world/camera", rerun::Transform3D::from_translation_mat3x3(
+                                    rerun::Vec3D(data.twc.translation().data()),
+                                    rerun::Mat3x3(data.twc.so3().matrix().data())));
         rec.log("world/camera", rerun::Pinhole::from_focal_length_and_resolution(
                                     {data.fx, data.fy}, {data.img_w, data.img_h}));
 

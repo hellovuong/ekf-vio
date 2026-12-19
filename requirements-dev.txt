@@ -1,0 +1,10 @@
+# Python side of the development environment.
+#   python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements-dev.txt
+#
+# rerun-sdk provides the `rerun` viewer; keep it equal to EKF_VIO_RERUN_VERSION in
+# CMakeLists.txt, since the viewer must match the C++ SDK version.
+conan>=2.20,<3
+rerun-sdk==0.47.0
+numpy
+matplotlib
+pre-commit

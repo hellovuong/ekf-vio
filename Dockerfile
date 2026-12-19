@@ -1,84 +1,70 @@
 # ═══════════════════════════════════════════════════════════════
-# Stage: deps — ROS 2 Jazzy + all build dependencies
+# Stage: deps — Ubuntu 24.04 + Conan-managed C++ dependencies
 #
-# Shared by build/test (CI) and dev (local) stages.
+# Shared by build/test (CI), release (regression) and dev (local).
+# CMake itself comes from Conan (tool_requires in the profile); each build
+# step sources build/<cfg>/generators/conanbuild.sh to put it on PATH.
+# Only conanfile.py and the Conan profiles are copied here, so source
+# edits do not invalidate the (slow) dependency layer.
 # ═══════════════════════════════════════════════════════════════
-FROM ros:jazzy-ros-base AS deps
+FROM ubuntu:24.04 AS deps
 
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
-    cmake \
-    ninja-build \
+    ca-certificates \
     clang-tidy \
     git \
     lcov \
-    python3-colcon-common-extensions \
-    libeigen3-dev \
-    libopencv-dev \
-    libspdlog-dev \
-    libyaml-cpp-dev \
-    ros-jazzy-rclcpp \
-    ros-jazzy-sensor-msgs \
-    ros-jazzy-nav-msgs \
-    ros-jazzy-geometry-msgs \
-    ros-jazzy-tf2-ros \
-    ros-jazzy-cv-bridge \
-    ros-jazzy-message-filters \
-    ros-jazzy-ament-cmake-gtest \
+    python3 \
+    python3-venv \
     && rm -rf /var/lib/apt/lists/*
 
-# Sophus (header-only, no apt package on Ubuntu 24.04)
-RUN git clone --depth 1 --branch 1.22.10 https://github.com/strasdat/Sophus.git /tmp/sophus && \
-    cmake -S /tmp/sophus -B /tmp/sophus/build \
-      -DCMAKE_BUILD_TYPE=Release -DSOPHUS_USE_BASIC_LOGGING=ON && \
-    cmake --install /tmp/sophus/build && \
-    rm -rf /tmp/sophus
+RUN python3 -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir "conan>=2.20,<3"
+ENV PATH=/opt/venv/bin:$PATH
 
-ENV CMAKE_GENERATOR=Ninja
+WORKDIR /ws/src/ekf-vio
+COPY conanfile.py ./
+COPY conan/ conan/
 
-SHELL ["/bin/bash", "-c"]
-RUN echo "source /opt/ros/jazzy/setup.bash" >> /root/.bashrc
+# Headless dependency sets used by CI (Rerun/Arrow are built only in the viz stage):
+#   build/Debug   — project in Debug + coverage, dependencies in Release
+#   build/Release — optimised build for regression / benchmarks
+# The build stages re-run the same `conan install` after copying the sources:
+# packages come from this layer's cache, but CMakeUserPresets.json is only
+# written when CMakeLists.txt is present.
+ENV CONAN_DEBUG_ARGS="-pr:a conan/profiles/linux -s &:build_type=Debug -o &:with_rerun=False -o &:coverage=True" \
+    CONAN_RELEASE_ARGS="-pr:a conan/profiles/linux -o &:with_rerun=False -o &:with_tests=False"
+RUN conan install . --build=missing $CONAN_DEBUG_ARGS && \
+    conan install . --build=missing $CONAN_RELEASE_ARGS
 
 # ═══════════════════════════════════════════════════════════════
-# Stage: build — compile the project
+# Stage: build — compile the project (Debug + coverage + clang-tidy)
 # ═══════════════════════════════════════════════════════════════
 FROM deps AS build
 
-WORKDIR /ws
 COPY . /ws/src/ekf-vio
 
-RUN source /opt/ros/jazzy/setup.bash && \
-    colcon build \
-      --event-handlers compile_commands+ console_cohesion+ \
-      --packages-select ekf_vio \
-      --cmake-args \
-        -GNinja \
-        -DBUILD_TESTING=ON \
-        -DCMAKE_BUILD_TYPE=Debug \
-        -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-        -DUSE_COVERAGE=ON
+RUN conan install . $CONAN_DEBUG_ARGS && \
+    . build/Debug/generators/conanbuild.sh && \
+    cmake --preset conan-debug -DEKF_VIO_CLANG_TIDY=ON && \
+    cmake --build --preset conan-debug -j"$(nproc)"
 
 # ═══════════════════════════════════════════════════════════════
 # Stage: release — optimised build for regression / benchmarks
 #
 #   docker build --target release -t ekf-vio:release .
+#   binary: /ws/src/ekf-vio/build/Release/euroc_runner
 # ═══════════════════════════════════════════════════════════════
 FROM deps AS release
 
-WORKDIR /ws
 COPY . /ws/src/ekf-vio
 
-RUN source /opt/ros/jazzy/setup.bash && \
-    colcon build \
-      --event-handlers compile_commands+ console_cohesion+ \
-      --packages-select ekf_vio \
-      --cmake-args \
-        -GNinja \
-        -DBUILD_TESTING=OFF \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+RUN conan install . $CONAN_RELEASE_ARGS && \
+    . build/Release/generators/conanbuild.sh && \
+    cmake --preset conan-release && \
+    cmake --build --preset conan-release -j"$(nproc)"
 
 # ═══════════════════════════════════════════════════════════════
 # Stage: test — run unit tests (CI stops here)
@@ -87,60 +73,45 @@ RUN source /opt/ros/jazzy/setup.bash && \
 # ═══════════════════════════════════════════════════════════════
 FROM build AS test
 
-RUN source /opt/ros/jazzy/setup.bash && \
-    source /ws/install/setup.bash && \
-    colcon test \
-      --packages-select ekf_vio \
-      --return-code-on-test-failure && \
-    colcon test-result --verbose
+RUN . build/Debug/generators/conanbuild.sh && ctest --preset conan-debug --output-on-failure
 
 # Generate and Filter Coverage
-RUN lcov --capture --config-file /ws/src/ekf-vio/.lcovrc --directory build/ekf_vio --output-file coverage_raw.info \
+RUN lcov --capture --config-file /ws/src/ekf-vio/.lcovrc --directory build/Debug --output-file coverage_raw.info \
         --ignore-errors mismatch,gcov,unused,inconsistent && \
     lcov --extract coverage_raw.info "/ws/src/ekf-vio/*" --output-file coverage_cleaned.info \
         --ignore-errors mismatch,unused && \
-    lcov --remove coverage_cleaned.info "*/test/*" --output-file /ws/coverage.info
+    lcov --remove coverage_cleaned.info "*/test/*" "*/build/*" --output-file /ws/coverage.info \
+        --ignore-errors unused
 
 # ═══════════════════════════════════════════════════════════════
-# Stage: viz — build with Rerun visualization support
+# Stage: viz — Release build with Rerun visualization (the default
+# for native builds; builds Arrow from source the first time)
 #
 #   docker build --target viz -t ekf-vio-viz .
 #
 # Linux (live viewer — viewer runs on the host):
 #   Host:      rerun
 #   Container: docker run --rm -it --network host \
-#                -v /path/to/MH_01_easy:/data \
-#                ekf-vio-viz \
-#                bash -c "source /opt/ros/jazzy/setup.bash && \
-#                         source /ws/install/setup.bash && \
-#                         /ws/install/lib/ekf_vio/euroc_rerun_runner \
-#                           /data config/euroc.yaml"
+#                -v /path/to/MH_01_easy:/data ekf-vio-viz \
+#                build/Release/euroc_runner /data config/euroc.yaml --connect
 #
 # macOS / Windows (file-based — save .rrd, open on host):
 #   Container: docker run --rm -it \
-#                -v /path/to/MH_01_easy:/data \
-#                -v $(pwd)/results:/results \
-#                ekf-vio-viz \
-#                bash -c "source /opt/ros/jazzy/setup.bash && \
-#                         source /ws/install/setup.bash && \
-#                         /ws/install/lib/ekf_vio/euroc_rerun_runner \
-#                           /data config/euroc.yaml --save /results/ekf_vio.rrd"
+#                -v /path/to/MH_01_easy:/data -v $(pwd)/results:/results ekf-vio-viz \
+#                build/Release/euroc_runner /data config/euroc.yaml \
+#                  --save-rerun-file /results/ekf_vio.rrd
 #   Host:      rerun results/ekf_vio.rrd
+#
+# On macOS, building natively (see README) is simpler than this stage.
 # ═══════════════════════════════════════════════════════════════
 FROM deps AS viz
 
-WORKDIR /ws
 COPY . /ws/src/ekf-vio
 
-RUN source /opt/ros/jazzy/setup.bash && \
-    colcon build \
-      --event-handlers compile_commands+ console_cohesion+ \
-      --packages-select ekf_vio \
-      --cmake-args \
-        -GNinja \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-        -DWITH_RERUN=ON
+RUN conan install . -pr:a conan/profiles/linux --build=missing -o "&:with_tests=False" && \
+    . build/Release/generators/conanbuild.sh && \
+    cmake --preset conan-release && \
+    cmake --build --preset conan-release -j"$(nproc)"
 
 CMD ["bash"]
 
@@ -155,9 +126,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     wget \
     ripgrep \
-    python3-pip \
-    python3-vcstool \
-    python3-rosdep \
     && rm -rf /var/lib/apt/lists/*
 
 # Neovim (ARM — for Apple Silicon dev containers)

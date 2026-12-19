@@ -12,10 +12,12 @@ compile_commands.json
 *.swo
 *~
 
-# Colcon / ROS 2
-log/
-install/
-build/
+# Conan / CMake presets
+CMakeUserPresets.json
+conan_imports_manifest.txt
+
+# Rerun recordings
+*.rrd
 
 # Python
 __pycache__/
