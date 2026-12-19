@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased: Ninja and faster CI
+
+- **Ninja is the default CMake generator**, set and installed by the Conan profiles. Delete
+  an existing `build/` folder once.
+- The Rerun SDK is compiled as a unity build, and coverage flags apply only to project
+  targets. Together they more than halve a clean build with Rerun.
+- CI: a new push cancels the older run of a pull request, changes to the Conan setup
+  reuse cached packages, and documentation changes skip the regression workflow.
+
+## Unreleased: TUM-VI regression gate
+
+- The regression workflow runs TUM-VI room1-3 from six start frames each and gates the
+  mean and the standard deviation of ATE and RPE (`scripts/run_multistart.py`).
+- `download_testdata.sh tumvi_room1` downloads and converts a room.
+- The workflow builds `euroc_runner` once, natively with Conan on Linux, instead of one
+  Docker image per sequence. Docker layers had filled the Actions cache.
+
 ## Unreleased: macOS-only unit-test CI
 
 - The `macos` CI job now also runs clang-tidy (22.1.8), keeps asserts on and uploads

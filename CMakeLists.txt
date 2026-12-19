@@ -39,11 +39,11 @@ endif()
 if(USE_COVERAGE)
   if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     # Source-based coverage: stays line-accurate in optimised builds.
-    add_compile_options(-fprofile-instr-generate -fcoverage-mapping)
-    add_link_options(-fprofile-instr-generate)
+    set(EKF_VIO_COVERAGE_COMPILE -fprofile-instr-generate -fcoverage-mapping)
+    set(EKF_VIO_COVERAGE_LINK -fprofile-instr-generate)
   else()
-    add_compile_options(--coverage)
-    add_link_options(--coverage)
+    set(EKF_VIO_COVERAGE_COMPILE --coverage)
+    set(EKF_VIO_COVERAGE_LINK --coverage)
   endif()
 endif()
 
@@ -51,10 +51,11 @@ if(EKF_VIO_CLANG_TIDY)
   find_program(CLANG_TIDY_EXE NAMES clang-tidy REQUIRED)
 endif()
 
-# Apply the project's warning flags (and clang-tidy, when enabled) to a target.
+# Apply the project's warning flags (and coverage and clang-tidy, when enabled) to a target.
 # Extra arguments are appended to the clang-tidy command line.
 function(ekf_vio_target_defaults target)
-  target_compile_options(${target} PRIVATE ${EKF_VIO_WARN_FLAGS})
+  target_compile_options(${target} PRIVATE ${EKF_VIO_WARN_FLAGS} ${EKF_VIO_COVERAGE_COMPILE})
+  target_link_options(${target} PRIVATE ${EKF_VIO_COVERAGE_LINK})
   if(EKF_VIO_CLANG_TIDY)
     # Build the command as a list: an empty ARGN must not leave a trailing ""
     # argument, which clang-tidy would treat as an input file.
@@ -129,7 +130,10 @@ if(WITH_RERUN)
   )
   FetchContent_MakeAvailable(rerun_sdk)
   # Treat Rerun headers as system headers so -Werror/clang-tidy ignore them.
+  # Its ~200 small sources are merged into a few, which compiles much faster.
   set_target_properties(rerun_sdk PROPERTIES
+      UNITY_BUILD ON
+      UNITY_BUILD_BATCH_SIZE 16
       INTERFACE_SYSTEM_INCLUDE_DIRECTORIES $<TARGET_PROPERTY:rerun_sdk,INTERFACE_INCLUDE_DIRECTORIES>)
 
   target_sources(euroc_runner PRIVATE app/rerun_logger.cpp)

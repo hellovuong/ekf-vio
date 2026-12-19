@@ -231,20 +231,31 @@ def ate_stats(errors):
 # RPE (Relative Pose Error)
 # ---------------------------------------------------------------------------
 
-def compute_rpe(p_est, q_est, p_gt, q_gt, delta_frames=10):
+def compute_rpe(p_est, q_est, p_gt, q_gt, delta_frames=10, t=None):
     """Compute relative pose error at fixed frame intervals.
 
     Positions and quaternions must be in the *same* frame (do not mix
     Umeyama-aligned positions with unaligned orientations — that silently
     zeros or inflates translation RPE).
+
+    Pairs are formed by index, so a pair that straddles missing ground truth
+    spans more than delta_frames. If timestamps t are given, those pairs are
+    skipped (duration more than half a frame off the median pair duration).
     Returns (trans_errors, rot_errors_deg).
     """
     n = len(p_est)
     trans_errs = []
     rot_errs = []
 
+    max_span = np.inf
+    if t is not None and n > delta_frames:
+        span = np.median(t[delta_frames:] - t[:-delta_frames])
+        max_span = span * (1.0 + 0.5 / delta_frames)
+
     for i in range(n - delta_frames):
         j = i + delta_frames
+        if t is not None and t[j] - t[i] > max_span:
+            continue
 
         # Estimated relative transform
         R_ei = quat_to_rot(q_est[i])
@@ -528,6 +539,9 @@ def main():
                              "(default: 0.02)")
     parser.add_argument("--rpe-delta", type=int, default=10,
                         help="Frame delta for RPE computation (default: 10)")
+    parser.add_argument("--rpe-skip-gaps", action="store_true",
+                        help="Leave out RPE pairs that span missing ground truth "
+                             "(TUM-VI mocap has dropouts)")
     parser.add_argument("--no-plot", action="store_true",
                         help="Skip plot generation")
 
@@ -568,7 +582,8 @@ def main():
 
     # RPE (unaligned, SE(3)-consistent pose pairs)
     rpe_t, rpe_r = compute_rpe(p_est, q_est, p_gt, q_gt,
-                               delta_frames=args.rpe_delta)
+                               delta_frames=args.rpe_delta,
+                               t=t_est if args.rpe_skip_gaps else None)
 
     # Trajectory lengths
     traj_len_gt  = trajectory_length(p_gt)

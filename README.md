@@ -319,11 +319,16 @@ source build/Release/generators/conanbuild.sh
 
 # 4. Build and test
 cmake --preset conan-release
-cmake --build --preset conan-release -j
+cmake --build --preset conan-release
 ctest --preset conan-release --output-on-failure
 ```
 
 Binaries land in `build/Release/` (`euroc_runner`, `sim_nees`, tests).
+
+**Ninja is the default generator.** The Conan profiles select and install it, and it
+uses all cores without `-j`. CMake cannot switch generators in place: if a build folder
+was made with Makefiles, delete `build/` once and start again from step 2. Add
+`--verbose` to `cmake --build` to see every compiler command.
 
 Options (pass to `conan install` as `-o "&:<option>=<value>"`):
 
@@ -397,6 +402,19 @@ python3 scripts/evaluate_euroc.py --est euroc_traj.csv \
 writes; the converter checks it against the dataset calibration and refuses to
 run if they disagree. The converted ground truth is sampled at the 20 Hz image
 times, hence `--max-dt 0.06`.
+
+`bash scripts/download_testdata.sh tumvi_room1` downloads a room (1.7 GB) and converts it.
+
+The error depends on the start frame, so compare the mean and spread over several
+starts before judging a filter change. This is what CI gates:
+
+```bash
+python3 scripts/run_multistart.py --runner build/Release/euroc_runner \
+  --data ~/.cache/ekf-vio-data/tumvi_room1 --config config/tumvi_room.yaml \
+  --out results/tumvi_room1
+python3 scripts/check_regression.py --metrics results/tumvi_room1/metrics.csv \
+  --baselines test/regression/baselines.json --sequence tumvi_room1
+```
 
 ### Rerun Visualization
 
@@ -545,9 +563,11 @@ GitHub Actions runs on every push/PR to `main`:
 |----------|---------|--------------|
 | `ci.yml` | push / PR | **macos** — native Conan build with Rerun on Apple Silicon, clang-tidy, ctest with asserts on, coverage to Codecov |
 | `ci.yml` | push / PR | **lint** — all pre-commit hooks |
-| `regression.yml` | push / PR / Monday 03:00 UTC / manual | `docker build --target release` — runs `euroc_runner` on EuRoC sequences, gates on RPE baselines |
+| `regression.yml` | push / PR / Monday 03:00 UTC / manual | native Conan build on Linux/GCC, then runs `euroc_runner` on EuRoC sequences, gates on RPE baselines |
+| `regression.yml` | same | **tumvi** — TUM-VI room1-3 from six start frames each, gates on the mean and standard deviation of ATE and RPE |
 
-Conan packages (`ci.yml`) and Docker layers (`regression.yml`) are cached between runs.
+Conan packages are cached between runs. CI does not use Docker. The regression workflow
+skips changes that only touch `docs/` or Markdown files.
 Linux/GCC is compiled by `regression.yml` only; the unit tests run on macOS only.
 
 The regression workflow can be triggered manually from the GitHub Actions UI

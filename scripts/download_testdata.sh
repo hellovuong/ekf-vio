@@ -2,7 +2,7 @@
 # Copyright (c) 2026, Long Vuong
 # SPDX-License-Identifier: BSD-3-Clause
 #
-# Download EuRoC MAV test sequences for regression testing.
+# Download EuRoC MAV and TUM-VI room sequences for regression testing.
 # Data is cached in ~/.cache/ekf-vio-data to avoid re-downloading on repeated runs.
 #
 # Usage:
@@ -11,6 +11,10 @@
 # Examples:
 #   ./scripts/download_testdata.sh                         # default: V1_01_easy
 #   ./scripts/download_testdata.sh V1_01_easy V1_02_medium
+#   ./scripts/download_testdata.sh tumvi_room1             # also converts it
+#
+# TUM-VI rooms (tumvi_room1 ... tumvi_room6) are 1.7 GB each to download and about
+# 550 MB once converted; the original is deleted. They need numpy, PyYAML and OpenCV.
 #
 # The script prefers trimmed 60-second subsets (~150 MB, hosted on this
 # repo's GitHub Releases as v0-testdata) for CI speed.
@@ -44,17 +48,24 @@ GH_RELEASE_BASE="https://github.com/hellovuong/ekf-vio/releases/download/v0-test
 # sequence's ZIP is read out of it with range requests.
 #   Vicon Room 1 (~5.7 GB): V1_01_easy … V1_03_difficult
 #   Vicon Room 2 (~5.7 GB): V2_01_easy … V2_03_difficult
-declare -A ETH_GROUP_URLS=(
-  [vicon_room1]="https://www.research-collection.ethz.ch/bitstreams/02ecda9a-298f-498b-970c-b7c44334d880/download"
-  [vicon_room2]="https://www.research-collection.ethz.ch/bitstreams/ea12bc01-3677-4b4c-853d-87c7870b8c44/download"
-)
+eth_group_url() {
+  case "$1" in
+    vicon_room1) echo "https://www.research-collection.ethz.ch/bitstreams/02ecda9a-298f-498b-970c-b7c44334d880/download" ;;
+    vicon_room2) echo "https://www.research-collection.ethz.ch/bitstreams/ea12bc01-3677-4b4c-853d-87c7870b8c44/download" ;;
+  esac
+}
 
 # Mirror of the same group ZIPs (identical layout), used when the ETH server
 # is unavailable — it returned HTTP 500 for vicon_room1 in Dec 2026.
-declare -A MIRROR_GROUP_URLS=(
-  [vicon_room1]="https://huggingface.co/datasets/GlowBond/EuRoC_MAV_Dataset/resolve/main/vicon_room1.zip"
-  [vicon_room2]="https://huggingface.co/datasets/GlowBond/EuRoC_MAV_Dataset/resolve/main/vicon_room2.zip"
-)
+mirror_group_url() {
+  case "$1" in
+    vicon_room1) echo "https://huggingface.co/datasets/GlowBond/EuRoC_MAV_Dataset/resolve/main/vicon_room1.zip" ;;
+    vicon_room2) echo "https://huggingface.co/datasets/GlowBond/EuRoC_MAV_Dataset/resolve/main/vicon_room2.zip" ;;
+  esac
+}
+
+# TUM-VI 512x512 EuRoC exports, each with an .md5 next to it.
+TUMVI_BASE="https://cdn2.vision.in.tum.de/tumvi/exported/euroc/512_16"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -71,6 +82,36 @@ SEQUENCES=("${@:-${DEFAULT_SEQUENCES[@]}}")
 
 mkdir -p "$CACHE_DIR"
 
+# This script must also run on stock macOS: bash 3.2, and curl but no wget.
+fetch() {
+  curl --fail --location --silent --show-error --retry 4 --output "$2" "$1"
+}
+
+download_tumvi() {
+  local seq="$1" dest="$2"
+  local name="dataset-${seq#tumvi_}_512_16"
+  local tmp="$CACHE_DIR/_${seq}"
+
+  rm -rf "$tmp"
+  mkdir -p "$tmp"
+  fetch "$TUMVI_BASE/$name.tar.md5" "$tmp/$name.tar.md5"
+  fetch "$TUMVI_BASE/$name.tar" "$tmp/$name.tar"
+  local want got
+  want="$(cut -d' ' -f1 "$tmp/$name.tar.md5")"
+  got="$(openssl dgst -md5 -r "$tmp/$name.tar" | cut -d' ' -f1)"
+  if [[ "$got" != "$want" ]]; then
+    echo "[ERROR] $name.tar: md5 $got, expected $want" >&2
+    return 1
+  fi
+  tar -xf "$tmp/$name.tar" -C "$tmp"
+  rm "$tmp/$name.tar"
+  # Convert next to the target, so an interrupted run leaves no partial sequence.
+  python3 "$SCRIPT_DIR/prepare_tumvi.py" --src "$tmp/$name" --dst "$tmp/converted"
+  mkdir -p "$dest"
+  mv "$tmp/converted/mav0" "$dest/mav0"
+  rm -rf "$tmp"
+}
+
 download_sequence() {
   local seq="$1"
   local dest="$CACHE_DIR/$seq"
@@ -81,6 +122,11 @@ download_sequence() {
   fi
 
   echo "[INFO] Downloading $seq ..."
+  if [[ "$seq" == tumvi_* ]]; then
+    download_tumvi "$seq" "$dest"
+    echo "[DONE] $seq -> $dest"
+    return 0
+  fi
   mkdir -p "$dest"
 
   if [[ "$USE_ASL" == "1" ]]; then
@@ -97,7 +143,7 @@ download_sequence() {
     local seq_zip="$CACHE_DIR/_${seq}.zip"
     local ok=0
     local url
-    for url in "${ETH_GROUP_URLS[$group]}" "${MIRROR_GROUP_URLS[$group]}"; do
+    for url in "$(eth_group_url "$group")" "$(mirror_group_url "$group")"; do
       echo "[INFO] Fetching $member from $url ..."
       if python3 -I "$SCRIPT_DIR/fetch_zip_member.py" "$url" "$member" "$seq_zip"; then
         ok=1
@@ -117,7 +163,7 @@ download_sequence() {
     # Trimmed subset from GitHub Releases
     local url="$GH_RELEASE_BASE/${seq}_60s.tar.zst"
     local archive="$CACHE_DIR/${seq}_60s.tar.zst"
-    wget --progress=bar:force -O "$archive" "$url" || {
+    fetch "$url" "$archive" || {
       echo "[WARN] GitHub Release not found for $seq — falling back to ASL full dataset"
       USE_ASL=1 download_sequence "$seq"
       return

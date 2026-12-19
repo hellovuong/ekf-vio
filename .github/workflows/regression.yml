@@ -3,8 +3,10 @@ name: Regression
 on:
   push:
     branches: [main]
+    paths-ignore: ["docs/**", "**.md"]
   pull_request:
     branches: [main]
+    paths-ignore: ["docs/**", "**.md"]
   schedule:
     - cron: "0 3 * * 1"   # every Monday 03:00 UTC — catch noise-driven drift
   workflow_dispatch:
@@ -18,19 +20,75 @@ on:
           - ""
           - V1_01_easy
           - V1_02_medium
+          - tumvi_room1
+          - tumvi_room2
+          - tumvi_room3
       update_baseline:
         description: "Update baseline after a passing run"
         required: false
         default: false
         type: boolean
 
-# Cancel any in-progress regression run on the same branch when a new commit arrives
+# A new push to a pull request cancels its running checks. Other runs get a group of
+# their own: in a shared one, GitHub would also drop runs that are still waiting.
 concurrency:
-  group: regression-${{ github.ref }}
-  cancel-in-progress: true
+  group: regression-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # ────────────────────────────────────────────────────────────
+  # Headless Release build with Conan and GCC, shared by every
+  # sequence below. The only CI job that compiles on Linux.
+  # ────────────────────────────────────────────────────────────
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Conan
+        run: pip install --quiet "conan>=2.20,<3"
+
+      # Dependencies built from source are cached between runs.
+      - name: Cache Conan packages
+        id: cache-conan
+        uses: actions/cache@v4
+        with:
+          path: ~/.conan2/p
+          key: conan-linux-${{ hashFiles('conanfile.py', 'conan/profiles/linux') }}
+          restore-keys: conan-linux-
+
+      - name: Install dependencies
+        run: >
+          conan install . -pr:a conan/profiles/linux --build=missing
+          -o "&:with_rerun=False" -o "&:with_tests=False"
+
+      # Keep sources and build folders out of the cache entry.
+      - name: Trim Conan cache
+        if: steps.cache-conan.outputs.cache-hit != 'true'
+        run: conan cache clean "*"
+
+      # conanbuild.sh puts Conan's CMake (from the profile's tool_requires) on PATH.
+      - name: Build
+        run: |
+          source build/Release/generators/conanbuild.sh
+          cmake --preset conan-release
+          cmake --build --preset conan-release
+
+      - name: Upload euroc_runner
+        uses: actions/upload-artifact@v4
+        with:
+          name: euroc_runner
+          path: build/Release/euroc_runner
+          if-no-files-found: error
+          retention-days: 7
+
   regression:
+    needs: build
+    if: ${{ !startsWith(inputs.sequence, 'tumvi_') }}
     runs-on: ubuntu-24.04
 
     strategy:
@@ -58,35 +116,21 @@ jobs:
       - name: Download test sequence
         if: steps.cache-data.outputs.cache-hit != 'true'
         run: |
-          sudo apt-get install -y --no-install-recommends wget zstd
+          sudo apt-get install -y --no-install-recommends zstd
           bash scripts/download_testdata.sh ${{ matrix.sequence }}
 
-      # ── Build via Docker (layers cached between runs) ───────────────────
-      - uses: docker/setup-buildx-action@v3
-
-      - name: Build euroc_runner image
-        uses: docker/build-push-action@v6
+      - name: Download euroc_runner
+        uses: actions/download-artifact@v4
         with:
-          context: .
-          target: release
-          load: true
-          tags: ekf-vio:regression
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          name: euroc_runner
 
       # ── Run EKF-VIO on the sequence ─────────────────────────────────────
       - name: Run euroc_runner
         run: |
           mkdir -p results/${{ matrix.sequence }}
-          docker run --rm \
-            -v ~/.cache/ekf-vio-data/${{ matrix.sequence }}:/data:ro \
-            -v ${{ github.workspace }}/results/${{ matrix.sequence }}:/results \
-            ekf-vio:regression \
-            bash -c "
-              cd /ws/src/ekf-vio &&
-              build/Release/euroc_runner /data config/euroc.yaml &&
-              mv euroc_traj.csv /results/euroc_traj.csv
-            "
+          chmod +x euroc_runner
+          ./euroc_runner ~/.cache/ekf-vio-data/${{ matrix.sequence }} config/euroc.yaml
+          mv euroc_traj.csv results/${{ matrix.sequence }}/
 
       # ── Compute RPE / ATE metrics ────────────────────────────────────────
       - name: Evaluate trajectory
@@ -109,6 +153,73 @@ jobs:
 
       # ── Upload results as artifact ───────────────────────────────────────
       # Always upload so failures can be diagnosed from the metrics CSV.
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regression-${{ matrix.sequence }}-${{ github.sha }}
+          path: results/${{ matrix.sequence }}/
+          retention-days: 30
+
+  # ────────────────────────────────────────────────────────────
+  # TUM-VI rooms: the result depends on the start frame, so the
+  # mean and the spread over six starts are gated (ATE and RPE).
+  # ────────────────────────────────────────────────────────────
+  tumvi:
+    needs: build
+    if: ${{ !startsWith(inputs.sequence, 'V1_') }}
+    runs-on: ubuntu-24.04
+
+    strategy:
+      fail-fast: false
+      matrix:
+        sequence: ${{ (github.event_name == 'workflow_dispatch' && inputs.sequence != '') && fromJson(format('["{0}"]', inputs.sequence)) || fromJson('["tumvi_room1","tumvi_room2","tumvi_room3"]') }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python packages
+        run: pip install --quiet numpy pyyaml opencv-python-headless
+
+      # Only the converted sequence (~550 MB) is cached, not the 1.7 GB download.
+      - name: Cache converted sequence
+        id: cache-data
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ekf-vio-data/${{ matrix.sequence }}
+          key: tumvi-testdata-v1-${{ matrix.sequence }}-${{ hashFiles('scripts/prepare_tumvi.py') }}
+
+      - name: Download and convert sequence
+        if: steps.cache-data.outputs.cache-hit != 'true'
+        run: bash scripts/download_testdata.sh ${{ matrix.sequence }}
+
+      - name: Download euroc_runner
+        uses: actions/download-artifact@v4
+        with:
+          name: euroc_runner
+
+      - name: Run euroc_runner from six start frames
+        run: |
+          chmod +x euroc_runner
+          python3 scripts/run_multistart.py \
+            --runner ./euroc_runner \
+            --data   ~/.cache/ekf-vio-data/${{ matrix.sequence }} \
+            --config config/tumvi_room.yaml \
+            --out    results/${{ matrix.sequence }} \
+            --jobs   "$(nproc)"
+
+      - name: Check regression
+        run: |
+          python3 scripts/check_regression.py \
+            --metrics   results/${{ matrix.sequence }}/metrics.csv \
+            --baselines test/regression/baselines.json \
+            --sequence  ${{ matrix.sequence }} \
+            ${{ (github.event_name == 'workflow_dispatch' && inputs.update_baseline) && '--update-baseline' || '' }}
+
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4

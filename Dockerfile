@@ -1,7 +1,7 @@
 # ═══════════════════════════════════════════════════════════════
 # Stage: deps — Ubuntu 24.04 + Conan-managed C++ dependencies
 #
-# Shared by build/test (local), release (regression CI) and dev (local).
+# For local use: CI builds natively with Conan.
 # CMake itself comes from Conan (tool_requires in the profile); each build
 # step sources build/<cfg>/generators/conanbuild.sh to put it on PATH.
 # Only conanfile.py and the Conan profiles are copied here, so source

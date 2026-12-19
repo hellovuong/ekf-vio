@@ -1,6 +1,7 @@
 {
   "_comment": "RPE regression baselines. tol = allowed degradation above baseline before CI fails.",
   "_note": "rpe_trans_rmse_m and rpe_rot_rmse_deg are at --rpe-delta 10 frames. Run --update-baseline after intentional improvement. Baselines are the Schmidt-MSCKF (phase 1) results; tolerances leave ~50% headroom for machine-to-machine variation.",
+  "_note_tumvi": "tumvi_room*: mean and standard deviation over the six start frames of scripts/run_multistart.py, measured in CI on the phase 3 filter. Mean tolerance: 3 standard errors of the difference of two six-run means, 3*s*sqrt(2/6). Spread limit: 3.3*s, the 99% point of the ratio of two six-run standard deviations. s is pooled over the rooms.",
   "sequences": {
     "V1_01_easy": {
       "rpe_trans_rmse_m": 0.026,
@@ -15,6 +16,51 @@
       "rpe_rot_rmse_deg": 0.28,
       "rpe_rot_tol_deg": 0.15,
       "min_poses": 1000
+    },
+    "tumvi_room1": {
+      "ate_rmse_m": 0.1388,
+      "ate_tol_m": 0.023,
+      "rpe_trans_rmse_m": 0.01475,
+      "rpe_trans_tol_m": 0.0005,
+      "rpe_rot_rmse_deg": 0.3875,
+      "rpe_rot_tol_deg": 0.004,
+      "ate_start_std_m": 0.013,
+      "ate_start_std_m_tol": 0.03,
+      "rpe_trans_start_std_m": 0.00027,
+      "rpe_trans_start_std_m_tol": 0.0007,
+      "rpe_rot_start_std_deg": 0.002,
+      "rpe_rot_start_std_deg_tol": 0.005,
+      "min_poses": 2700
+    },
+    "tumvi_room2": {
+      "ate_rmse_m": 0.1479,
+      "ate_tol_m": 0.023,
+      "rpe_trans_rmse_m": 0.01442,
+      "rpe_trans_tol_m": 0.0005,
+      "rpe_rot_rmse_deg": 0.5242,
+      "rpe_rot_tol_deg": 0.004,
+      "ate_start_std_m": 0.013,
+      "ate_start_std_m_tol": 0.03,
+      "rpe_trans_start_std_m": 0.00027,
+      "rpe_trans_start_std_m_tol": 0.0007,
+      "rpe_rot_start_std_deg": 0.002,
+      "rpe_rot_start_std_deg_tol": 0.005,
+      "min_poses": 2500
+    },
+    "tumvi_room3": {
+      "ate_rmse_m": 0.0979,
+      "ate_tol_m": 0.023,
+      "rpe_trans_rmse_m": 0.01392,
+      "rpe_trans_tol_m": 0.0005,
+      "rpe_rot_rmse_deg": 0.5741,
+      "rpe_rot_tol_deg": 0.004,
+      "ate_start_std_m": 0.013,
+      "ate_start_std_m_tol": 0.03,
+      "rpe_trans_start_std_m": 0.00027,
+      "rpe_trans_start_std_m_tol": 0.0007,
+      "rpe_rot_start_std_deg": 0.002,
+      "rpe_rot_start_std_deg_tol": 0.005,
+      "min_poses": 2450
     }
   }
 }
