@@ -132,6 +132,7 @@ skipped, so the error and NEES plots have holes there.
 | Many RANSAC or optical flow losses | Fast motion, blur or low texture |
 | Landmarks often removed | The tracker loses features soon after they outlive the window |
 | Large corrections | IMU prediction and vision disagree |
+| Yaw error grows with the number of turns | Gyro scale error, which the filter does not model |
 | Yaw ±3σ shrinks below its initial width | The filter gains false yaw information. First-estimates Jacobians should prevent this (`docs/ekf_vio_math.md` §10.7) |
 | Promotion gap above about 20 mm | A poorly triangulated landmark. The median is below 1 mm |
 
@@ -140,7 +141,8 @@ skipped, so the error and NEES plots have holes there.
 heavy-tailed and correlated in time, so NIS alone does not give the right noise level.
 
 On TUM-VI room1 the position error reaches about 0.2 m, outside its 3σ bounds, and yaw error
-reaches about 4.5°. Yaw NEES is mostly far above 1: on real data the filter is overconfident.
+reaches about 4.5°. Yaw NEES is mostly far above 1, mainly
+because of a gyro scale error (`docs/ekf_vio_math.md` §10.8).
 
 ## Changing the viewer
 

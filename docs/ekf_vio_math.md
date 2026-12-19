@@ -566,11 +566,60 @@ for a single time: [2.36, 3.72] for position and orientation, [0.65, 1.43] for y
 Averaged over the whole 300 s, position / orientation / yaw NEES is 3.21 / 3.81 / 1.77 with
 the latest estimates and 2.97 / 2.96 / 0.91 with the first estimates.
 
-This holds for the simulator, whose noise matches the filter's model. On TUM-VI rooms 1–3
-(one run each) the filter stays overconfident with either choice. First estimates widen the
-yaw σ near the end by 11–48 %, yet the median yaw NEES is 8.8 / 1.7 / 10.6 (4.8 / 1.2 / 23.3
-before) and the median position NEES 102 / 72 / 16. Something other than false yaw
-information dominates there. It has not been identified.
+This holds for the simulator, whose noise matches the filter's model. On real data the
+filter is still overconfident, for other reasons: see §10.8.
+
+### 10.8 Consistency on real data (TUM-VI)
+
+On TUM-VI rooms 1–3 the errors are larger than the filter's covariance says. Median NEES
+(a consistent filter has about 0.45 for yaw and 2.4 for position), mean over 6 start frames:
+
+| Room | IMU data | yaw NEES | yaw outside 3σ | position NEES | ATE |
+|---|---|---|---|---|---|
+| room1 | as recorded | 7.1 | 34 % | 100 | 0.150 m |
+| room1 | scale corrected | 1.9 | 1 % | 63 | 0.126 m |
+| room2 | as recorded | 1.3 | 13 % | 91 | 0.136 m |
+| room2 | scale corrected | 0.9 | 4 % | 75 | 0.130 m |
+| room3 | as recorded | 5.7 | 38 % | 10 | 0.100 m |
+| room3 | scale corrected | 3.5 | 19 % | 8 | 0.071 m |
+
+"Scale corrected" multiplies the recorded gyro z by 1.0014 and accelerometer x and y by
+1.005–1.009, and interpolates the IMU to each image time. The scales were fitted to the mocap
+(the accelerometer ones on the other two rooms, the gyro one on all three), so this is a
+diagnosis and not a result the filter can reach by itself.
+
+**Yaw: gyroscope scale error.** The model `ω_m = ω + b_g + n_g` has no scale term. Fitting
+`ω = (I + S) ω_m + b` to the mocap rotation over 2 s windows, without the filter, gives
+`S_zz` = 1.37 ± 0.30, 1.43 ± 0.72 and 1.39 ± 0.42 (× 10⁻³) in the three rooms. The yaw error
+is then `S_zz` times the net rotation, 0.5° per turn, while the filter's random-walk model
+grows with √t. Scaling `ω_z` by 0, 0.7, 1.4 and 2.1 × 10⁻³ lowers the yaw NEES step by step in
+all rooms, and −1.4 × 10⁻³ raises it.
+
+The simulator shows the same direction but a much smaller effect. With a yaw rate that
+changes sign, ±1.4 × 10⁻³ raises the mean yaw NEES from 0.73 to 1.02 and 1.23 (6 runs). With
+its default, nearly constant yaw rate nothing changes (0.54 and 0.53), as expected if the gyro
+bias absorbs the error. So scale error alone may not explain the full size on real data.
+
+**Position: several causes.** Pixels projected from the mocap poses, with 0.5 px white
+noise and the corrected IMU, leave a position NEES of 20–25 (54–64 in rooms 1–2 and 9 in room3
+with the real pixels). So tracking error matters in rooms 1–2, but not alone. Accelerometer
+x and y scale errors of 0.4–1.0 % also contribute, mostly in room1; the mocap scale could cause the same fit.
+The remaining part is not explained.
+
+**Ruled out as the main cause.** Gravity tilt of the mocap frame (≤ 0.11°), camera–IMU time offset
+(≤ 0.6 ms), initial covariance (100 times the orientation variance lowers yaw NEES by 25–53 %, position NEES by at most 13 %), and holding the last IMU reading until the image time. AR(1)
+pixel noise as correlated as the measured one (0.8 per frame, σ 0.55 px) raises the
+simulator's position NEES only from 1.3 to 2.0.
+
+**Reference quality.** The mocap orientation jitters by about 0.15° per sample (median), five times the
+filter's roll/pitch σ, so roll/pitch NEES cannot be judged with it. The yaw numbers above
+use a mocap orientation smoothed with the gyro. Roll/pitch NEES stays at 20–50 even then, and
+at 10–33 after also fitting a constant frame misalignment. That part is not explained either.
+
+Larger noise settings do not replace a better model. Three times the gyro noise with
+`sigma_pixel` = 3 gives yaw NEES 2.9 / 0.2 / 3.1 and position NEES 28 / 20 / 6, with ATE
+between 11 % better and 7 % worse (one run per room). It would make the filter underconfident where its
+model holds, as in the simulator.
 
 ---
 
