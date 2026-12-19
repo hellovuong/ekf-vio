@@ -192,7 +192,7 @@ u_r = fx · (X - b)/Z + cx
 v_r = v_l                       (epipolar aligned)
 ```
 
-**Residual:** `z = [u_l, v_l, u_r, v_r]ᵀ - h(x)`
+**Residual:** `z = [u_l, v_l, u_r]ᵀ - h(x)`  (`v_r` duplicates `v_l` under rectified matching)
 
 **Kalman Update (Joseph form for numerical stability):**
 ```
@@ -228,7 +228,8 @@ The `StereoVO` module provides a standalone keyframe-based pipeline:
 1. Match tracked features against keyframe landmarks by persistent ID
 2. Estimate motion via **3D-3D SVD alignment** (Horn's method) with RANSAC
 3. Motion sanity check (reject implausible translation/rotation jumps)
-4. Keyframe management (spawn new keyframe when tracking ratio drops)
+4. Keyframe management (spawn new keyframe when tracking ratio drops; keep the old one through a
+   single rejected motion, restart from the current frame if rejection persists)
 
 The VO pose can be fused into the EKF via `updateFromPose()` for
 loosely-coupled integration.

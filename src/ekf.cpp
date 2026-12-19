@@ -175,8 +175,8 @@ void EKF::update(const std::vector<Feature>& features) {
     // Stack into H (3×15)
     Eigen::Matrix<double, 3, 15> H_i;
     H_i.setZero();
-    H_i.block<2, 3>(0, 0) = J_l * dp_c_dp;   // position → left
-    H_i.block<1, 3>(2, 0) = J_ur * dp_c_dp;  // position → right u
+    H_i.block<2, 3>(0, 0) = J_l * dp_c_dp;       // position → left
+    H_i.block<1, 3>(2, 0) = J_ur * dp_c_dp;      // position → right u
     H_i.block<2, 3>(0, 6) = J_l * dp_c_dtheta;   // orientation → left
     H_i.block<1, 3>(2, 6) = J_ur * dp_c_dtheta;  // orientation → right u
 

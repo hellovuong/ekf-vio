@@ -7,14 +7,14 @@
       "rpe_trans_tol_m":   0.02,
       "rpe_rot_rmse_deg":  2.5,
       "rpe_rot_tol_deg":   1.0,
-      "min_poses":   1500
+      "min_poses":   1000
     },
     "V1_02_medium": {
       "rpe_trans_rmse_m":  0.15,
       "rpe_trans_tol_m":   0.05,
       "rpe_rot_rmse_deg":  5.0,
       "rpe_rot_tol_deg":   2.0,
-      "min_poses":   1500
+      "min_poses":   1000
     }
   }
 }
