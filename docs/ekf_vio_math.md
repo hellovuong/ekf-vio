@@ -1306,6 +1306,13 @@ simulated starts gave a mean NEES per degree of freedom of 0.02 for `b_g` and 0.
 
 plus the yaw term `σ_yaw² ẑẑᵀ` as in §11.1.
 
+**Fit check.** The predicted σ come from `H` and `C`, which do not depend on the data, so a wrong
+pose cannot show in them. The window is therefore also refused when the weighted squared residual
+`χ² = rᵀC⁻¹r + ‖b − b̄‖²_prior` exceeds 1.5 per degree of freedom (`9N + 6 − (3(N+1) + 8) = 6N − 5`,
+235 for 2 s at 20 Hz, so one window has σ = √(2/235) = 0.09). Over the 400 simulated starts the
+mean is 0.990. One pose off by 4.7 cm is refused with unchanged predicted σ. An interval without
+duration or non-finite input is refused before any weight is formed.
+
 **What the window can and cannot fix.** Gravity and the accel bias are separated by rotation only.
 In a calm window the bias stays at its prior and the tilt carries `σ_ba / g`, as at rest; the
 covariance says so, and the window is refused only if the predicted tilt σ exceeds 1.5° or the

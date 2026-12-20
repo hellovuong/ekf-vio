@@ -57,6 +57,11 @@ class DynamicInitializer {
     double max_gravity_error = 0.5;   // m/s², |‖g‖ − gravity| after step 2
     double max_tilt_sigma = 0.026;    // rad (1.5°), largest predicted tilt σ
     double max_velocity_sigma = 0.1;  // m/s, largest predicted velocity σ
+    // Largest weighted squared residual per degree of freedom (9N + 6 − (3(N+1) + 8) = 6N − 5).
+    // It is 1 on average when the noise model holds, with σ = √(2/dof) ≈ 0.09 for 2 s at
+    // 20 Hz.  The predicted σ above do not depend on the data, so this is the only check that
+    // the poses and the IMU agree (one pose outlier, a preintegration over the wrong interval).
+    double max_chi2_per_dof = 1.5;
     // Variances of what the window does not observe (gauge and gyro scale)
     double position_var = 1.0e-6;
     double yaw_var = 1.0e-6;
@@ -74,6 +79,8 @@ class DynamicInitializer {
     kGravityNorm,     // step 2 found a gravity magnitude far from the known one
     kWeakExcitation,  // predicted tilt or velocity σ above the limit
     kNotConverged,
+    kPoorFit,   // residuals larger than the noise model allows
+    kBadInput,  // an interval without duration, or non-finite numbers
   };
 
   struct Result {
@@ -82,6 +89,7 @@ class DynamicInitializer {
     ImuMat P0 = ImuMat::Zero();
     double stamp = 0.0;
     Sophus::SO3d R_w_b0;          // world ← first body frame
+    double chi2_per_dof = 0.0;    // weighted squared residual (priors included) per dof
     double gravity_norm = 0.0;    // ‖g‖ of step 2
     double tilt_sigma = 0.0;      // rad, largest predicted tilt σ
     double velocity_sigma = 0.0;  // m/s, largest predicted σ of the last velocity

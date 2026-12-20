@@ -9,6 +9,9 @@
   between them: gyro bias, then velocities and gravity (linear), then a refinement with `‖g‖` fixed
   and bias priors. The residual noise keeps the pose error shared by neighbouring pairs; without it
   the covariance of the gyro bias and velocity is 10 to 50 × too large.
+- **Acceptance**: gravity magnitude after the linear step, predicted tilt and velocity σ, and the
+  fit (`χ²` per degree of freedom ≤ 1.5; 0.99 on average in simulation). Empty intervals and
+  non-finite input are refused.
 - **Not used by the runner yet.** No config or behaviour change; the keyframe poses from the
   tracker and the test on TUM-VI come next.
 - **Results** (simulation, `docs/ekf_vio_math.md` §11.2): 2 s of handheld motion, 400 starts: tilt

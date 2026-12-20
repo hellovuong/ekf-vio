@@ -48,6 +48,19 @@ DynamicInitializer::Result DynamicInitializer::solve(
     return preintegrations[static_cast<std::size_t>(i)];
   };
 
+  // Every interval must have a duration and finite, positive definite noise: an empty one
+  // (start() without add()) has zero covariance and would give infinite weights below.
+  for (Eigen::Index i = 0; i < n_pairs; ++i) {
+    const ImuPreintegration& p = pre(i);
+    const bool finite = p.dv.allFinite() && p.dp.allFinite() && p.dR.matrix().allFinite() &&
+                        p.J.allFinite() && p.cov.allFinite() && kf(i).matrix().allFinite() &&
+                        kf(i + 1).matrix().allFinite();
+    if (!finite || !(p.dt > 0.0) || !(p.cov.diagonal().minCoeff() > 0.0)) {
+      out.status = Status::kBadInput;
+      return out;
+    }
+  }
+
   const double st2 = params_.sigma_theta * params_.sigma_theta;
   const double sp2 = params_.sigma_p * params_.sigma_p;
 
@@ -97,7 +110,8 @@ DynamicInitializer::Result DynamicInitializer::solve(
   const Eigen::VectorXd x_lin = A.colPivHouseholderQr().solve(y);
   out.gravity_step2 = x_lin.tail<3>();
   out.gravity_norm = out.gravity_step2.norm();
-  if (std::abs(out.gravity_norm - params_.gravity) > params_.max_gravity_error) {
+  // Written so that a non-finite norm is refused too
+  if (!(std::abs(out.gravity_norm - params_.gravity) <= params_.max_gravity_error)) {
     out.status = Status::kGravityNorm;
     return out;
   }
@@ -148,6 +162,10 @@ DynamicInitializer::Result DynamicInitializer::solve(
         GS.block(r0, 6 * k, rows, 6) * G.block(r0, 6 * k, rows, 6).transpose();
   }
   const Eigen::LLT<Eigen::MatrixXd> C_llt(C);
+  if (C_llt.info() != Eigen::Success) {
+    out.status = Status::kBadInput;
+    return out;
+  }
 
   Eigen::VectorXd v = x_lin.head(nv);
   Eigen::Vector3d g = out.gravity_step2.normalized() * params_.gravity;
@@ -157,6 +175,7 @@ DynamicInitializer::Result DynamicInitializer::solve(
   Eigen::VectorXd r(nr);
   Eigen::Matrix<double, 3, 2> E = tangentBasis(g);
   bool converged = false;
+  double chi2 = 0.0;  // rᵀC⁻¹r plus the prior terms, at the estimate H is built at
   for (int it = 0; it <= params_.iterations; ++it) {
     E = tangentBasis(g);
     const Eigen::Matrix<double, 3, 2> dg = -skew(g) * E;  // ∂g/∂α at α = 0
@@ -191,6 +210,8 @@ DynamicInitializer::Result DynamicInitializer::solve(
     H.block<3, 3>(iba, iba).diagonal().array() += wa;
     rhs.segment<3>(ibg) -= wg * (b_g - prior_.b_g);
     rhs.segment<3>(iba) -= wa * (b_a - prior_.b_a);
+    chi2 = rw.squaredNorm() + (wg * (b_g - prior_.b_g).squaredNorm()) +
+           (wa * (b_a - prior_.b_a).squaredNorm());
     if (it == params_.iterations || converged) break;  // H and Jw are at the final estimate
 
     const Eigen::VectorXd dz = H.ldlt().solve(rhs);
@@ -252,8 +273,14 @@ DynamicInitializer::Result DynamicInitializer::solve(
   const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> vel(Pf.block<3, 3>(0, 0));
   out.tilt_sigma = std::sqrt(std::max(0.0, tilt.eigenvalues().maxCoeff()));
   out.velocity_sigma = std::sqrt(std::max(0.0, vel.eigenvalues().maxCoeff()));
-  if (!converged) {
+  // Residuals 9N and 6 prior rows against 3(N+1) + 8 unknowns
+  out.chi2_per_dof = chi2 / static_cast<double>((6 * n_pairs) - 5);
+  if (!out.P0.allFinite() || !std::isfinite(chi2)) {
+    out.status = Status::kBadInput;
+  } else if (!converged) {
     out.status = Status::kNotConverged;
+  } else if (out.chi2_per_dof > params_.max_chi2_per_dof) {
+    out.status = Status::kPoorFit;
   } else if (out.tilt_sigma > params_.max_tilt_sigma ||
              out.velocity_sigma > params_.max_velocity_sigma) {
     out.status = Status::kWeakExcitation;

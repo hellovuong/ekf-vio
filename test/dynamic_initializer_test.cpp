@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <gtest/gtest.h>
+#include <limits>
 #include <numbers>
 #include <random>
 #include <vector>
@@ -170,6 +171,7 @@ struct Stats {
   double rms_tilt_deg = 0, median_tilt_deg = 0, p95_tilt_deg = 0, rms_v = 0, rms_bg = 0, rms_ba = 0;
   double nees_tilt = 0, nees_v = 0, nees_bg = 0, nees_ba = 0;  // per degree of freedom
   double pred_tilt_deg = 0, pred_v = 0;
+  double chi2 = 0;  // mean weighted squared residual per degree of freedom
 };
 
 // `runs` random motions with biases drawn from the priors
@@ -202,6 +204,7 @@ Stats monteCarlo(const DynamicInitializer::Params& params, double duration, doub
     s.rms_ba += e.b_a.squaredNorm();
     s.pred_tilt_deg += deg(r.tilt_sigma);
     s.pred_v += r.velocity_sigma;
+    s.chi2 += r.chi2_per_dof;
     tilt.push_back(deg(e.tilt.norm()));
   }
   if (s.accepted == 0) return s;
@@ -213,7 +216,8 @@ Stats monteCarlo(const DynamicInitializer::Params& params, double duration, doub
   s.rms_v = std::sqrt(s.rms_v / N);
   s.rms_bg = std::sqrt(s.rms_bg / N);
   s.rms_ba = std::sqrt(s.rms_ba / N);
-  for (double* v : {&s.nees_tilt, &s.nees_v, &s.nees_bg, &s.nees_ba, &s.pred_tilt_deg, &s.pred_v})
+  for (double* v :
+       {&s.nees_tilt, &s.nees_v, &s.nees_bg, &s.nees_ba, &s.pred_tilt_deg, &s.pred_v, &s.chi2})
     *v /= N;
   return s;
 }
@@ -221,9 +225,9 @@ Stats monteCarlo(const DynamicInitializer::Params& params, double duration, doub
 void print(const char* label, const Stats& s, int runs) {
   std::printf(
       "%-22s acc %3d/%d | tilt deg rms %.3f med %.3f p95 %.3f (pred %.3f) | v %.4f (pred %.4f) | "
-      "b_g %.5f b_a %.4f | NEES/dof tilt %.2f v %.2f bg %.2f ba %.2f\n",
+      "b_g %.5f b_a %.4f | NEES/dof tilt %.2f v %.2f bg %.2f ba %.2f | chi2/dof %.3f\n",
       label, s.accepted, runs, s.rms_tilt_deg, s.median_tilt_deg, s.p95_tilt_deg, s.pred_tilt_deg,
-      s.rms_v, s.pred_v, s.rms_bg, s.rms_ba, s.nees_tilt, s.nees_v, s.nees_bg, s.nees_ba);
+      s.rms_v, s.pred_v, s.rms_bg, s.rms_ba, s.nees_tilt, s.nees_v, s.nees_bg, s.nees_ba, s.chi2);
 }
 
 // Accuracy and consistency at the default window: 2 s of handheld motion
@@ -239,6 +243,8 @@ TEST(DynamicInitializerTest, MonteCarloAccuracyAndConsistency) {
   EXPECT_LT(s.p95_tilt_deg, 1.0);
   EXPECT_LT(s.rms_v, 0.012);
   EXPECT_LT(s.rms_bg, 1e-3);
+  // The fit itself: mean χ² per degree of freedom (σ of one window 0.09, of the mean 0.005)
+  EXPECT_NEAR(s.chi2, 1.0, 0.03);
   // Consistency: mean NEES per degree of freedom.  With 400 runs its σ is √(2/(400 d)) ≤ 0.05.
   for (const double v : {s.nees_tilt, s.nees_v, s.nees_bg, s.nees_ba}) {
     EXPECT_GT(v, 0.8);
@@ -311,6 +317,55 @@ TEST(DynamicInitializerTest, RejectsWrongGravityMagnitudeAndShortWindows) {
   bad.pre.pop_back();
   EXPECT_EQ(DynamicInitializer(DynamicInitializer::Params{}).solve(bad.keyframes, bad.pre).status,
             Status::kFewKeyframes);
+}
+
+// The predicted σ do not depend on the data: only the residuals show that a pose is wrong
+TEST(DynamicInitializerTest, RejectsAPoseOutlierByItsResiduals) {
+  const HandheldMotion m = fixedMotion();
+  std::mt19937 rng(8);
+  const Window w = makeWindow(m, 0.3, 2.0, Noise{}, rng);
+  const DynamicInitializer init(DynamicInitializer::Params{});
+  const auto good = init.solve(w.keyframes, w.pre);
+  ASSERT_EQ(good.status, Status::kAccepted);
+  EXPECT_LT(good.chi2_per_dof, 1.3);
+
+  Window bad = w;
+  bad.keyframes[20].T_b0_b.translation() += Eigen::Vector3d(0.03, -0.03, 0.02);  // 4.7 cm
+  const auto r = init.solve(bad.keyframes, bad.pre);
+  EXPECT_EQ(r.status, Status::kPoorFit);
+  EXPECT_GT(r.chi2_per_dof, 1.5);
+  // The predicted σ are the same as for the good window: they cannot flag it
+  EXPECT_NEAR(r.tilt_sigma, good.tilt_sigma, 0.02 * good.tilt_sigma);
+
+  // A preintegration that spans another interval than its two keyframes
+  Window shifted = w;
+  shifted.pre[10] = w.pre[25];
+  const auto rs = init.solve(shifted.keyframes, shifted.pre);
+  // So far off that Gauss-Newton may not settle in its 8 steps: either refusal is right
+  EXPECT_TRUE(rs.status == Status::kPoorFit || rs.status == Status::kNotConverged);
+  EXPECT_GT(rs.chi2_per_dof, 10.0);
+}
+
+TEST(DynamicInitializerTest, RejectsEmptyAndNonFiniteInput) {
+  const HandheldMotion m = fixedMotion();
+  std::mt19937 rng(9);
+  const Window w = makeWindow(m, 0.3, 2.0, Noise{}, rng);
+  const DynamicInitializer init(DynamicInitializer::Params{});
+
+  // start() without add(): no duration, zero covariance
+  Window empty = w;
+  ImuPreintegrator pre(ImuPropagator::NoiseParams{}, ImuState{});
+  pre.start(m.imu(0.8));
+  empty.pre[10] = pre.result();
+  auto r = init.solve(empty.keyframes, empty.pre);
+  EXPECT_EQ(r.status, Status::kBadInput);
+
+  Window nan = w;
+  nan.pre[3].dv.x() = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_EQ(init.solve(nan.keyframes, nan.pre).status, Status::kBadInput);
+  nan = w;
+  nan.keyframes[5].T_b0_b.translation().y() = std::numeric_limits<double>::infinity();
+  EXPECT_EQ(init.solve(nan.keyframes, nan.pre).status, Status::kBadInput);
 }
 
 }  // namespace
