@@ -151,6 +151,7 @@ inline SchmidtMsckf::CalibrationParams loadCalibration(const YAML::Node& n) {
   num("sigma_gyro_misalign", c.sigma_gyro_misalign);
   num("sigma_accel_scale", c.sigma_accel_scale);
   num("sigma_accel_misalign", c.sigma_accel_misalign);
+  num("sigma_accel_temp", c.sigma_accel_temp);
   num("sigma_theta_ci", c.sigma_theta_ci);
   num("sigma_p_ci", c.sigma_p_ci);
   num("sigma_theta_s", c.sigma_theta_s);

@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased: IMU temperature (sensor model stage 6)
+
+- **Temperature study** (rooms 1–6 and magistrales 1–6, bias against mocap): the accelerometer x
+  bias follows temperature with +0.020 m/s²/K, the same in rooms and magistrales; z about −0.005;
+  y and the gyro show nothing. Slopes vary between runs and a time drift remains.
+- **Accelerometer bias temperature term** `a = (I + D_a)(a_meas − b_a − ΔT k_a)`, with `k_a` three
+  more IMU-intrinsics states (15 in all), prior `calibration.sigma_accel_temp` (0.03 m/s²/K; 0 = off).
+  Jacobians checked against finite differences, first-estimate directions kept, simulator test
+  recovers an injected slope.
+- **Temperature input**: `EurocReader` interpolates an optional `mav0/imu0/temperature.csv` onto the
+  IMU samples; `scripts/tumvi_temperature.py` reads it from the raw TUM-VI bags by HTTP range requests.
+- **Off in `config/tumvi_room.yaml`**: estimated online, `k_a` x comes out 0.005–0.025 in the rooms
+  (consistent with the study), but ATE and NEES do not change (rooms within ±10 %, mixed;
+  magistrale 2 3.27 vs 3.28 m), because the bias random walk already follows the drift.
+
 ## Unreleased: cost of first estimates (FEJ++ phase 2, diagnostics only)
 
 - **FEJ cost diagnostics.** `SchmidtMsckf::setFejDiagnostics(true)` logs per update the clone gaps

@@ -5,6 +5,8 @@
 #include <Eigen/Dense>
 #include <sophus/se3.hpp>
 
+#include <limits>
+
 namespace ekf_vio {
 
 // ---------------------------------------------------------------------------
@@ -37,13 +39,16 @@ struct ImuState {
   // IMU intrinsics (sensor model stage 4), zero = the model above.  With
   //   D_g = diag(s_g) + offdiag(m_g),  m_g = (d12, d13, d21, d23, d31, d32)
   //   D_a lower triangular,             d_a = (d11, d21, d22, d31, d32, d33)
-  // the corrected readings are ω = (I + D_g)(ω_meas − b_g), a = (I + D_a)(a_meas − b_a).
+  // the corrected readings are ω = (I + D_g)(ω_meas − b_g), a = (I + D_a)(a_meas − b_a − ΔT k_a),
+  // with ΔT the IMU temperature change since the first reading [K] (0 without a temperature)
+  // and k_a the accelerometer bias temperature slope [m/s²/K].
   // Their error states live in the estimator (SchmidtMsckf), not in the 18-dim IMU block.
   Eigen::Matrix<double, 6, 1> m_g = Eigen::Matrix<double, 6, 1>::Zero();
   Eigen::Matrix<double, 6, 1> d_a = Eigen::Matrix<double, 6, 1>::Zero();
+  Eigen::Vector3d k_a = Eigen::Vector3d::Zero();
 };
 
-constexpr int IMU_INTRINSICS_DIM = 12;  // [δm_g (6), δd_a (6)]
+constexpr int IMU_INTRINSICS_DIM = 15;  // [δm_g (6), δd_a (6), δk_a (3)]
 using ImuGamma = Eigen::Matrix<double, ERR_DIM, IMU_INTRINSICS_DIM>;
 
 // IMU measurement bundle
@@ -51,6 +56,8 @@ struct ImuData {
   double timestamp;
   Eigen::Vector3d gyro;   // rad/s
   Eigen::Vector3d accel;  // m/s²
+  // IMU temperature [°C]; NaN when the dataset has none (the temperature term is then off)
+  double temperature = std::numeric_limits<double>::quiet_NaN();
 };
 
 // A triangulated stereo feature (left-camera frame)

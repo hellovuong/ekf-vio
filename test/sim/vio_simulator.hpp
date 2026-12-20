@@ -32,6 +32,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <random>
 #include <utility>
 #include <vector>
@@ -66,6 +67,11 @@ struct SimConfig {
   // IMU intrinsics (see ImuState): off-diagonal gyro and lower-triangular accel entries
   Eigen::Matrix<double, 6, 1> gyro_misalign = Eigen::Matrix<double, 6, 1>::Zero();
   Eigen::Matrix<double, 6, 1> accel_matrix = Eigen::Matrix<double, 6, 1>::Zero();
+  // IMU temperature T(t) = temperature_start + temperature_rate t [°C]; NaN start = the readings
+  // carry no temperature.  The accel bias moves with it: b_a + (T(t) − T(0)) accel_temp_slope.
+  double temperature_start = std::numeric_limits<double>::quiet_NaN();
+  double temperature_rate = 0.0;                               // K/s
+  Eigen::Vector3d accel_temp_slope = Eigen::Vector3d::Zero();  // m/s²/K
 
   // Landmarks on a cylinder wall: radius, height range, count
   double wall_radius = 6.0;
@@ -168,6 +174,7 @@ class VioSimulator {
     x.s_g = cfg_.gyro_scale;
     x.m_g = cfg_.gyro_misalign;
     x.d_a = cfg_.accel_matrix;
+    x.k_a = cfg_.accel_temp_slope;
     return x;
   }
 
@@ -189,6 +196,10 @@ class VioSimulator {
     m.gyro = Tg.lu().solve(omegaBody(t)) + b_g_ + (ng * cfg_.sigma_gyro / std::sqrt(dt));
     m.accel = Ta.lu().solve(rotation(t).inverse() * (acceleration(t) - math::gravity())) + b_a_ +
               (na * cfg_.sigma_accel / std::sqrt(dt));
+    if (std::isfinite(cfg_.temperature_start)) {
+      m.temperature = cfg_.temperature_start + (cfg_.temperature_rate * t);
+      m.accel += cfg_.temperature_rate * t * cfg_.accel_temp_slope;
+    }
     const Eigen::Vector3d wg(n(rng_), n(rng_), n(rng_));
     const Eigen::Vector3d wa(n(rng_), n(rng_), n(rng_));
     b_g_ += wg * cfg_.sigma_gyro_bias * std::sqrt(dt);

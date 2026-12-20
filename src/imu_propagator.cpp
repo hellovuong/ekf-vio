@@ -32,6 +32,7 @@ struct Deriv {
 // point drive the bias and intrinsics columns.
 struct StageIn {
   Eigen::Vector3d omega_c, a_c, omega_lin, a_lin;
+  double dT = 0.0;  // temperature change against the reference [K]
 };
 
 Deriv evalDeriv(const StageIn& in, const PVQ& pvq, const ImuPropagator::LinPoint& lin,
@@ -44,7 +45,8 @@ Deriv evalDeriv(const StageIn& in, const PVQ& pvq, const ImuPropagator::LinPoint
                                            lin.s_g, lin.m_g, lin.d_a);
   d.dPhi = F * Phi;
   d.dQ = F * Q + Q * F.transpose() + gqgt;
-  d.dGamma = F * Gamma + ImuPropagator::computeB(pvq.R.matrix(), in.omega_lin, in.a_lin);
+  d.dGamma =
+      F * Gamma + ImuPropagator::computeB(pvq.R.matrix(), in.omega_lin, in.a_lin, lin.d_a, in.dT);
   return d;
 }
 
@@ -84,26 +86,32 @@ ImuPropagator::Transition ImuPropagator::propagate(ImuState& x, const ImuData& i
     }
   }
 
+  // ── Temperature change, against the first reading that has one ─────────
+  if (std::isnan(temp_ref_) && std::isfinite(imu.temperature)) temp_ref_ = imu.temperature;
+
   // ── Corrected start / end / midpoint IMU readings ───────────────────────
   const Eigen::Matrix3d Tg = Eigen::Matrix3d::Identity() + gyroMatrix(x.s_g, x.m_g);
   const Eigen::Matrix3d Ta = Eigen::Matrix3d::Identity() + accelMatrix(x.d_a);
   const ImuData& first = has_prev_imu_ ? prev_imu_ : imu;
   StageIn s1;
   StageIn s4;
+  s1.dT = temperatureDelta(first);
+  s4.dT = temperatureDelta(imu);
   s1.omega_c = Tg * (first.gyro - x.b_g);
-  s1.a_c = Ta * (first.accel - x.b_a);
+  s1.a_c = Ta * (first.accel - x.b_a - (s1.dT * x.k_a));
   s4.omega_c = Tg * (imu.gyro - x.b_g);
-  s4.a_c = Ta * (imu.accel - x.b_a);
+  s4.a_c = Ta * (imu.accel - x.b_a - (s4.dT * x.k_a));
   // Readings at the linearisation point, for the bias and intrinsics columns
   s1.omega_lin = first.gyro - lin.b_g;
   s4.omega_lin = imu.gyro - lin.b_g;
-  s1.a_lin = first.accel - lin.b_a;
-  s4.a_lin = imu.accel - lin.b_a;
+  s1.a_lin = first.accel - lin.b_a - (s1.dT * lin.k_a);
+  s4.a_lin = imu.accel - lin.b_a - (s4.dT * lin.k_a);
   StageIn s2;
   s2.omega_c = 0.5 * (s1.omega_c + s4.omega_c);
   s2.a_c = 0.5 * (s1.a_c + s4.a_c);
   s2.omega_lin = 0.5 * (s1.omega_lin + s4.omega_lin);
   s2.a_lin = 0.5 * (s1.a_lin + s4.a_lin);
+  s2.dT = 0.5 * (s1.dT + s4.dT);
   const Eigen::Vector3d& omega_mid = s2.omega_c;
   const Eigen::Vector3d grav = g();
 
@@ -159,6 +167,11 @@ ImuPropagator::Transition ImuPropagator::propagate(ImuState& x, const ImuData& i
   return tr;
 }
 
+double ImuPropagator::temperatureDelta(const ImuData& imu) const {
+  if (!std::isfinite(imu.temperature) || std::isnan(temp_ref_)) return 0.0;
+  return imu.temperature - temp_ref_;
+}
+
 void ImuPropagator::applyFirstEstimates(ImuMat& Phi, const ImuState& x0, const ImuState& x1,
                                         double dt, const Eigen::Vector3d& g) {
   const Eigen::Matrix3d R0 = x0.T_wb.rotationMatrix();
@@ -176,8 +189,9 @@ void ImuPropagator::applyFirstEstimates(ImuMat& Phi, const ImuState& x0, const I
 //   v̇  = R·a + g           → F[3:6, 6:9]  = −R·[a]×,  F[3:6,12:15] = −R (I + D_a)
 //   θ̇  = ω                 → F[6:9, 6:9]  = −[ω]×,    F[6:9, 9:12] = −(I + D_g(s_lin, m_g)),
 //                          F[6:9,15:18] = diag(ω_meas − b_lin)
-// Intrinsics (not in F, in B):  ∂ω/∂m_g = O(u_g),  ∂a/∂d_a = L(u_a)
-//   → B[6:9, 0:6] = O(u_g),  B[3:6, 6:12] = R L(u_a)
+// Intrinsics (not in F, in B):  ∂ω/∂m_g = O(u_g),  ∂a/∂d_a = L(u_a),  ∂a/∂k_a = −(I + D_a) ΔT
+//   → B[6:9, 0:6] = O(u_g),  B[3:6, 6:12] = R L(u_a),  B[3:6, 12:15] = −R (I + D_a) ΔT
+//   (the k_a column is the b_a column of F times ΔT: the temperature term is a bias)
 // ---------------------------------------------------------------------------
 ImuMat ImuPropagator::computeF(const Eigen::Vector3d& omega_c, const Eigen::Vector3d& a_c,
                                const Eigen::Matrix3d& R, const Eigen::Vector3d& omega_lin,
@@ -194,10 +208,12 @@ ImuMat ImuPropagator::computeF(const Eigen::Vector3d& omega_c, const Eigen::Vect
 }
 
 ImuGamma ImuPropagator::computeB(const Eigen::Matrix3d& R, const Eigen::Vector3d& u_g,
-                                 const Eigen::Vector3d& u_a) {
+                                 const Eigen::Vector3d& u_a, const Eigen::Matrix<double, 6, 1>& d_a,
+                                 double dT) {
   ImuGamma B = ImuGamma::Zero();
   B.block<3, 6>(6, 0) = offDiagJacobian(u_g);
   B.block<3, 6>(3, 6) = R * lowerJacobian(u_a);
+  B.block<3, 3>(3, 12) = -dT * R * (Eigen::Matrix3d::Identity() + accelMatrix(d_a));
   return B;
 }
 

@@ -49,6 +49,7 @@ bool EurocReader::load() {
     get_logger()->warn("Failed to load IMU data");
     return false;
   }
+  loadTemperature();
 
   if (!loadCameraTimestamps(base_path_ + "/cam0", cam0_entries_)) {
     get_logger()->warn("Failed to load cam0 data");
@@ -135,6 +136,42 @@ bool EurocReader::loadImu() {
   }
 
   return !imu_data_.empty();
+}
+
+// ---------------------------------------------------------------------------
+// Optional IMU temperature (TUM-VI raw bags carry it, ~5 Hz).  Linear interpolation onto the
+// IMU samples, held constant past either end.  Without the file the readings keep NaN.
+void EurocReader::loadTemperature() {
+  std::ifstream ifs(base_path_ + "/imu0/temperature.csv");
+  if (!ifs.is_open()) return;
+  std::vector<std::pair<double, double>> temps;
+  std::string line;
+  while (std::getline(ifs, line)) {
+    line = trim(line);
+    if (line.empty() || line[0] == '#') continue;
+    const auto comma = line.find(',');
+    if (comma == std::string::npos) continue;
+    temps.emplace_back(ns_to_sec(std::stoll(line.substr(0, comma))),
+                       std::stod(line.substr(comma + 1)));
+  }
+  if (temps.empty()) return;
+  std::ranges::sort(temps);
+  std::size_t j = 0;
+  for (ImuData& d : imu_data_) {
+    while (j + 1 < temps.size() && temps[j + 1].first <= d.timestamp)
+      ++j;
+    if (d.timestamp <= temps.front().first) {
+      d.temperature = temps.front().second;
+    } else if (j + 1 >= temps.size()) {
+      d.temperature = temps.back().second;
+    } else {
+      const auto& [t0, T0] = temps[j];
+      const auto& [t1, T1] = temps[j + 1];
+      d.temperature = T0 + ((d.timestamp - t0) / (t1 - t0) * (T1 - T0));
+    }
+  }
+  get_logger()->info("IMU temperature: {} samples, {:.2f} to {:.2f} °C", temps.size(),
+                     imu_data_.front().temperature, imu_data_.back().temperature);
 }
 
 // ---------------------------------------------------------------------------

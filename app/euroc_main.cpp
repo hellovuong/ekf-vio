@@ -56,9 +56,11 @@ constexpr std::array<const char*, msckf::kCalibDim> kCalibNames = {
     "th_s_z",  "p_s_x",   "p_s_y",   "p_s_z",  "t_d",    "fx0",    "fy0",    "cx0",
     "cy0",     "k10",     "k20",     "k30",    "k40",    "fx1",    "fy1",    "cx1",
     "cy1",     "k11",     "k21",     "k31",    "k41"};
-// IMU intrinsics: off-diagonal gyro (row, column) then lower-triangular accelerometer
+// IMU intrinsics: off-diagonal gyro (row, column), lower-triangular accelerometer, then the
+// accelerometer bias temperature slope [m/s²/K]
 constexpr std::array<const char*, IMU_INTRINSICS_DIM> kImuIntrinsicsNames = {
-    "mg12", "mg13", "mg21", "mg23", "mg31", "mg32", "da11", "da21", "da22", "da31", "da32", "da33"};
+    "mg12", "mg13", "mg21", "mg23", "mg31", "mg32", "da11", "da21",
+    "da22", "da31", "da32", "da33", "ka_x", "ka_y", "ka_z"};
 
 // Calibration estimate with its standard deviations, for comparing sequences and as a start
 // for a later run.  Rotations as rotation vectors of the full rotation (not of the offset).
@@ -97,9 +99,9 @@ void writeCalibration(const std::string& path, const SchmidtMsckf& est) {
   f << "sigma: " << vec(sd) << "\n";
   if (est.imuIntrinsicsDim() > 0) {
     Eigen::VectorXd k(IMU_INTRINSICS_DIM);
-    k << est.state().m_g, est.state().d_a;
+    k << est.state().m_g, est.state().d_a, est.state().k_a;
     f << "# IMU intrinsics: gyro (I + D_g), D_g = diag(gyro scale) + these off-diagonal entries;\n"
-         "# accelerometer (I + D_a), D_a lower triangular\n";
+         "# accelerometer (I + D_a)(a - b_a - dT k_a), D_a lower triangular, k_a in m/s^2/K\n";
     f << "gyro_scale: " << vec(est.state().s_g) << "\n";
     f << "imu_intrinsics_names: [";
     for (std::size_t i = 0; i < kImuIntrinsicsNames.size(); ++i)

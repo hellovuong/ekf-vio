@@ -168,14 +168,14 @@ Optional states, each set in the `calibration:` block of the config as `fixed` (
 
 | Variable | Symbol | Dim | Config key |
 |---|---|---|---|
-| Gyro misalignment, accel scale and misalignment | `m_g`, `d_a` | 6 + 6 | `imu_intrinsics` |
+| Gyro misalignment, accel scale and misalignment, accel bias temperature slope | `m_g`, `d_a`, `k_a` | 6 + 6 + 3 | `imu_intrinsics` |
 | Left camera ← IMU | `θ_CI`, `p_CI` | 3 + 3 | `imu_extrinsics` |
 | Right camera ← left camera | `θ_S`, `p_S` | 3 + 3 | `stereo_extrinsics` |
 | Camera-IMU time offset | `t_d` | 1 | `time_offset` |
 | fx, fy, cx, cy of each camera | `ξ₀`, `ξ₁` | 4 + 4 | `intrinsics` |
 | k1..k4 of each camera (fisheye) | `ξ₀`, `ξ₁` | 4 + 4 | `distortion` |
 
-The covariance holds `[IMU 18 | IMU intrinsics 12 | camera calibration 29 | clones 6N | landmarks 3M]`,
+The covariance holds `[IMU 18 | IMU intrinsics 15 | camera calibration 29 | clones 6N | landmarks 3M]`,
 where the IMU-intrinsics block is left out when it is `fixed`, and the camera-calibration block when all
 five of its blocks are `fixed`. `config/tumvi_room.yaml` estimates the IMU intrinsics, both camera
 extrinsics and the time offset, and keeps the camera intrinsics and distortion at the dataset
@@ -194,8 +194,12 @@ The IMU drives the filter at ~200 Hz.  Corrected inputs:
 
 ```
 ω_c = (I + D_g)(ω_meas − b_g),   D_g = diag(s_g) + offdiag(m_g)   (angular velocity)
-a_c = (I + D_a)(a_meas − b_a),   D_a lower triangular (d_a)       (specific force)
+a_c = (I + D_a)(a_meas − b_a − ΔT k_a),   D_a lower triangular (d_a)   (specific force)
 ```
+
+`ΔT` is the IMU temperature change since the first reading, read from the optional
+`mav0/imu0/temperature.csv` (TUM-VI: `scripts/tumvi_temperature.py` takes it from the raw
+recordings). Without the file, or with `calibration.sigma_accel_temp: 0`, the term is off.
 
 With the IMU intrinsics `fixed` (zero), this is `ω_c = (1 + s_g) ∘ (ω_meas − b_g)` and `a_c = a_meas − b_a`.
 Gravity is `imu.gravity` (default 9.81 m/s², TUM-VI 9.8077).
