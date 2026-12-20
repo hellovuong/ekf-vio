@@ -9,6 +9,7 @@
 
 #include <cmath>
 #include <gtest/gtest.h>
+#include <numbers>
 #include <random>
 #include <vector>
 
@@ -42,9 +43,10 @@ struct Scene {
     const double sd = std::sqrt(kImuRate);
     ImuData m;
     m.timestamp = t;
-    const Eigen::Vector3d shake = vibration * Eigen::Vector3d(std::sin(2 * M_PI * 73.0 * t),
-                                                              std::sin(2 * M_PI * 31.0 * t + 1.0),
-                                                              std::sin(2 * M_PI * 73.0 * t + 2.0));
+    const Eigen::Vector3d shake =
+        vibration * Eigen::Vector3d(std::sin(2 * M_PI * 73.0 * t),
+                                    std::sin((2 * M_PI * 31.0 * t) + 1.0),
+                                    std::sin((2 * M_PI * 73.0 * t) + 2.0));
     m.accel = R_wb.inverse() * Eigen::Vector3d(0, 0, gravity) + b_a + shake + accel_ramp * t +
               sigma_a * sd * Eigen::Vector3d(n(rng), n(rng), n(rng));
     m.gyro = b_g + sigma_g * sd * Eigen::Vector3d(n(rng), n(rng), n(rng));
@@ -57,8 +59,8 @@ struct Scene {
       Feature f{};
       f.p_c.setZero();
       f.id = i;
-      f.u_l = 50.0 + 7.0 * i + pixel_rate.x() * t + n(rng);
-      f.v_l = 40.0 + 5.0 * i + pixel_rate.y() * t + n(rng);
+      f.u_l = 50.0 + (7.0 * i) + (pixel_rate.x() * t) + n(rng);
+      f.v_l = 40.0 + (5.0 * i) + (pixel_rate.y() * t) + n(rng);
       out.push_back(f);
     }
     return out;
@@ -95,15 +97,17 @@ Eigen::Vector3d tiltError(const Sophus::SO3d& R_est, const Sophus::SO3d& R_true)
 
 // ---------------------------------------------------------------------------
 TEST(StaticInitializerTest, RecoversTiltAndGyroBiasWithoutNoise) {
-  StaticInitializer::Params p;
-  StaticInitializer init(p);
+  StaticInitializer init(StaticInitializer::Params{});
   Scene s;
   s.R_wb = Sophus::SO3d::exp(Eigen::Vector3d(0.3, -0.2, 1.0));
   s.b_g = Eigen::Vector3d(0.05, -0.08, 0.02);
   s.sigma_a = s.sigma_g = s.pixel_noise = 0.0;
   std::mt19937 rng(1);
   const auto r = run(init, s, rng);
-  ASSERT_TRUE(r.has_value());
+  if (!r.has_value()) {
+    FAIL() << "not accepted";
+    return;
+  }
   EXPECT_EQ(init.status(), Status::kAccepted);
   EXPECT_NEAR(r->stamp, 1.0, 1e-9);
   EXPECT_LT(tiltError(r->x0.T_wb.so3(), s.R_wb).norm(), 1e-9);
@@ -158,7 +162,10 @@ TEST(StaticInitializerTest, ErrorsAreConsistentWithCovariance) {
     s.b_g = 0.05 * Eigen::Vector3d(n(rng), n(rng), n(rng));
     StaticInitializer init(p);
     const auto r = run(init, s, rng);
-    ASSERT_TRUE(r.has_value()) << "trial " << i << " status " << static_cast<int>(init.status());
+    if (!r.has_value()) {
+      FAIL() << "trial " << i << " status " << static_cast<int>(init.status());
+      return;
+    }
 
     // Error vector [tilt (2, in the plane normal to ẑ), δb_g (3), δb_a (3)]
     const Eigen::Vector3d z = r->x0.T_wb.so3().inverse() * Eigen::Vector3d::UnitZ();
@@ -194,7 +201,7 @@ TEST(StaticInitializerTest, ErrorsAreConsistentWithCovariance) {
 
 // Rotor vibration (EuRoC at rest: accel sample σ up to 1.1 m/s²) must not prevent the start
 TEST(StaticInitializerTest, AcceptsAVibratingPlatformAtRest) {
-  StaticInitializer::Params p;
+  const StaticInitializer::Params p;
   std::mt19937 rng(7);
   int accepted = 0;
   int inside = 0;
@@ -207,7 +214,8 @@ TEST(StaticInitializerTest, AcceptsAVibratingPlatformAtRest) {
     const auto r = run(init, s, rng, 2.0);
     if (!r) continue;
     ++accepted;
-    if (tiltError(r->x0.T_wb.so3(), s.R_wb).norm() < 3.0 * std::sqrt(2.0) * r->tilt_sigma) ++inside;
+    if (tiltError(r->x0.T_wb.so3(), s.R_wb).norm() < 3.0 * std::numbers::sqrt2 * r->tilt_sigma)
+      ++inside;
   }
   EXPECT_EQ(accepted, trials);
   EXPECT_GE(inside, trials * 99 / 100);
@@ -249,7 +257,7 @@ TEST(StaticInitializerTest, NeedsEnoughFeaturesAndAFullWindow) {
   EXPECT_EQ(init.status(), Status::kFewFeatures);
 
   StaticInitializer early(StaticInitializer::Params{});
-  Scene ok;
+  const Scene ok;
   EXPECT_FALSE(run(early, ok, rng, 0.9).has_value());  // shorter than the window
   EXPECT_EQ(early.status(), Status::kWaiting);
 }

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <ekf_vio/math_utils.hpp>
+#include <utility>
 
 namespace ekf_vio {
 
@@ -15,13 +16,13 @@ namespace {
 constexpr double kEarthRate = 7.292e-5;  // rad/s, not modelled: part of the gyro-bias variance
 }  // namespace
 
-StaticInitializer::StaticInitializer(const Params& params, const ImuState& prior)
-    : params_(params), prior_(prior) {}
+StaticInitializer::StaticInitializer(const Params& params, ImuState prior)
+    : params_(params), prior_(std::move(prior)) {}
 
 void StaticInitializer::addImu(const ImuData& imu) {
   imu_.push_back(imu);
   // Keep a little more than one window: frames arrive after the samples they need
-  while (imu_.back().timestamp - imu_.front().timestamp > 2.0 * params_.window + 1.0)
+  while (imu_.back().timestamp - imu_.front().timestamp > (2.0 * params_.window) + 1.0)
     imu_.pop_front();
 }
 
@@ -160,7 +161,7 @@ StaticInitializer::Result StaticInitializer::solve(const Eigen::Vector3d& accel_
   P.block<3, 3>(12, 12) = P_ba;
   P.block<3, 3>(15, 15) = I3 * params_.gyro_scale_var;
   r.P0 = P;
-  r.tilt_sigma = std::sqrt((P_ba(0, 0) + C_a.diagonal().maxCoeff()) / (g * g) + params_.yaw_var);
+  r.tilt_sigma = std::sqrt(((P_ba(0, 0) + C_a.diagonal().maxCoeff()) / (g * g)) + params_.yaw_var);
   return r;
 }
 

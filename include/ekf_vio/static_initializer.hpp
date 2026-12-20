@@ -85,7 +85,7 @@ class StaticInitializer {
 
   // `prior` gives the values the window does not observe: accel bias, gyro scale and the IMU
   // intrinsics.
-  explicit StaticInitializer(const Params& params, const ImuState& prior = ImuState{});
+  explicit StaticInitializer(const Params& params, ImuState prior = ImuState{});
 
   void addImu(const ImuData& imu);
   // Features of the frame at `stamp` (left pixels, by id).  Returns the initial state once
