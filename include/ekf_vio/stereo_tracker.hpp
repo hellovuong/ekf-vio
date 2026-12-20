@@ -65,6 +65,18 @@ class StereoTracker {
       double min_tracked_ratio = 0.5;
     } prior;
 
+    // Grid detection: every frame, the best corner of each empty cell, so tracks stay spread
+    // over the image instead of bunching on the strongest texture.  Off: the strongest corners
+    // are added only when fewer than max_features / 2 are tracked.
+    struct Grid {
+      bool enabled = false;
+      int cell = 24;              // cell size [px]
+      int fast_threshold = 7;     // FAST threshold of the grid pass (weak-texture cells too)
+      int max_per_cell = 2;       // cap when cells are filled beyond one corner
+      double min_distance = 8.0;  // [px] from every tracked or chosen corner
+      bool shi_tomasi = true;     // rank by the smaller gradient eigenvalue, not FAST response
+    } grid;
+
     // Debug image saving (empty = disabled)
     // Saves debug_save_count frames starting at debug_save_start_frame:
     //   <dir>/flow_NNNN.png   — temporal LK flow (arrows prev→curr, blue = new detections)
@@ -138,6 +150,8 @@ class StereoTracker {
  private:
   // Detect new FAST corners in regions sparse of existing tracks
   void detectNew(const cv::Mat& img, std::vector<cv::Point2f>& pts);
+  void detectGrid(const cv::Mat& img, const std::vector<cv::Point2f>& tracked,
+                  std::vector<cv::Point2f>& pts);
 
   // Stereo match via horizontal LK optical flow (rectified stereo assumed).
   // Fast pyramid-based; uses left pixel as initial guess for right.
@@ -201,6 +215,7 @@ class StereoTracker {
 
   // Cached FAST detector — avoids create() allocation on every detectNew() call
   cv::Ptr<cv::FastFeatureDetector> fast_detector_;
+  cv::Ptr<cv::FastFeatureDetector> grid_detector_;  // Params::Grid::fast_threshold
 
   // Previous frame data
   // Pyramid is pre-built and stored so the next temporal LK call reuses it

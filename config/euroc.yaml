@@ -65,6 +65,14 @@ tracker:
   use_lk_stereo:      false  # true = LK optical-flow stereo; false = ZNCC patch matching (default)
   ransac_thresh_px:     1.0   # E-matrix RANSAC inlier threshold (px)
   epipolar_thresh_px: 3.0   # max vertical disparity for rectified stereo (px)
+  grid:                       # keypoint distribution (docs/ekf_vio_math.md §18)
+    enabled:          true      # every frame, best corner of each empty cell (off: strongest
+                                # corners only when fewer than max_features / 2 are tracked)
+    cell:             24        # cell size (px)
+    fast_threshold:   7         # FAST threshold of the grid pass: weak-texture cells too
+    max_per_cell:     2
+    min_distance:     8.0       # px from every tracked or chosen corner
+    shi_tomasi:       true      # rank corners by the smaller gradient eigenvalue
   motion_prior:               # camera motion predicted by the filter (docs/ekf_vio_math.md §17)
     enabled:          true
     lk_win_size:      15        # optical flow window when it starts at the predicted pixel (px)

@@ -277,7 +277,10 @@ update. A landmark is marginalised when the tracker loses it or its residual fai
 ## Feature Tracker
 
 The `StereoTracker` uses:
-1. **FAST** corner detection for new features (masked around existing tracks)
+1. **FAST** corner detection for new features (masked around existing tracks). With **grid
+   detection** (`tracker.grid`, on by default) every frame adds the best corner of each empty
+   24 px cell (FAST threshold 7, so weak texture too), ranked by the Shi-Tomasi score, at most 2
+   per cell and 8 px apart, instead of the strongest corners only when half the tracks are lost
 2. **Lucas-Kanade** optical flow for temporal tracking (left_prev → left_curr). With the
    **motion prior** (`tracker.motion_prior`, on by default) the runner predicts the left camera's
    motion from the filter state and the IMU readings up to the new exposure, and each feature's
