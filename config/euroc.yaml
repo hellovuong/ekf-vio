@@ -65,6 +65,14 @@ tracker:
   use_lk_stereo:      false  # true = LK optical-flow stereo; false = ZNCC patch matching (default)
   ransac_thresh_px:     1.0   # E-matrix RANSAC inlier threshold (px)
   epipolar_thresh_px: 3.0   # max vertical disparity for rectified stereo (px)
+  motion_prior:               # camera motion predicted by the filter (docs/ekf_vio_math.md §17)
+    enabled:          true
+    lk_win_size:      15        # optical flow window when it starts at the predicted pixel (px)
+    lk_max_level:     1         # pyramid levels above the base when it starts there
+    gate:             false     # true: the gate below replaces the essential-matrix RANSAC
+    gate_px:          1.0       # outlier gate: angle from the predicted epipolar arc, in px at f
+    gate_sigma_t:     0.003     # m, translation error of the prediction: gate + f λ σ_t
+    min_inlier_ratio: 0.5       # fewer tracks pass the gate: essential-matrix RANSAC this frame
 
 # ── Initial Covariance (diagonal blocks, variances) ───────────
 # The EuRoC runner initialises from the ground-truth state (pose, velocity and

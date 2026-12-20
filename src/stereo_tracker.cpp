@@ -4,6 +4,7 @@
 #include "ekf_vio/stereo_tracker.hpp"
 
 #include "ekf_vio/logging.hpp"
+#include "ekf_vio/motion_prior.hpp"
 
 #include <spdlog/common.h>
 
@@ -45,37 +46,67 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
 
   const int n_prev = static_cast<int>(prev_pts_.size());
 
+  // The pyramid of this image serves the optical flow now and as the previous one next frame
+  cv::buildOpticalFlowPyramid(img_left, cur_pyramid_,
+                              cv::Size(params_.lk_win_size, params_.lk_win_size),
+                              params_.lk_max_level);
+  const std::optional<Sophus::SE3d> prior = std::exchange(prior_, std::nullopt);
+
   if (!prev_pyramid_.empty() && !prev_pts_.empty()) {
     std::vector<float> err;
     const cv::TermCriteria criteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 30, 0.01);
-    // Pass the pre-built pyramid so OpenCV skips rebuilding it for prevImg.
-    // clang-format off
-    cv::calcOpticalFlowPyrLK(prev_pyramid_, img_left, prev_pts_, curr_pts, status_temporal, err,
-                             cv::Size(params_.lk_win_size, params_.lk_win_size),
-                             params_.lk_max_level, criteria);
-    // TODO:
-    // if not suffienct match increase win_size
-    // clang-format on
+    const CameraModel cam = leftCamera(img_left.size());
+    std::vector<double> lambdas;
+    stats_.prior_used = prior.has_value();
+    if (prior) {
+      // Start at the predicted pixel: a small window and one level above the base reach it
+      predictWithPrior(cam, *prior, curr_pts, lambdas);
+      const int win = params_.prior.lk_win_size;
+      cv::calcOpticalFlowPyrLK(prev_pyramid_, cur_pyramid_, prev_pts_, curr_pts, status_temporal,
+                               err, cv::Size(win, win),
+                               std::min(params_.prior.lk_max_level, params_.lk_max_level), criteria,
+                               cv::OPTFLOW_USE_INITIAL_FLOW);
+    } else {
+      cv::calcOpticalFlowPyrLK(prev_pyramid_, cur_pyramid_, prev_pts_, curr_pts, status_temporal,
+                               err, cv::Size(params_.lk_win_size, params_.lk_win_size),
+                               params_.lk_max_level, criteria);
+    }
+    // A point that left the image is lost, whatever the flow status says
+    for (std::size_t i = 0; i < curr_pts.size(); ++i) {
+      if (status_temporal[i] != 0 &&
+          !cam.inImage(Eigen::Vector2d(curr_pts[i].x, curr_pts[i].y), 1.0))
+        status_temporal[i] = 0;
+    }
 
     auto n_lk_ok = std::ranges::count_if(status_temporal, [](auto s) { return s > 0; });
-    get_logger()->debug("[Tracker] temporal LK: {}/{} tracked", n_lk_ok, n_prev);
+    get_logger()->debug("[Tracker] temporal LK: {}/{} tracked{}", n_lk_ok, n_prev,
+                        prior ? " (predicted)" : "");
     status_lk = status_temporal;
 
-    // Reject outliers via E matrix RANSAC
-    if (curr_pts.size() >= 5) {
+    // Outliers: the prior's epipolar arc if there is a prior and most tracks pass it,
+    // essential-matrix RANSAC otherwise
+    bool use_ransac = !prior.has_value() || !params_.prior.gate;
+    if (prior && params_.prior.gate) {
+      const int passed = gateWithPrior(cam, *prior, curr_pts, lambdas, status_temporal);
+      if (n_lk_ok >= 5 && static_cast<double>(passed) <
+                              params_.prior.min_inlier_ratio * static_cast<double>(n_lk_ok)) {
+        get_logger()->debug("[Tracker] prior gate: {}/{} passed, RANSAC instead", passed, n_lk_ok);
+        status_temporal = status_lk;
+        stats_.gate_fallback = true;
+        use_ransac = true;
+      }
+    }
+    if (use_ransac && curr_pts.size() >= 5) {
       if (rig_) {
         rejectOutliersOnRays(prev_pts_, curr_pts, status_temporal);
       } else {
         rejectOutliers(prev_pts_, curr_pts, status_temporal);
       }
-
-      int n_after_ransac = 0;
-      if (get_logger()->should_log(spdlog::level::debug)) {
-        for (auto s : status_temporal)
-          n_after_ransac += static_cast<int>(s > 0);
-        get_logger()->debug("[Tracker] E-RANSAC: {}/{} inliers ({} rejected)", n_after_ransac,
-                            n_lk_ok, n_lk_ok - n_after_ransac);
-      }
+    }
+    if (get_logger()->should_log(spdlog::level::debug)) {
+      const auto n_in = std::ranges::count_if(status_temporal, [](auto s) { return s > 0; });
+      get_logger()->debug("[Tracker] outliers: {}/{} inliers ({} rejected)", n_in, n_lk_ok,
+                          n_lk_ok - n_in);
     }
   }
 
@@ -138,9 +169,7 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
              PointOutcome::kTracked);
     }
     stats_.output = static_cast<int>(features.size());
-    cv::buildOpticalFlowPyramid(img_left, prev_pyramid_,
-                                cv::Size(params_.lk_win_size, params_.lk_win_size),
-                                params_.lk_max_level);
+    std::swap(prev_pyramid_, cur_pyramid_);
     prev_pts_ = kept;
     prev_ids_.clear();
     for (const auto& f : features)
@@ -173,6 +202,7 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
   // -----------------------------------------------------------------------
   std::vector<cv::Point2f> good_left_pts;
   prev_pts_.clear();
+  std::unordered_map<int, double> next_range;
 
   int n_disparity_fail = 0;
   int n_depth_fail = 0;
@@ -213,12 +243,14 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
     feat.v_r = v_r;
     feat.p_c = p_c;
     features.push_back(feat);
+    next_range[feat.id] = 1.0 / p_c.norm();
     record(feat.id, origin_all[i], left_pts_all[i],
            ids_all[i] >= 0 ? PointOutcome::kTracked : PointOutcome::kNew);
 
     good_left_pts.push_back(left_pts_all[i]);
   }
 
+  inv_range_ = std::move(next_range);
   stats_.disparity_failed = n_disparity_fail;
   stats_.depth_failed = n_depth_fail;
   stats_.output = static_cast<int>(features.size());
@@ -230,11 +262,8 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
   // -----------------------------------------------------------------------
   // 6. Update state for next iteration
   // -----------------------------------------------------------------------
-  // Build and cache the pyramid for img_left so the next temporal LK call
-  // can use it directly without rebuilding (saves one pyramid build/frame).
-  cv::buildOpticalFlowPyramid(img_left, prev_pyramid_,
-                              cv::Size(params_.lk_win_size, params_.lk_win_size),
-                              params_.lk_max_level);
+  // The pyramid of this image is the previous one for the next temporal flow
+  std::swap(prev_pyramid_, cur_pyramid_);
   prev_pts_ = good_left_pts;
   prev_ids_.clear();
   for (const auto& f : features)
@@ -404,6 +433,81 @@ Eigen::Vector3d StereoTracker::triangulate(double u_l, double v_l, double u_r) c
   const double X = (u_l - cam_.cx) * Z / cam_.fx;
   const double Y = (v_l - cam_.cy) * Z / cam_.fy;
   return {X, Y, Z};
+}
+
+// ---------------------------------------------------------------------------
+// Motion prior (frontend stage 1)
+// ---------------------------------------------------------------------------
+CameraModel StereoTracker::leftCamera(const cv::Size& size) const {
+  if (rig_) return rig_->cam0;
+  return CameraModel::pinhole(cam_.fx, cam_.fy, cam_.cx, cam_.cy, size.width, size.height);
+}
+
+// û = π(R b + λ t) for a point at inverse range λ on the unit ray b of the previous pixel.
+// A track without a range uses the median of the others (all ranges unknown: λ = 0, rotation
+// only); a prediction that leaves the image falls back to rotation only, then to the
+// previous pixel.
+void StereoTracker::predictWithPrior(const CameraModel& cam, const Sophus::SE3d& T,
+                                     std::vector<cv::Point2f>& predicted,
+                                     std::vector<double>& lambdas) const {
+  const std::size_t n = prev_pts_.size();
+  predicted = prev_pts_;
+  lambdas.assign(n, -1.0);
+  std::vector<double> known;
+  for (std::size_t i = 0; i < n; ++i) {
+    const auto it = inv_range_.find(prev_ids_[i]);
+    if (it != inv_range_.end() && it->second > 0.0) {
+      lambdas[i] = it->second;
+      known.push_back(it->second);
+    }
+  }
+  double median = 0.0;
+  if (!known.empty()) {
+    const auto mid = known.begin() + static_cast<std::ptrdiff_t>(known.size() / 2);
+    std::nth_element(known.begin(), mid, known.end());
+    median = *mid;
+  }
+  for (std::size_t i = 0; i < n; ++i) {
+    if (lambdas[i] < 0.0) lambdas[i] = median;
+    Eigen::Vector3d b;
+    if (!cam.unproject(Eigen::Vector2d(prev_pts_[i].x, prev_pts_[i].y), b)) continue;
+    b.normalize();
+    const Eigen::Vector3d rb = T.so3() * b;
+    Eigen::Vector2d uv;
+    if ((cam.project(rb + (lambdas[i] * T.translation()), uv) && cam.inImage(uv, 1.0)) ||
+        (cam.project(rb, uv) && cam.inImage(uv, 1.0)))
+      predicted[i] = cv::Point2f(static_cast<float>(uv.x()), static_cast<float>(uv.y()));
+  }
+}
+
+// Keep a track if f·d ≤ gate_px + f·λ·σ_t, d the angle of its new ray from the epipolar arc
+// (angleToEpipolarArc) and f the focal length: the gate in pixels at the image centre,
+// widened by the image motion that a translation error σ_t causes at inverse range λ.
+int StereoTracker::gateWithPrior(const CameraModel& cam, const Sophus::SE3d& T,
+                                 const std::vector<cv::Point2f>& curr,
+                                 const std::vector<double>& lambdas,
+                                 std::vector<uchar>& status) const {
+  const double f = cam.intrinsics()(0);
+  const double lambda_max = 1.0 / params_.prior.min_range;
+  int passed = 0;
+  for (std::size_t i = 0; i < status.size(); ++i) {
+    if (!status[i]) continue;
+    Eigen::Vector3d b0;
+    Eigen::Vector3d b1;
+    if (!cam.unproject(Eigen::Vector2d(prev_pts_[i].x, prev_pts_[i].y), b0) ||
+        !cam.unproject(Eigen::Vector2d(curr[i].x, curr[i].y), b1)) {
+      status[i] = 0;
+      continue;
+    }
+    const double d = angleToEpipolarArc(b0, b1, T, lambda_max);
+    const double gate = params_.prior.gate_px + (f * lambdas[i] * params_.prior.gate_sigma_t);
+    if (f * d > gate) {
+      status[i] = 0;
+    } else {
+      ++passed;
+    }
+  }
+  return passed;
 }
 
 // ---------------------------------------------------------------------------

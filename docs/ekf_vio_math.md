@@ -1359,9 +1359,86 @@ one frame later, which shows how much single runs there vary.
   over room 3 starts 2–10, local runs: 0.0079° against 0.0010° with 3 rows). Modelling the correlation (`σ²[[I, C], [C, I]]`, `ρ` = 0.4 / 0.7)
   lowered the yaw NEES in 5 of 6 rooms but gave mixed ATE and a worse magistrale 2, so it is not
   used.
-- **Edge tracks on fisheye input** (section 15).
+- **Edge tracks on fisheye input** (section 15). They also keep the epipolar-arc gate of the
+  motion prior off (section 17).
 - **Single runs on magistrale 2** vary by more than 1 m of ATE between nearly identical
   configurations, so ranking small changes there needs several runs.
+
+## 17. Motion Prior for the Tracker
+
+The filter knows the camera motion between two frames before the second image is tracked. The
+runner (`tracker.motion_prior`) gives it to the tracker, which starts the optical flow of each
+feature at its predicted pixel. Study and measurements behind the design:
+[frontend study](https://claude.ai/artifact/CqgVnCGgexBjSkzjmvJdHB).
+
+**Relative motion.** With `T_wb0` the body pose at the previous frame's exposure (its pose after
+the update, or a prediction if the filter has not reached that frame yet) and `T_wb1` a mean-only
+propagation of the current state to the new exposure `t + t̂_d` over the buffered IMU readings
+(same RK4 integrator, biases and IMU intrinsics of the state, no covariance,
+`ImuMeanPredictor`), the left camera moves by
+
+```
+T_c1c0 = T_ci T_wb1⁻¹ T_wb0 T_ci⁻¹ = (R, t)
+```
+
+**Predicted pixel.** A feature on the unit ray `b` of its previous pixel, at inverse range `λ`
+(from its last stereo match), is `b/λ` in the previous camera. Its new pixel, with the projection's
+scale invariance, is
+
+```
+û = π₀(R b + λ t)
+```
+
+A track without a range uses the median `λ` of the frame; with no range at all, `λ = 0`
+(rotation only). `λ` changes to `λ / ‖R b + λ t‖` in the new frame.
+
+**Error of the prediction**, to first order, with `f` the focal length:
+
+```
+δû ≈ J_π (−[R b]× δθ + λ δt + t δλ),     ‖J_π‖ ≈ f
+```
+
+Over a 50 ms TUM-VI frame interval the terms are: gyro bias error 10⁻³ rad/s → 0.01 px; time offset
+error 1 ms at 20 rad/s² → 0.2 px; velocity error 5 cm/s at 2 m → 0.2 px; 10 % range error at 2 m
+and 1 m/s → 0.5 px. Leaving out the translation, as rotation-only predictors do, costs 4.8 px in the
+same case. Measured on room 1 (526,000 tracks): the distance from the starting guess to the flow's
+result is 13.1 px median and 33.8 px at the 99th percentile from the previous pixel, 3.0 / 10.9 px
+with the gyro rotation alone, 0.12 / 1.33 px with `π₀(R b + λ t)`.
+
+**Flow.** Each pyramid level doubles the reach of Lucas-Kanade. From the prediction the flow
+uses a 15 px window and one level above the base (`lk_win_size`, `lk_max_level` of
+`motion_prior`) instead of 21 px and three. The pyramid of each image is built once and kept as the
+previous one for the next frame.
+
+**Epipolar-arc gate (optional, `gate: true`).** A static point seen along `b` must appear in the
+new frame on the arc of directions
+
+```
+a(λ) = (R b + λ t) / ‖R b + λ t‖,     λ ∈ [0, 1/r_min]
+```
+
+A track is kept if `f d ≤ gate_px + f λ σ_t`, with `d` the angle of its new ray from the arc
+(the out-of-plane angle where the ray projects onto the arc, the angle to the nearer end otherwise)
+and `σ_t` the translation error allowed for the prediction. A frame in which fewer than
+`min_inlier_ratio` of the tracks pass uses RANSAC instead. Unlike RANSAC the gate bounds the range,
+has no degenerate case under pure rotation (a synthetic turn: RANSAC passes 4 % wrong tracks, the
+gate none) and costs 0.03 ms instead of 1.6 ms. It is **off by default**: it is uniform in angle,
+and on raw magistrale 2 it keeps fisheye edge tracks that the RANSAC threshold on `x/z` drops
+(section 15). There the error grew from 3.19 to 4.06 m (six starts, ±0.5 m spread), while
+prediction with RANSAC gave 3.47 m.
+
+**Results** (`config/tumvi_room.yaml`; rooms: mean ± standard deviation over six starts;
+magistrale 2: six starts from its first ground-truth frame; RPE over 10 frames):
+
+| | room1 ATE | room2 ATE | room3 ATE | rooms RPE trans | magistrale 2 ATE | Track (room1) |
+|---|---|---|---|---|---|---|
+| No prior | 0.081 ± 0.024 | 0.059 ± 0.007 | 0.099 ± 0.013 | 1.05 cm | 3.19 ± 0.48 | 6.6 ms |
+| **Prior, RANSAC (default)** | 0.071 ± 0.006 | 0.063 ± 0.007 | 0.076 ± 0.004 | 0.91 cm | 3.47 ± 0.57 | 5.8 ms |
+| Prior and gate | 0.070 ± 0.005 | 0.053 ± 0.014 | 0.074 ± 0.003 | 0.84 cm | 4.06 ± 0.54 | 4.7 ms |
+
+EuRoC (60 s subsets, one run, ATE / RPE trans / RPE rot): V1_01 0.077 m / 2.41 cm / 0.239° without
+the prior, 0.076 m / 2.37 cm / 0.236° with it; V1_02 0.064 m / 2.23 cm / 0.195° and 0.061 m /
+2.09 cm / 0.174°. With `motion_prior.enabled: false` the output is identical to before.
 
 ---
 

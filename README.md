@@ -278,7 +278,11 @@ update. A landmark is marginalised when the tracker loses it or its residual fai
 
 The `StereoTracker` uses:
 1. **FAST** corner detection for new features (masked around existing tracks)
-2. **Lucas-Kanade** optical flow for temporal tracking (left_prev → left_curr)
+2. **Lucas-Kanade** optical flow for temporal tracking (left_prev → left_curr). With the
+   **motion prior** (`tracker.motion_prior`, on by default) the runner predicts the left camera's
+   motion from the filter state and the IMU readings up to the new exposure, and each feature's
+   flow starts at its predicted pixel `π(R b + λ t)` (`b` its ray, `λ` its inverse range), with a
+   15 px window and one pyramid level above the base instead of 21 px and three
 3. **Stereo matching** left_curr → right_curr:
    - rectified pinhole input (EuRoC): ZNCC search along the same row with parabolic sub-pixel peak,
      then a 2-D Lucas-Kanade refinement that also gives `v_r` (`use_lk_stereo: true` switches to LK flow);
@@ -286,7 +290,11 @@ The `StereoTracker` uses:
      `c(λ) = π₁(R_S b + λ p_S)` of the filter's current left-right transform, refines with 2-D LK,
      and gates the distance from the curve by `max(1 px, 3σ)` from the filter's covariance of that
      transform. Features without a right match are kept as left-only observations.
-4. **Essential-matrix RANSAC** for outlier rejection (on normalised rays for the fisheye)
+4. **Essential-matrix RANSAC** for outlier rejection (on normalised rays for the fisheye). The
+   motion prior offers a cheaper gate on the angle between a track's new ray and the epipolar arc
+   that the predicted motion allows (`motion_prior.gate`, off by default because it keeps fisheye
+   edge tracks that RANSAC drops). See the [Mathematical Reference](docs/ekf_vio_math.md),
+   section 17
 5. **Triangulation** for 3-D initialisation (rectified formula, or the matcher's range on the ray)
 
 ---
@@ -303,6 +311,7 @@ ekf-vio/
 │   ├── msckf_math.hpp         # Rig projection and Jacobians, triangulation, nullspace projection
 │   ├── sequencer.hpp          # Orders IMU samples and frames by exposure time (time offset)
 │   ├── guided_matcher.hpp     # Left-to-right matching along the epipolar curve
+│   ├── motion_prior.hpp       # IMU mean prediction and the epipolar-arc gate for the tracker
 │   ├── schmidt_msckf.hpp      # SchmidtMsckf estimator (clones, Schmidt landmarks, update)
 │   ├── stereo_tracker.hpp     # LK tracking, triangulation, RANSAC
 │   ├── stereo_rectifier.hpp   # Stereo rectification from calibration config
@@ -313,6 +322,7 @@ ekf-vio/
 │   ├── imu_propagator.cpp
 │   ├── camera_model.cpp
 │   ├── guided_matcher.cpp
+│   ├── motion_prior.cpp
 │   ├── msckf_math.cpp
 │   ├── schmidt_msckf.cpp
 │   ├── stereo_tracker.cpp     # LK tracking, triangulation, RANSAC
@@ -326,6 +336,7 @@ ekf-vio/
 │   ├── calibration_test.cpp   # Online calibration and IMU intrinsics in the simulator
 │   ├── camera_model_test.cpp  # Projection, Jacobians, round trips
 │   ├── guided_matcher_test.cpp
+│   ├── motion_prior_test.cpp
 │   ├── sequencer_test.cpp
 │   ├── config_test.cpp
 │   ├── sim/                   # Synthetic stereo-VIO simulator + sim_nees tool

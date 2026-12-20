@@ -97,6 +97,11 @@ class ImuPropagator {
 
   // Forget the buffered previous reading (next step uses zero-order hold).
   void reset() { has_prev_imu_ = false; }
+  // Use `m` as the reading at the start of the next step (its timestamp is the start time).
+  void setPreviousReading(const ImuData& m) {
+    prev_imu_ = m;
+    has_prev_imu_ = true;
+  }
 
   // Continuous-time error-state Jacobian F (18×18) at rotation R, for the corrected
   // readings omega_c = (I + D_g)(ω_meas − b_g) and a_c = (I + D_a)(a_meas − b_a).

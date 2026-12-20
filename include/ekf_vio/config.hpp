@@ -74,6 +74,10 @@ struct TrackerConfig {
   double epipolar_thresh_px = 3.0;
   double min_zncc = 0.8;           // fisheye left-to-right matcher (stage 5)
   double max_detect_theta = 1.45;  // fisheye: detect within this angle of the axis [rad]
+  // Motion prior from the filter (optional block tracker.motion_prior): predicted optical flow
+  // and the epipolar-arc gate instead of RANSAC.  See StereoTracker::Params::Prior.
+  bool motion_prior = true;
+  StereoTracker::Params::Prior prior;
 };
 
 struct InitialCovarianceConfig {
@@ -224,6 +228,17 @@ inline Config loadConfig(const std::string& path) {
     cfg.tracker.epipolar_thresh_px = tr["epipolar_thresh_px"].as<double>();
   if (tr["min_zncc"]) cfg.tracker.min_zncc = tr["min_zncc"].as<double>();
   if (tr["max_detect_theta"]) cfg.tracker.max_detect_theta = tr["max_detect_theta"].as<double>();
+  if (const auto& mp = tr["motion_prior"]) {
+    auto& pr = cfg.tracker.prior;
+    if (mp["enabled"]) cfg.tracker.motion_prior = mp["enabled"].as<bool>();
+    if (mp["lk_win_size"]) pr.lk_win_size = mp["lk_win_size"].as<int>();
+    if (mp["lk_max_level"]) pr.lk_max_level = mp["lk_max_level"].as<int>();
+    if (mp["gate"]) pr.gate = mp["gate"].as<bool>();
+    if (mp["gate_px"]) pr.gate_px = mp["gate_px"].as<double>();
+    if (mp["gate_sigma_t"]) pr.gate_sigma_t = mp["gate_sigma_t"].as<double>();
+    if (mp["min_range"]) pr.min_range = mp["min_range"].as<double>();
+    if (mp["min_inlier_ratio"]) pr.min_inlier_ratio = mp["min_inlier_ratio"].as<double>();
+  }
 
   // Initial covariance
   const auto& ic = root["initial_covariance"];
@@ -255,6 +270,7 @@ inline StereoTracker::Params toTrackerParams(const TrackerConfig& tc) {
   p.epipolar_thresh_px = tc.epipolar_thresh_px;
   p.guided.min_zncc = tc.min_zncc;
   p.max_detect_theta = tc.max_detect_theta;
+  p.prior = tc.prior;
   return p;
 }
 

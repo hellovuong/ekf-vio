@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased: motion prior for the tracker (frontend stage 1)
+
+- **Predicted optical flow.** The runner predicts the left camera's motion from the filter state
+  and the IMU readings up to the new exposure (`ImuMeanPredictor`, `cameraMotion`) and calls
+  `StereoTracker::setMotionPrior` before each frame. Each feature's flow starts at
+  `π(R b + λ t)` (its ray `b`, inverse range `λ`), 0.12 px median from where it lands against
+  13 px from the previous pixel, so it runs with a 15 px window and one pyramid level above the
+  base. The current image's pyramid is built once and reused as the previous one.
+- **Epipolar-arc gate** (`tracker.motion_prior.gate`, off by default): rejects tracks by the angle
+  of their new ray from the arc `(R b + λ t)/‖·‖`, `λ ∈ [0, 1/r_min]`, instead of the
+  essential-matrix RANSAC, with a RANSAC fallback for a frame where fewer than half pass. Off
+  because on magistrale 2 it keeps fisheye edge tracks that RANSAC drops (3.19 → 4.06 m).
+- **Result** (`docs/ekf_vio_math.md` §17): TUM-VI rooms 1–3, mean of six starts, ATE 0.081 / 0.059 /
+  0.099 → 0.071 / 0.063 / 0.076 m, RPE trans 1.05 → 0.91 cm, spread over starts down in rooms 1 and
+  3; tracker 6.6 → 5.8 ms per frame. EuRoC V1_01 and V1_02 slightly better on every metric.
+  `tracker.motion_prior.enabled: false` reproduces the previous output exactly.
+
 ## Unreleased: cost of first estimates (FEJ++ phase 2, diagnostics only)
 
 - **FEJ cost diagnostics.** `SchmidtMsckf::setFejDiagnostics(true)` logs per update the clone gaps
