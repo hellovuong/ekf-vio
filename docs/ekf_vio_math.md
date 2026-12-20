@@ -1420,7 +1420,9 @@ RANSAC, and the result with more inliers is kept, so a diverging filter cannot t
 down with it (`lk_fallback` in the tracker's statistics; a synthetic 0.1 rad error keeps as many
 correct tracks as no prior). On TUM-VI the test also fires in the few frames after an
 auto-exposure step (about 2× in brightness), where most tracks are lost with or without the
-prior; there the prior's result has as many inliers and stays.
+prior. There the two flows land on the same pixels where both converge, so before the second
+RANSAC the fallback checks that: if at least half of the points tracked by both agree to 1 px, the
+prior is sound and its result stays.
 
 **Bookkeeping** (`MotionPriorSource`). The filter runs behind the tracker: a frame waits in the
 sequencer until the IMU covers its exposure. When a frame is tracked the filter has either updated

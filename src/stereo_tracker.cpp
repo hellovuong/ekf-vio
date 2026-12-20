@@ -134,23 +134,35 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
         if (full_lk[i] != 0 && !cam.inImage(Eigen::Vector2d(full_pts[i].x, full_pts[i].y), 1.0))
           full_lk[i] = 0;
       }
+      // Where both flows converged, a sound prior lands where the flow without it does.  If
+      // most agree to a pixel, the tracks were lost for another reason (an exposure step) and
+      // the prior's result stands, without a second RANSAC.
+      int both = 0;
+      int agree = 0;
+      for (std::size_t i = 0; i < full_pts.size(); ++i) {
+        if (full_lk[i] == 0 || status_lk[i] == 0) continue;
+        ++both;
+        const cv::Point2f d = full_pts[i] - curr_pts[i];
+        agree += static_cast<int>((d.x * d.x) + (d.y * d.y) < 1.0f);
+      }
+      const bool prior_sound = both > 0 && 2 * agree >= both;
       std::vector<uchar> full_in = full_lk;
-      if (full_pts.size() >= 5) {
+      if (!prior_sound && full_pts.size() >= 5) {
         if (rig_) {
           rejectOutliersOnRays(prev_pts_, full_pts, full_in);
         } else {
           rejectOutliers(prev_pts_, full_pts, full_in);
         }
       }
-      const auto n_full = inliers(full_in);
+      const auto n_full = prior_sound ? 0 : inliers(full_in);
       if (n_full > n_kept) {
         curr_pts = std::move(full_pts);
         status_lk = std::move(full_lk);
         status_temporal = std::move(full_in);
         stats_.lk_fallback = static_cast<int>(n_full);
       }
-      get_logger()->debug("[Tracker] {}/{} kept with the prior, {} without it", n_kept, n_prev,
-                          n_full);
+      get_logger()->debug("[Tracker] {}/{} kept with the prior; flows agree {}/{}; {} without it",
+                          n_kept, n_prev, agree, both, n_full);
     }
   }
 
