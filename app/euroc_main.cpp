@@ -45,7 +45,6 @@
 #ifdef EKF_VIO_WITH_RERUN
 #include "rerun_logger.hpp"
 
-#include <optional>
 #include <utility>
 #endif  // EKF_VIO_WITH_RERUN
 
