@@ -462,6 +462,13 @@ void StereoTracker::setRig(const StereoRig& rig, const Eigen::Matrix<double, 6, 
 // Essential-matrix RANSAC on normalised rays (x/z, y/z) instead of pixels: the pixel model
 // of findEssentialMat is a pinhole, which the fisheye is not.  Rays more than ~78° off the
 // axis (z < 0.2 of the unit ray) have no usable normalised coordinates and are kept.
+// Known limitation: in x/z a pixel error grows as 1/cos²θ, so the threshold is in effect
+// stricter off-axis (on synthetic rays with 0.3 px noise and a 1 px threshold it keeps 85 % of
+// the inliers at 45-60° and 52 % at 60-75°).  An angular test (same threshold at every angle)
+// was tried: it keeps ~98 % at all angles, but on raw magistrale 2 the extra edge tracks doubled
+// the end yaw error (2.3° → 4.5°, ATE 1.37 → 2.22 m).  Edge tracks seem to carry a
+// systematic error that this gate happens to filter; fix that first (camera model or
+// per-angle noise) before making the gate uniform.
 void StereoTracker::rejectOutliersOnRays(const std::vector<cv::Point2f>& prev,
                                          const std::vector<cv::Point2f>& curr,
                                          std::vector<uchar>& status) const {

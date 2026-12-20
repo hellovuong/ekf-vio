@@ -51,7 +51,7 @@ struct ImuConfig {
 };
 
 struct EstimatorConfig {
-  double sigma_pixel = 1.5;             // px, per component of [u_l, v_l, u_r]
+  double sigma_pixel = 1.5;             // px, per component of [u_l, v_l, u_r, v_r]
   int max_keyframes = 5;                // keyframes in the window, besides the 2 newest frames
   double keyframe_min_overlap = 0.7;    // new keyframe: share of features still tracked below this
   double keyframe_min_parallax = 10.0;  // new keyframe: median parallax above this [px]
