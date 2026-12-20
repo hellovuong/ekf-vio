@@ -1517,7 +1517,7 @@ TEST(FejCostTest, NoGapNoCost) {
   rig.filter.setFejDiagnostics(true);
   for (int i = -20; i <= 20; ++i) {
     for (int j = 0; j < 4; ++j)
-      rig.points[(i + 20) * 4 + j] = Eigen::Vector3d(4.0, 0.3 * i, -0.6 + (0.4 * j));
+      rig.points[((i + 20) * 4) + j] = Eigen::Vector3d(4.0, 0.3 * i, -0.6 + (0.4 * j));
   }
   int rows = 0;
   for (int f = 0; f < 30; ++f) {
