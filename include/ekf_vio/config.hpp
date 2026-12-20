@@ -11,11 +11,13 @@
 
 #include "ekf_vio/logging.hpp"
 #include "ekf_vio/schmidt_msckf.hpp"
+#include "ekf_vio/static_initializer.hpp"
 #include "ekf_vio/stereo_tracker.hpp"
 
 #include <Eigen/Dense>
 #include <yaml-cpp/yaml.h>
 
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -85,6 +87,24 @@ struct InitialCovarianceConfig {
   double gyro_scale;
 };
 
+// How the filter gets its first state.  Optional block `initialization:`; ground truth if absent.
+struct InitializationConfig {
+  enum class Mode : std::uint8_t {
+    kGroundTruth,  // state from the dataset's ground truth, P0 from initial_covariance
+    kStatic,       // state and P0 from a window at rest (StaticInitializer)
+  };
+  Mode mode = Mode::kGroundTruth;
+  // Rest window (mode static); see StaticInitializer::Params
+  double window = 1.0;
+  double max_gyro_spread = 0.02;
+  double max_accel_spread = 0.15;
+  double max_gravity_error = 0.5;
+  double max_feature_motion = 1.0;
+  int min_features = 10;
+  double velocity_sigma = 0.02;
+  double accel_bias_sigma = 0.1;
+};
+
 struct Config {
   SchmidtMsckf::CalibrationParams
       calibration;  // optional block `calibration:`; all fixed if absent
@@ -93,6 +113,7 @@ struct Config {
   EstimatorConfig estimator;
   TrackerConfig tracker;
   InitialCovarianceConfig initial_covariance;
+  InitializationConfig initialization;
 };
 
 // ── Helpers ──────────────────────────────────────────────────
@@ -234,6 +255,31 @@ inline Config loadConfig(const std::string& path) {
   cfg.initial_covariance.accel_bias = ic["accel_bias"].as<double>();
   cfg.initial_covariance.gyro_scale = ic["gyro_scale"].as<double>();
 
+  if (const auto& in = root["initialization"]) {
+    auto& ic2 = cfg.initialization;
+    if (in["mode"]) {
+      const auto mode = in["mode"].as<std::string>();
+      if (mode == "ground_truth") {
+        ic2.mode = InitializationConfig::Mode::kGroundTruth;
+      } else if (mode == "static") {
+        ic2.mode = InitializationConfig::Mode::kStatic;
+      } else {
+        throw std::runtime_error(
+            path + ": initialization.mode must be ground_truth or static, got " + mode);
+      }
+    }
+    if (const auto& st = in["static"]) {
+      if (st["window"]) ic2.window = st["window"].as<double>();
+      if (st["max_gyro_spread"]) ic2.max_gyro_spread = st["max_gyro_spread"].as<double>();
+      if (st["max_accel_spread"]) ic2.max_accel_spread = st["max_accel_spread"].as<double>();
+      if (st["max_gravity_error"]) ic2.max_gravity_error = st["max_gravity_error"].as<double>();
+      if (st["max_feature_motion"]) ic2.max_feature_motion = st["max_feature_motion"].as<double>();
+      if (st["min_features"]) ic2.min_features = st["min_features"].as<int>();
+      if (st["velocity_sigma"]) ic2.velocity_sigma = st["velocity_sigma"].as<double>();
+      if (st["accel_bias_sigma"]) ic2.accel_bias_sigma = st["accel_bias_sigma"].as<double>();
+    }
+  }
+
   cfg.calibration = loadCalibration(root["calibration"]);
 
   return cfg;
@@ -276,6 +322,29 @@ inline SchmidtMsckf::Params toEstimatorParams(const ImuConfig& imu, const Estima
   p.max_landmarks = est.max_landmarks;
   p.gate_rms_px = est.gate_rms_px;
   p.calibration = calib;
+  return p;
+}
+
+// The variances the rest window does not observe (position, yaw, gyro scale) come from
+// initial_covariance.
+inline StaticInitializer::Params toStaticInitializerParams(const InitializationConfig& in,
+                                                           const ImuConfig& imu,
+                                                           const InitialCovarianceConfig& ic) {
+  StaticInitializer::Params p;
+  p.window = in.window;
+  p.max_gyro_spread = in.max_gyro_spread;
+  p.max_accel_spread = in.max_accel_spread;
+  p.max_gravity_error = in.max_gravity_error;
+  p.max_feature_motion = in.max_feature_motion;
+  p.min_features = in.min_features;
+  p.velocity_sigma = in.velocity_sigma;
+  p.accel_bias_sigma = in.accel_bias_sigma;
+  p.gravity = imu.gravity;
+  p.sigma_gyro = imu.noise_gyro;
+  p.sigma_accel = imu.noise_accel;
+  p.position_var = ic.position;
+  p.yaw_var = ic.orientation;
+  p.gyro_scale_var = ic.gyro_scale;
   return p;
 }
 
