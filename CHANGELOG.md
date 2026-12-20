@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased: first-estimate contract (FEJ++ phase 1)
+
+- **First-estimate contract in the code.** `schmidt_msckf.hpp` holds the table of the rows of the
+  unobservable subspace N and the first estimate of each state block, calibration and IMU intrinsics
+  included (zero rows, no first estimate). Values and first estimates share one type,
+  `Estimate<T> {value, first}`. No change to any estimate: the simulator and EuRoC V1_01 outputs are
+  byte-identical to before.
+- **Exact step-wise tests** (`FirstEstimateContractTest`): `Φ N(x̄_k) = N(x̄_k+1)`, `A N = N'` for
+  clones and landmarks, and `H N = 0` for every stacked update, to 10⁻⁹, with negative controls
+  (`docs/ekf_vio_math.md` §10.7). For tests, `SchmidtMsckf::setLinearizationRecorder` reports the
+  matrix of every step and `linearizationView` the first estimates; `UpdateStats` counts the accepted
+  pair residuals (`pair_tracks_accepted`).
+
 ## Unreleased: sensor model and online calibration
 
 - **Stereo measurement has 4 rows**, `[u_l, v_l, u_r, v_r]`, instead of 3 with `v_r = v_l`; a feature

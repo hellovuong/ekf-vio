@@ -9,7 +9,10 @@
 #include "sim/vio_simulator.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
 #include <gtest/gtest.h>
 #include <map>
 #include <random>
@@ -127,6 +130,13 @@ std::vector<int> keyframeIds(const ekf_vio::SchmidtMsckf& filter) {
     if (filter.isKeyframe(i)) ids.push_back(filter.cloneId(i));
   }
   return ids;
+}
+
+// v in the form 1.23e-04, for test properties
+std::string sci(double v) {
+  std::array<char, 32> buf{};
+  std::snprintf(buf.data(), buf.size(), "%.2e", v);
+  return buf.data();
 }
 
 // P without the rows and columns [pos, pos + size)
@@ -1207,7 +1217,8 @@ TEST(SchmidtMsckfTest, FirstEstimatesJacobiansAddNoYawInformation) {
 // landmarks promoted.  Filters a and b start with P0 and P0 + s² n nᵀ, with n
 // the yaw direction at x0.  If Φ N = N' and H N = 0 hold everywhere, the extra
 // term never enters a gain: both filters make the same estimates, and P_b − P_a
-// stays s² n nᵀ with n the yaw direction of the current IMU, clones and landmarks.
+// stays s² n nᵀ with n the yaw direction of the IMU, clones and landmarks at
+// their first estimates.
 TEST(SchmidtMsckfTest, FirstEstimatesJacobiansKeepYawDirectionOfFullState) {
   constexpr double s2 = 0.25;
   const Eigen::Vector3d g = Eigen::Vector3d::UnitZ();
@@ -1242,29 +1253,187 @@ TEST(SchmidtMsckfTest, FirstEstimatesJacobiansKeepYawDirectionOfFullState) {
   ASSERT_EQ(a.numKeyframes(), params.max_keyframes);
   ASSERT_GT(a.numLandmarks(), 0);
 
-  // D = n nᵀ.  The clone and landmark blocks of n follow from the IMU's
-  // orientation block, whose scale along ĝ is 1.
+  // D = n nᵀ with n the yaw column of N at the first estimates, exactly: the
+  // first estimates are what Φ and H are evaluated at (see FirstEstimateContractTest).
   const Eigen::MatrixXd D = (b.covariance() - a.covariance()) / s2;
-  const Eigen::Vector3d n_th = a.state().T_wb.rotationMatrix().transpose() * g;
   const Eigen::VectorXd n =
-      D.middleCols<3>(6) * n_th / std::sqrt(n_th.dot(D.block<3, 3>(6, 6) * n_th));
-  EXPECT_LT((D - n * n.transpose()).cwiseAbs().maxCoeff(), 1e-6);
-  // First and current estimates differ by one update at most, so n must match
-  // the directions at the current estimates to within the size of corrections.
-  constexpr double tol = 0.02;
-  for (int i = 0; i < a.numClones(); ++i) {
-    const Sophus::SE3d T = a.clonePose(i);
-    EXPECT_LT((n.segment<3>(ERR_DIM + (6 * i)) - g.cross(T.translation())).norm(), tol) << i;
-    EXPECT_LT((n.segment<3>(ERR_DIM + 3 + (6 * i)) - T.rotationMatrix().transpose() * g).norm(),
-              tol)
-        << i;
+      ekf_vio::SchmidtMsckf::unobservableDirections(a.linearizationView()).col(3);
+  ASSERT_EQ(n.size(), D.rows());
+  // Relative to the largest entry: the difference of two covariances loses digits
+  const Eigen::MatrixXd nnt = n * n.transpose();
+  const double err = (D - nnt).cwiseAbs().maxCoeff() / nnt.cwiseAbs().maxCoeff();
+  RecordProperty("max_rel_err", sci(err));
+  EXPECT_LT(err, 1e-8);
+}
+
+// ==========================================================================
+// First-estimate contract, checked exactly at every step (see the table in
+// schmidt_msckf.hpp).  With N(x̄) the unobservable directions at the first
+// estimates over the full state:
+//   predict, clone, promotion, removal:  ‖M N(x̄_before) − N(x̄_after)‖ < 1e-9
+//   update:                              ‖H N(x̄)‖ < 1e-9 ‖H‖
+// The negative controls evaluate N with one block's first estimate replaced by
+// its current value; the same check must then fail, so the test can tell.
+// ==========================================================================
+namespace {
+
+using Step = ekf_vio::SchmidtMsckf::LinearizationStep;
+using View = ekf_vio::SchmidtMsckf::LinearizationView;
+using Block = ekf_vio::SchmidtMsckf::StateBlock;
+
+// Which first estimate a negative control replaces by the current value
+enum class Swap : std::uint8_t { kNone, kImu, kClones, kLandmarks };
+
+View swapped(View v, Swap swap) {
+  switch (swap) {
+    case Swap::kNone:
+      break;
+    case Swap::kImu:
+      v.imu.first = v.imu.value;
+      break;
+    case Swap::kClones:
+      for (auto& c : v.clones)
+        c.first = c.value;
+      break;
+    case Swap::kLandmarks:
+      for (auto& l : v.landmarks)
+        l.first = l.value;
+      break;
   }
-  const Eigen::Index l0 = ERR_DIM + (6 * static_cast<Eigen::Index>(a.numClones()));
-  for (int j = 0; j < a.numLandmarks(); ++j) {
-    EXPECT_LT(
-        (n.segment<3>(l0 + (3 * static_cast<Eigen::Index>(j))) - g.cross(a.landmarkPosition(j)))
-            .norm(),
-        tol)
-        << j;
+  return v;
+}
+
+// Violation of the contract by one step, relative for an update (‖H N‖ / ‖H‖)
+double violation(const Step& s, Swap swap) {
+  const Eigen::MatrixXd N0 = ekf_vio::SchmidtMsckf::unobservableDirections(swapped(s.before, swap));
+  if (s.kind == Step::Kind::kUpdate) return (s.M * N0).norm() / s.M.norm();
+  const Eigen::MatrixXd N1 = ekf_vio::SchmidtMsckf::unobservableDirections(swapped(s.after, swap));
+  return (s.M * N0 - N1).norm();
+}
+
+struct ContractRun {
+  std::map<Step::Kind, double> worst;  // largest violation per kind
+  std::map<Swap, double> worst_swapped;
+  int steps = 0, updates = 0, keyframes_left = 0, promotions = 0, landmarks_removed = 0;
+  int pair_tracks = 0, gate_rejections = 0, max_dim = 0;
+};
+
+// A simulated run with the recorder on.  Every step is checked as it happens,
+// so the run needs no memory for the matrices.
+ContractRun runContract(const ekf_vio::SchmidtMsckf::Params& params, unsigned seed,
+                        double duration) {
+  ContractRun out;
+  sim::SimConfig cfg;
+  cfg.duration = duration;
+  sim::VioSimulator simu(cfg, sim::defaultCamera(), seed);
+  ekf_vio::SchmidtMsckf filter(simu.camera(), params);
+  filter.setDiagnostics(true);
+  filter.setLinearizationRecorder([&](const Step& s) {
+    ++out.steps;
+    out.max_dim = std::max(out.max_dim, static_cast<int>(s.after.dim()));
+    double& w = out.worst[s.kind];
+    w = std::max(w, violation(s, Swap::kNone));
+    for (const Swap swap : {Swap::kImu, Swap::kClones, Swap::kLandmarks}) {
+      double& ws = out.worst_swapped[swap];
+      ws = std::max(ws, violation(s, swap));
+    }
+    if (s.kind == Step::Kind::kUpdate) ++out.updates;
+    if (s.kind == Step::Kind::kRemove && s.block == Block::kClone && s.keyframe)
+      ++out.keyframes_left;
+    if (s.kind == Step::Kind::kRemove && s.block == Block::kLandmark) ++out.landmarks_removed;
+    if (s.kind == Step::Kind::kAugment && s.block == Block::kLandmark) ++out.promotions;
+  });
+  ImuMat P0 = ImuMat::Identity() * 1e-6;
+  P0.block<3, 3>(3, 3) = Eigen::Matrix3d::Identity() * 1e-4;  // corrections, so x̂ ≠ x̄
+  filter.initialize(simu.truth(0.0), P0);
+
+  const double dt = simu.imuDt();
+  const int steps = static_cast<int>(duration / dt);
+  (void)simu.imu(0.0);
+  for (int k = 1; k <= steps; ++k) {
+    filter.predict(simu.imu(k * dt), dt);
+    if (k % 10 != 0) continue;
+    filter.update(simu.stereoFeatures(k * dt));
+    out.pair_tracks += filter.lastStats().pair_tracks_accepted;
+    out.gate_rejections +=
+        filter.lastStats().landmark_obs - filter.lastStats().landmark_obs_accepted;
+    for (const auto& d : filter.lastDiagnostics()) {
+      if (d.outcome == ekf_vio::SchmidtMsckf::TrackOutcome::kGateRejected) ++out.gate_rejections;
+    }
   }
+  return out;
+}
+
+void expectContract(const ContractRun& run) {
+  // The run covers every kind of step the contract has to hold through
+  EXPECT_GT(run.updates, 100);
+  EXPECT_GT(run.keyframes_left, 0);
+  EXPECT_GT(run.promotions, 0);
+  EXPECT_GT(run.landmarks_removed, 0);
+  EXPECT_GT(run.pair_tracks, 0);
+  EXPECT_GT(run.gate_rejections, 0);
+  for (const auto kind :
+       {Step::Kind::kPredict, Step::Kind::kAugment, Step::Kind::kUpdate, Step::Kind::kRemove}) {
+    ASSERT_TRUE(run.worst.contains(kind));
+    EXPECT_LT(run.worst.at(kind), 1e-9) << "step kind " << static_cast<int>(kind);
+    ::testing::Test::RecordProperty("worst_" + std::to_string(static_cast<int>(kind)),
+                                    sci(run.worst.at(kind)));
+  }
+  // Negative controls: one block at its current value breaks the contract by far more
+  for (const auto& [swap, w] : run.worst_swapped) {
+    EXPECT_GT(w, 1e-6) << "swap " << static_cast<int>(swap);
+    ::testing::Test::RecordProperty("swapped_" + std::to_string(static_cast<int>(swap)), sci(w));
+  }
+}
+
+}  // namespace
+
+TEST(FirstEstimateContractTest, HoldsAtEveryStep) {
+  ekf_vio::SchmidtMsckf::Params params;
+  params.gate_rms_px = 1.5;  // a second gate on the way
+  const ContractRun run = runContract(params, 7U, 20.0);
+  expectContract(run);
+}
+
+// The calibration and IMU intrinsics states have zero rows in N and no first estimate; the
+// time offset enters the clone rows.  The contract must hold with all of them in P, in both
+// modes.
+TEST(FirstEstimateContractTest, HoldsWithCalibrationAndImuIntrinsics) {
+  for (const auto mode :
+       {ekf_vio::SchmidtMsckf::CalibMode::kEstimate, ekf_vio::SchmidtMsckf::CalibMode::kConsider}) {
+    ekf_vio::SchmidtMsckf::Params params;
+    auto& c = params.calibration;
+    c.imu_extrinsics = c.stereo_extrinsics = c.time_offset = c.intrinsics = c.imu_intrinsics = mode;
+    const ContractRun run = runContract(params, 8U, 20.0);
+    EXPECT_EQ(run.max_dim > ERR_DIM + ekf_vio::IMU_INTRINSICS_DIM + msckf::kCalibDim, true);
+    expectContract(run);
+  }
+}
+
+// The view itself: N has the documented rows, and zero rows where the contract says so
+TEST(FirstEstimateContractTest, UnobservableDirectionsFollowTheTable) {
+  View v;
+  v.imu.first.T_wb = Sophus::SE3d(Sophus::SO3d::exp(Eigen::Vector3d(0.1, -0.2, 0.3)),
+                                  Eigen::Vector3d(1.0, 2.0, 3.0));
+  v.imu.first.v = Eigen::Vector3d(0.5, -0.1, 0.2);
+  v.imu_intrinsics_dim = ekf_vio::IMU_INTRINSICS_DIM;
+  v.calib_dim = msckf::kCalibDim;
+  const Sophus::SE3d T_c(Sophus::SO3d::exp(Eigen::Vector3d(-0.3, 0.1, 1.0)),
+                         Eigen::Vector3d(-1.0, 0.5, 2.0));
+  v.clones.push_back({.value = Sophus::SE3d(), .first = T_c});
+  v.landmarks.push_back(
+      {.value = Eigen::Vector3d::Zero(), .first = Eigen::Vector3d(4.0, 5.0, 6.0)});
+  const Eigen::MatrixXd N = ekf_vio::SchmidtMsckf::unobservableDirections(v);
+  ASSERT_EQ(N.rows(), v.dim());
+  const Eigen::Vector3d g = Eigen::Vector3d::UnitZ();
+  EXPECT_TRUE(N.block(0, 0, 3, 3).isIdentity());
+  EXPECT_TRUE(N.block(0, 3, 3, 1).isApprox(g.cross(v.imu.first.T_wb.translation())));
+  EXPECT_TRUE(N.block(3, 3, 3, 1).isApprox(g.cross(v.imu.first.v)));
+  EXPECT_TRUE(N.block(6, 3, 3, 1).isApprox(v.imu.first.T_wb.rotationMatrix().transpose() * g));
+  const Eigen::Index fixed = ERR_DIM + ekf_vio::IMU_INTRINSICS_DIM + msckf::kCalibDim;
+  EXPECT_TRUE(N.middleRows(9, fixed - 9).isZero());  // biases, scale, intrinsics, calibration
+  EXPECT_TRUE(N.block(fixed, 3, 3, 1).isApprox(g.cross(T_c.translation())));
+  EXPECT_TRUE(N.block(fixed + 3, 3, 3, 1).isApprox(T_c.rotationMatrix().transpose() * g));
+  EXPECT_TRUE(N.block(fixed + 3, 0, 3, 3).isZero());
+  EXPECT_TRUE(N.block(fixed + 6, 3, 3, 1).isApprox(g.cross(Eigen::Vector3d(4.0, 5.0, 6.0))));
 }

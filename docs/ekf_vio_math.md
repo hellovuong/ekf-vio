@@ -830,6 +830,35 @@ IJRR 2013). Evaluating every state at its *first* estimate keeps N fixed:
 The residual and `J_π` still use the current estimates. `H N = 0` does not depend on `J_π`,
 which multiplies from the left.
 
+**The contract and its test.** The table of first estimates per state block is at the top of
+`schmidt_msckf.hpp`. Each value and its first estimate share one type, `Estimate<T> {value, first}`
+(IMU, clone pose, landmark point), and `unobservableDirections` builds N block by block in a switch
+without a default, so a new state block does not compile until its row of N is decided. Every step
+of the filter is a linear map of the error state, and the contract is one identity per kind:
+
+```
+predict           Φ N(x̄_k) = N(x̄_k+1)       (Φ includes the Γ columns of the IMU intrinsics)
+clone, promotion  A N(x̄) = N(x̄')            (A: the augmentation, δx' = A δx + independent noise)
+removal           S N(x̄) = N(x̄')            (S: the selection that deletes the block)
+update            H N(x̄) = 0                 (stacked rows after projection and compression)
+```
+
+For the promotion, `A = [I; −R_f⁻¹ H_x1]`, and `Q₁ᵀ(H_x N_x + H_f N_f) = 0` gives
+`−R_f⁻¹ H_x1 N_x = N_f(p̄_f)`: the identity holds because `p_fej` is the point `H_f` was evaluated at,
+not the corrected `p_new`. For a clone with the time offset in the state the selector also has the
+columns `v̂ δt_d` and `ω̂ δt_d`; they meet the zero row of `t_d` in N.
+
+`FirstEstimateContractTest` records every step of a 20 s simulator run (pair tracks, keyframes
+leaving, landmark promotion and removal, χ² and RMS gate rejections) and checks each identity: the
+largest violation is 5·10⁻¹⁶ (predict), 1·10⁻¹³ (augmentation), 9·10⁻¹⁶ relative to ‖H‖ (update)
+and 0 (removal), against a bound of 10⁻⁹; the same with all calibration and IMU intrinsics states
+in P, in estimate and in consider mode. Negative controls evaluate N with the IMU, the clones or the
+landmarks at their current value instead: the largest violation is then 8·10⁻³ to 0.7, so the test
+detects any one first estimate that is not the one the Jacobians used. The full-state yaw test
+(`FirstEstimatesJacobiansKeepYawDirectionOfFullState`) now compares `P_b − P_a` with `s² n̄ n̄ᵀ`, n̄ the
+yaw column of N at the first estimates, to 5·10⁻¹⁰ relative, instead of comparing n with the
+directions at the current estimates to 0.02.
+
 **Bias, scale and intrinsics.** At a constant reading a bias error and an error of the sensor
 matrix cannot be told apart. They cancel in the corrected reading along
 
