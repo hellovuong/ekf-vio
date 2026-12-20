@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -270,6 +271,8 @@ int main(int argc, char** argv) {
   // ── Analysis log (--log-dir) ─────────────────────────────────────────────
   std::ofstream state_log;
   std::ofstream track_log;
+  std::ofstream fej_log;
+  std::ofstream fej_clone_log;
   if (!log_dir.empty()) {
     std::filesystem::create_directories(log_dir);
     state_log.open(log_dir + "/state.csv");
@@ -300,9 +303,44 @@ int main(int argc, char** argv) {
     track_log << "# t,id,observations,outcome,rms_rejected,u,v,depth,rms,gamma,dof,promoted,"
                  "ru_l,rv_l,ru_r,rv_r\n";
     estimator.setDiagnostics(true);
+    // Cost of the first estimates per update (FEJ++ phase 2, docs/ekf_vio_math.md §10.7)
+    fej_log.open(log_dir + "/fej.csv");
+    fej_clone_log.open(log_dir + "/fej_clones.csv");
+    fej_log << "# t,rho_track,rho_landmark,track_rows,landmark_rows,track_dhpdh,track_s,"
+               "landmark_dhpdh,landmark_s,jump_p,jump_theta,dh_theta_max,promotion_gap_max\n";
+    fej_clone_log << "# t,clone_id,age,keyframe,gap_p,gap_theta\n";
+    estimator.setFejDiagnostics(true);
+  }
+  // Diagnostic switch, not a configuration option: EKF_VIO_DIAG_JACOBIANS=latest evaluates every
+  // Jacobian at the latest estimate (SchmidtMsckf::JacobianPoint::kLatest).
+  if (const char* jac = std::getenv("EKF_VIO_DIAG_JACOBIANS"); jac != nullptr) {
+    if (std::string(jac) == "latest") {
+      estimator.setDiagnosticJacobians(SchmidtMsckf::JacobianPoint::kLatest);
+      log->warn("Diagnostic run: Jacobians at the latest estimates (EKF_VIO_DIAG_JACOBIANS)");
+    } else if (std::string(jac) != "first") {
+      log->error("EKF_VIO_DIAG_JACOBIANS must be first or latest");
+      return 1;
+    }
   }
   const auto write_logs = [&](double t, const ImuState& s) {
     if (!state_log.is_open()) return;
+    {
+      const SchmidtMsckf::FejStats& f = estimator.lastFejStats();
+      const double dh_max =
+          f.landmark_dh_theta.empty() ? 0.0 : *std::ranges::max_element(f.landmark_dh_theta);
+      const double pg_max =
+          f.promotion_gaps.empty() ? 0.0 : *std::ranges::max_element(f.promotion_gaps);
+      fej_log << std::fixed << std::setprecision(9) << t << std::defaultfloat
+              << std::setprecision(6) << "," << f.rhoTrack() << "," << f.rhoLandmark() << ","
+              << f.track_rows << "," << f.landmark_rows << "," << f.track_dhpdh << "," << f.track_s
+              << "," << f.landmark_dhpdh << "," << f.landmark_s << "," << f.jump_p << ","
+              << f.jump_theta << "," << dh_max << "," << pg_max << "\n";
+      for (const auto& c : f.clones) {
+        fej_clone_log << std::fixed << std::setprecision(9) << t << std::defaultfloat
+                      << std::setprecision(6) << "," << c.clone_id << "," << c.age << ","
+                      << (c.keyframe ? 1 : 0) << "," << c.gap_p << "," << c.gap_theta << "\n";
+      }
+    }
     const auto& p = s.T_wb.translation();
     const auto& q = s.T_wb.unit_quaternion();
     state_log << std::fixed << std::setprecision(9) << t << std::setprecision(6) << "," << p.x()

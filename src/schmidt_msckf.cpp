@@ -22,6 +22,14 @@ constexpr Eigen::Index kCloneDim = 6;
 constexpr Eigen::Index kLandmarkDim = 3;
 constexpr double kMinDepth = 0.1;  // [m] for the parallax of a point
 
+// M without the rows [pos, pos + size)
+Eigen::MatrixXd withoutRows(const Eigen::MatrixXd& M, Eigen::Index pos, Eigen::Index size) {
+  Eigen::MatrixXd out(M.rows() - size, M.cols());
+  out.topRows(pos) = M.topRows(pos);
+  out.bottomRows(M.rows() - pos - size) = M.bottomRows(M.rows() - pos - size);
+  return out;
+}
+
 // Share of the features of `a` that `b` also sees
 template <typename PointMap>
 double overlap(const PointMap& a, const PointMap& b) {
@@ -39,7 +47,10 @@ SchmidtMsckf::SchmidtMsckf(const StereoCamera& cam, const Params& params)
           params) {}
 
 SchmidtMsckf::SchmidtMsckf(StereoRig rig, const Params& params)
-    : rig_(std::move(rig)), params_(params), propagator_(params.imu) {
+    : rig_(std::move(rig)),
+      params_(params),
+      propagator_(params.imu),
+      truth_propagator_(params.imu) {
   // A track of k observations gives 4k − 3 rows (stereo) after the nullspace projection;
   // k = 1 of a left-only feature gives none, so a track needs two observations.
   if (params_.min_track_length < 2) {
@@ -98,8 +109,7 @@ SchmidtMsckf::SchmidtMsckf(StereoRig rig, const Params& params)
 }
 
 void SchmidtMsckf::initialize(const ImuState& x0, const ImuMat& P0) {
-  imu_ = x0;
-  imu_fej_ = x0;
+  imu_ = {.value = x0, .first = x0};
   imu_lin_ = ImuPropagator::LinPoint::of(x0);
   rig_ = rig0_;
   td_ = params_.calibration.initial_time_offset;
@@ -154,6 +164,8 @@ void SchmidtMsckf::initialize(const ImuState& x0, const ImuMat& P0) {
   landmarks_.clear();
   landmark_of_feature_.clear();
   propagator_.reset();
+  truth_propagator_.reset();
+  fej_ = FejStats{};
   time_ = 0.0;
 }
 
@@ -202,9 +214,38 @@ Eigen::Index SchmidtMsckf::landmarkCol(int j) const {
 // which are static.
 // ---------------------------------------------------------------------------
 void SchmidtMsckf::predict(const ImuData& imu, double dt) {
-  ImuPropagator::Transition tr = propagator_.propagate(imu_, imu, dt, imu_lin_);
-  ImuPropagator::applyFirstEstimates(tr.Phi, imu_fej_, imu_, dt, propagator_.g());
-  imu_fej_ = imu_;
+  LinearizationView before;
+  if (recorder_) before = linearizationView();
+  ImuPropagator::Transition tr = propagator_.propagate(imu_.value, imu, dt, imu_lin_);
+  switch (jacobians_) {
+    case JacobianPoint::kFirstEstimates:
+      ImuPropagator::applyFirstEstimates(tr.Phi, imu_.first, imu_.value, dt, propagator_.g());
+      break;
+    case JacobianPoint::kLatest:
+      break;  // Φ integrated from the corrected state
+    case JacobianPoint::kTruth: {
+      // Φ and Γ of the true trajectory: integrate the reading from the true start state, then
+      // set the θ column from the true end points
+      const ImuState x0 = truth_.imu(time_);
+      ImuState x = x0;
+      // The bias, scale and intrinsics columns keep imu_lin_, as in the other modes: they are
+      // outside the yaw/position contract, and the propagator needs one point for the run.
+      const ImuPropagator::Transition tt = truth_propagator_.propagate(x, imu, dt, imu_lin_);
+      tr.Phi = tt.Phi;
+      tr.Gamma = tt.Gamma;
+      ImuPropagator::applyFirstEstimates(tr.Phi, x0, truth_.imu(time_ + dt), dt, propagator_.g());
+      break;
+    }
+  }
+  imu_.first = imu_.value;
+  if (recorder_) {
+    Eigen::MatrixXd Phi = Eigen::MatrixXd::Identity(dim(), dim());
+    Phi.topLeftCorner<kImuDim, kImuDim>() = tr.Phi;
+    if (imu_intr_dim_ > 0) {
+      Phi.block<kImuDim, IMU_INTRINSICS_DIM>(0, kImuIntrinsicsStart) = tr.Gamma;
+    }
+    record(LinearizationStep::Kind::kPredict, StateBlock::kImu, std::move(Phi), std::move(before));
+  }
   // Body rate for the time-offset column of the next clone (see augmentClone): the mean of the
   // corrected gyro over the last kOmegaWindow seconds.  A single sample carries the full gyro
   // white noise (σ_g/√Δt, 2.4e-3 rad/s at 200 Hz), and a Jacobian coefficient that is pure noise
@@ -213,8 +254,8 @@ void SchmidtMsckf::predict(const ImuData& imu, double dt) {
   // mean over N samples has 1/N of that noise variance, for a lag of half the window.
   {
     const Eigen::Vector3d w =
-        (Eigen::Matrix3d::Identity() + ImuPropagator::gyroMatrix(imu_.s_g, imu_.m_g)) *
-        (imu.gyro - imu_.b_g);
+        (Eigen::Matrix3d::Identity() + ImuPropagator::gyroMatrix(imu_.value.s_g, imu_.value.m_g)) *
+        (imu.gyro - imu_.value.b_g);
     omega_hist_.emplace_back(dt, w);
     omega_sum_ += dt * w;
     omega_span_ += dt;
@@ -288,13 +329,22 @@ void SchmidtMsckf::removeBlock(Eigen::Index pos, Eigen::Index size) {
 }
 
 void SchmidtMsckf::removeLandmark(int j) {
-  removeBlock(landmarkCol(j), kLandmarkDim);
+  LinearizationView before;
+  if (recorder_) before = linearizationView();
+  const Eigen::Index n = dim();
+  const Eigen::Index pos = landmarkCol(j);
+  removeBlock(pos, kLandmarkDim);
   landmark_of_feature_.erase(landmarks_[static_cast<std::size_t>(j)].feature_id);
   landmarks_.erase(landmarks_.begin() + j);
   for (auto& [id, k] : landmark_of_feature_) {
     if (k > j) --k;
   }
   ++stats_.landmarks_removed;
+  if (recorder_) {
+    Eigen::MatrixXd M = withoutRows(Eigen::MatrixXd::Identity(n, n), pos, kLandmarkDim);
+    record(LinearizationStep::Kind::kRemove, StateBlock::kLandmark, std::move(M),
+           std::move(before));
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -305,6 +355,9 @@ void SchmidtMsckf::removeLandmark(int j) {
 // ---------------------------------------------------------------------------
 void SchmidtMsckf::augmentClone() {
   const Eigen::Index n = dim();
+  const Eigen::Index pos = numActive();  // the new clone's first column
+  LinearizationView before;
+  if (recorder_) before = linearizationView();
   Eigen::MatrixXd JP(kCloneDim, n);
   JP.topRows<3>() = P_.middleRows<3>(0);     // δp
   JP.bottomRows<3>() = P_.middleRows<3>(6);  // δθ
@@ -315,21 +368,34 @@ void SchmidtMsckf::augmentClone() {
     //   δp_c = δp + v̂ δt_d,   δθ_c = δθ + ω̂ δt_d   (ω̂ corrected body rate, right perturbation)
     const Eigen::Index td = calib_start_ + msckf::kCalibTd;
     const Eigen::RowVectorXd P_td = P_.row(td);
-    JP.topRows<3>() += imu_.v * P_td;
+    JP.topRows<3>() += imu_.value.v * P_td;
     JP.bottomRows<3>() += omega_ * P_td;
-    JPJt.leftCols<3>() = JP.middleCols<3>(0) + (JP.col(td) * imu_.v.transpose());
+    JPJt.leftCols<3>() = JP.middleCols<3>(0) + (JP.col(td) * imu_.value.v.transpose());
     JPJt.rightCols<3>() = JP.middleCols<3>(6) + (JP.col(td) * omega_.transpose());
   } else {
     JPJt.leftCols<3>() = JP.middleCols<3>(0);
     JPJt.rightCols<3>() = JP.middleCols<3>(6);
   }
-  insertBlock(numActive(), JP, JPJt);
+  insertBlock(pos, JP, JPJt);
   clones_.push_back({.id = next_clone_id_++,
-                     .T_wb = imu_.T_wb,
-                     .T_fej = imu_fej_.T_wb,
+                     .pose = {.value = imu_.value.T_wb, .first = imu_.first.T_wb},
                      .time = time_,
                      .keyframe = clones_.empty(),  // the first frame anchors the window
                      .points = {}});
+  if (recorder_) {
+    // δx' = A δx: the identity on the old states, the selector J in the new rows
+    Eigen::MatrixXd A = Eigen::MatrixXd::Zero(n + kCloneDim, n);
+    A.topLeftCorner(pos, pos).setIdentity();
+    A.bottomRightCorner(n - pos, n - pos).setIdentity();
+    A.block<3, 3>(pos, 0).setIdentity();
+    A.block<3, 3>(pos + 3, 6).setIdentity();
+    if (calib_dim_ > 0) {
+      const Eigen::Index td = calib_start_ + msckf::kCalibTd;
+      A.block<3, 1>(pos, td) = imu_.value.v;
+      A.block<3, 1>(pos + 3, td) = omega_;
+    }
+    record(LinearizationStep::Kind::kAugment, StateBlock::kClone, std::move(A), std::move(before));
+  }
 }
 
 int SchmidtMsckf::cloneIndex(int clone_id) const {
@@ -353,7 +419,7 @@ SchmidtMsckf::KeyframeReason SchmidtMsckf::judgeKeyframe(const Clone& frame,
                                                          const Clone& last_keyframe) const {
   const Sophus::SE3d T_bc = rig_.T_c0_i.inverse();
   const double focal = rig_.cam0.intrinsics()(0);
-  const Sophus::SE3d T_ab = (frame.T_wb * T_bc).inverse() * (last_keyframe.T_wb * T_bc);
+  const Sophus::SE3d T_ab = (frame.pose.value * T_bc).inverse() * (last_keyframe.pose.value * T_bc);
   const Eigen::Vector3d shift = T_ab.so3().inverse() * T_ab.translation();
   std::vector<double> parallax;
   for (const auto& [id, p] : last_keyframe.points) {
@@ -511,6 +577,18 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
   landmark_diagnostics_.clear();
   augmentClone();
   const int current_id = clones_.back().id;
+  if (fej_enabled_) {
+    fej_ = FejStats{};
+    fej_.has_eps = static_cast<bool>(truth_.imu);
+    for (const auto& c : clones_) {
+      fej_.clones.push_back(
+          {.clone_id = c.id,
+           .age = time_ - c.time,
+           .keyframe = c.keyframe,
+           .gap_p = (c.pose.value.translation() - c.pose.first.translation()).norm(),
+           .gap_theta = (c.pose.first.so3().inverse() * c.pose.value.so3()).log().norm()});
+    }
+  }
 
   // 1. Sort observations into landmark observations and track observations
   std::unordered_set<int> seen;
@@ -558,13 +636,28 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
     process(id, tracks_.at(id), params_.min_track_length,
             live && numLandmarks() < params_.max_landmarks);
   }
-  for (const auto& [id, part] : pairTracks(ended, plan.regular))
+  for (const auto& [id, part] : pairTracks(ended, plan.regular)) {
+    const std::size_t used = track_res.size();
     process(id, part, 2, false);
+    if (track_res.size() > used) ++stats_.pair_tracks_accepted;
+  }
   // Landmarks promoted above already used this frame's observation in their
   // track; the landmark observations below are of older landmarks only.
   for (const int id : ended)
     tracks_.erase(id);
   stats_.tracks_accepted = static_cast<int>(track_res.size());
+  const auto add_fej = [this](const FejTerms& t, bool track, Eigen::Index rows) {
+    (track ? fej_.track_dhpdh : fej_.landmark_dhpdh) += t.dhpdh;
+    (track ? fej_.track_s : fej_.landmark_s) += t.s;
+    (track ? fej_.track_rows : fej_.landmark_rows) += static_cast<int>(rows);
+    if (!track) fej_.landmark_dh_theta.push_back(t.dh_theta);
+    fej_.eps_sq_sum += t.eps_sq;
+    fej_.eps_rows += t.eps_rows;
+  };
+  if (fej_enabled_) {
+    for (const auto& t : track_res)
+      add_fej(t.fej, true, t.r.size());
+  }
 
   std::vector<LandmarkResidual> landmark_res;
   std::vector<int> rejected;
@@ -577,6 +670,7 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
     if (diagnostics_enabled_) landmark_diagnostics_.push_back(diag);
     if (accepted) {
       ++stats_.landmark_obs_accepted;
+      if (fej_enabled_) add_fej(res.fej, false, res.r.size());
       landmark_res.push_back(res);
     } else {
       rejected.push_back(j);
@@ -587,6 +681,26 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
     stats_.rows += static_cast<int>(res.r.size());
   for (const auto& res : landmark_res)
     stats_.rows += static_cast<int>(res.r.size());
+
+  // Per-clone mean of ε over the accepted residuals: the part its features share
+  if (fej_enabled_ && fej_.has_eps) {
+    std::unordered_map<int, std::pair<Eigen::Vector2d, int>> sum;
+    const auto collect = [&](const FejTerms& t) {
+      for (const auto& [id, e] : t.eps_left) {
+        auto& [s, n] = sum.try_emplace(id, Eigen::Vector2d::Zero(), 0).first->second;
+        s += e;
+        ++n;
+      }
+    };
+    for (const auto& t : track_res)
+      collect(t.fej);
+    for (const auto& l : landmark_res)
+      collect(l.fej);
+    for (const auto& c : clones_) {
+      if (const auto it = sum.find(c.id); it != sum.end())
+        fej_.eps_clone_mean.emplace_back(c.id, (it->second.first / it->second.second).norm());
+    }
+  }
 
   // 5. One Schmidt update
   if (!track_res.empty() || !landmark_res.empty()) applyUpdate(track_res, landmark_res);
@@ -639,7 +753,7 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
     const int k = cloneIndex(o.clone_id);
     if (k < 0) continue;
     obs.push_back(
-        {.T_wb = clones_[static_cast<std::size_t>(k)].T_wb, .z = o.z, .stereo = o.stereo});
+        {.T_wb = clones_[static_cast<std::size_t>(k)].pose.value, .z = o.z, .stereo = o.stereo});
     idx.push_back(k);
   }
   if (std::cmp_less(obs.size(), min_observations)) return false;
@@ -654,7 +768,7 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
   diag.p_w = p_f;
   {
     const Clone& newest = clones_[static_cast<std::size_t>(idx.back())];
-    diag.depth = (rig_.T_c0_i * (newest.T_wb.inverse() * p_f)).z();
+    diag.depth = (rig_.T_c0_i * (newest.pose.value.inverse() * p_f)).z();
   }
   diag.outcome = TrackOutcome::kBehindCamera;
 
@@ -672,6 +786,15 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
   Eigen::VectorXd r(m);
   Eigen::Index row = 0;
   Eigen::Index last_row = 0;
+  // ΔH = Ĥ − H on the local columns and on the feature (FEJ diagnostics only)
+  Eigen::MatrixXd dH_loc;
+  Eigen::MatrixXd dH_f;
+  std::optional<Eigen::Vector3d> p_true;
+  if (fej_enabled_) {
+    dH_loc.setZero(m, cd + (kCloneDim * k));
+    dH_f.setZero(m, 3);
+    if (truth_.point) p_true = truth_.point(diag.feature_id);
+  }
   for (Eigen::Index i = 0; i < k; ++i) {
     const auto ui = static_cast<std::size_t>(i);
     Eigen::VectorXd ri;
@@ -679,8 +802,8 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
     Eigen::MatrixXd Hf;
     Eigen::MatrixXd Hc;
     const Clone& c = clones_[static_cast<std::size_t>(idx[ui])];
-    if (!msckf::linearizeRig(rig_, c.T_wb, p_f, c.T_fej, p_f, obs[ui].z, obs[ui].stereo, ri, Hp, Hf,
-                             cd > 0 ? &Hc : nullptr)) {
+    if (!linearizeFor(c, p_f, p_f, diag.feature_id, obs[ui].z, obs[ui].stereo, ri, Hp, Hf,
+                      cd > 0 ? &Hc : nullptr)) {
       return false;
     }
     const Eigen::Index n_i = ri.size();
@@ -688,11 +811,38 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
     if (cd > 0) H_loc.block(row, 0, n_i, cd) = Hc;
     H_f.middleRows(row, n_i) = Hf;
     r.segment(row, n_i) = ri;
+    if (fej_enabled_) {
+      FejObservation d;
+      // Ĥ is evaluated at the point the residual was, so it does not fail where the residual
+      // did not; a failure would only leave this observation out of the diagnostics.
+      if (fejObservation(c, p_f, obs[ui].z, obs[ui].stereo, Hp, Hf, cd > 0 ? &Hc : nullptr, p_true,
+                         d)) {
+        dH_loc.block(row, cd + (kCloneDim * i), n_i, kCloneDim) = d.dH_pose;
+        if (cd > 0) dH_loc.block(row, 0, n_i, cd) = d.dH_calib;
+        dH_f.middleRows(row, n_i) = d.dH_f;
+        if (d.has_eps) {
+          res.fej.eps_sq += d.eps.squaredNorm();
+          res.fej.eps_rows += static_cast<int>(n_i);
+          res.fej.eps_left.emplace_back(c.id, d.eps.head<2>());
+        }
+      }
+    }
     last_row = row;
     row += n_i;
   }
   diag.residual = r.segment<2>(last_row);  // newest observation, before the projection
   if (obs.back().stereo) diag.residual_right = r.segment<2>(last_row + 2);
+
+  // The unmodelled part of the projected rows is Q₂ᵀ(ΔH_x x̃ + ΔH_f p̃).  The track's point is
+  // not in the state: it is triangulated, so to first order p̃ = −A (H_x x̃ + n) with
+  // A = (H_fᵀ H_f)⁻¹ H_fᵀ.  Hence Q₂ᵀ(G x̃ + B n) with G = ΔH_x − ΔH_f A H_x, B = −ΔH_f A.
+  Eigen::MatrixXd fej_G;
+  Eigen::MatrixXd fej_B;
+  if (fej_enabled_) {
+    const Eigen::HouseholderQR<Eigen::MatrixXd> qr_f(H_f);
+    fej_G = dH_loc - (dH_f * qr_f.solve(H_loc));
+    fej_B = -dH_f * qr_f.solve(Eigen::MatrixXd::Identity(m, m));
+  }
 
   const msckf::FeatureSplit top = msckf::splitFeature(H_loc, H_f, r);
 
@@ -729,6 +879,16 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
   diag.outcome = TrackOutcome::kAccepted;
   stats_.nis_sum += gamma;
   stats_.nis_dof += dof;
+  if (fej_enabled_) {
+    // The rows the update uses are Q₂ᵀ H: project G and B the same way (H_f is still the one
+    // used).  tr(Q₂ᵀ G P Gᵀ Q₂) + σ² ‖Q₂ᵀ B‖²_F is the variance of the unmodelled part.
+    Eigen::VectorXd unused = Eigen::VectorXd::Zero(m);
+    msckf::nullspaceProject(fej_G, H_f, unused);
+    unused.setZero(m);
+    msckf::nullspaceProject(fej_B, H_f, unused);
+    res.fej.dhpdh = (fej_G * P_loc * fej_G.transpose()).trace() + (sig2 * fej_B.squaredNorm());
+    res.fej.s = S.trace();
+  }
 
   // Scatter into the calibration and clone columns of the full window
   const Eigen::Index nc = kCloneDim * numClones();
@@ -752,12 +912,27 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
     const Eigen::Matrix3d P_ff = R_f.solve(Rinv_M.transpose()).transpose();
     const Eigen::Vector3d p_new = p_f + R_f.solve(top.r_1);
     if (P_fx.allFinite() && P_ff.allFinite() && p_new.allFinite()) {
-      insertBlock(dim(), P_fx, P_ff);
+      LinearizationView before;
+      if (recorder_) before = linearizationView();
+      const Eigen::Index n = dim();
+      insertBlock(n, P_fx, P_ff);
       landmark_of_feature_[diag.feature_id] = numLandmarks();
-      landmarks_.push_back({.feature_id = diag.feature_id, .p_w = p_new, .p_fej = p_f});
+      landmarks_.push_back(
+          {.feature_id = diag.feature_id, .point = {.value = p_new, .first = p_f}});
       ++stats_.landmarks_promoted;
       diag.promoted = true;
       stats_.max_promotion_gap = std::max(stats_.max_promotion_gap, (p_new - p_f).norm());
+      if (fej_enabled_) fej_.promotion_gaps.push_back((p_new - p_f).norm());
+      if (recorder_) {
+        // δp_f = −R_f⁻¹ H_x1 δx − R_f⁻¹ n_1, with n_1 independent of δx
+        Eigen::MatrixXd A = Eigen::MatrixXd::Zero(n + kLandmarkDim, n);
+        A.topRows(n).setIdentity();
+        const Eigen::MatrixXd G = -R_f.solve(top.H_x1);
+        for (std::size_t c = 0; c < cols.size(); ++c)
+          A.block<kLandmarkDim, 1>(n, cols[c]) = G.col(static_cast<Eigen::Index>(c));
+        record(LinearizationStep::Kind::kAugment, StateBlock::kLandmark, std::move(A),
+               std::move(before));
+      }
     }
   }
   return true;
@@ -777,8 +952,8 @@ bool SchmidtMsckf::landmarkResidual(int j, const Eigen::Vector4d& z, bool stereo
   Eigen::MatrixXd Hf;
   Eigen::MatrixXd Hc;
   const Eigen::Index cd = calib_dim_;
-  if (!msckf::linearizeRig(rig_, clone.T_wb, lm.p_w, clone.T_fej, lm.p_fej, z, stereo, r, Hp, Hf,
-                           cd > 0 ? &Hc : nullptr)) {
+  if (!linearizeFor(clone, lm.point.value, lm.point.first, lm.feature_id, z, stereo, r, Hp, Hf,
+                    cd > 0 ? &Hc : nullptr)) {
     return false;
   }
 
@@ -812,6 +987,28 @@ bool SchmidtMsckf::landmarkResidual(int j, const Eigen::Vector4d& z, bool stereo
   diag.outcome = LandmarkOutcome::kAccepted;
   stats_.nis_sum += gamma;
   stats_.nis_dof += dof;
+  if (fej_enabled_) {
+    const std::optional<Eigen::Vector3d> p_true =
+        truth_.point ? truth_.point(lm.feature_id) : std::nullopt;
+    FejObservation d;
+    if (fejObservation(clone, lm.point.value, z, stereo, Hp, Hf, cd > 0 ? &Hc : nullptr, p_true,
+                       d)) {
+      Eigen::MatrixXd dHb(r.size(), cd + 9);
+      if (cd > 0) {
+        dHb << d.dH_calib, d.dH_pose, d.dH_f;
+      } else {
+        dHb << d.dH_pose, d.dH_f;
+      }
+      res.fej.dhpdh = (dHb * Pb * dHb.transpose()).trace();
+      res.fej.s = S.trace();
+      res.fej.dh_theta = d.dH_pose.rightCols<3>().norm();
+      if (d.has_eps) {
+        res.fej.eps_sq = d.eps.squaredNorm();
+        res.fej.eps_rows = static_cast<int>(d.eps.size());
+        res.fej.eps_left.emplace_back(clone.id, d.eps.head<2>());
+      }
+    }
+  }
 
   res.landmark = j;
   res.H_pose = std::move(Hp);
@@ -885,6 +1082,21 @@ void SchmidtMsckf::applyUpdate(const std::vector<TrackResidual>& tracks,
   S = 0.5 * (S + S.transpose()).eval();
   S.diagonal().array() += sig2;
 
+  // Recorded before the solve: an update that is then skipped (S not positive definite) is
+  // still checked, since its H was formed at the same first estimates.
+  if (recorder_) {
+    Eigen::MatrixXd H = Eigen::MatrixXd::Zero(m, n);
+    H.block(0, calib_start_, rt, nx) = H_t;
+    for (Eigen::Index l = 0; l < nl; ++l) {
+      const auto& L = landmarks[static_cast<std::size_t>(l)];
+      const Eigen::Index r0 = lrow[static_cast<std::size_t>(l)];
+      H.block(r0, cc, L.r.size(), kCloneDim) = L.H_pose;
+      H.block(r0, landmarkCol(L.landmark), L.r.size(), kLandmarkDim) = L.H_f;
+      if (cd > 0) H.block(r0, calib_start_, L.r.size(), cd) = L.H_calib;
+    }
+    record(LinearizationStep::Kind::kUpdate, StateBlock::kImu, std::move(H), linearizationView());
+  }
+
   Eigen::VectorXd r(m);
   r.head(rt) = r_t;
   for (std::size_t l = 0; l < landmarks.size(); ++l)
@@ -913,20 +1125,25 @@ void SchmidtMsckf::applyUpdate(const std::vector<TrackResidual>& tracks,
     return;
   }
 
-  imu_.T_wb.translation() += dx.segment<3>(0);
-  imu_.v += dx.segment<3>(3);
-  imu_.T_wb.so3() = imu_.T_wb.so3() * Sophus::SO3d::exp(dx.segment<3>(6));
-  imu_.b_g += dx.segment<3>(9);
-  imu_.b_a += dx.segment<3>(12);
-  imu_.s_g += dx.segment<3>(15);
+  if (fej_enabled_) {
+    fej_.jump_p = dx.segment<3>(0).norm();
+    fej_.jump_theta = dx.segment<3>(6).norm();
+  }
+  ImuState& x = imu_.value;
+  x.T_wb.translation() += dx.segment<3>(0);
+  x.v += dx.segment<3>(3);
+  x.T_wb.so3() = x.T_wb.so3() * Sophus::SO3d::exp(dx.segment<3>(6));
+  x.b_g += dx.segment<3>(9);
+  x.b_a += dx.segment<3>(12);
+  x.s_g += dx.segment<3>(15);
   if (imu_intr_dim_ > 0) {
-    imu_.m_g += dx.segment<6>(kImuIntrinsicsStart);
-    imu_.d_a += dx.segment<6>(kImuIntrinsicsStart + 6);
+    x.m_g += dx.segment<6>(kImuIntrinsicsStart);
+    x.d_a += dx.segment<6>(kImuIntrinsicsStart + 6);
   }
   if (cd > 0) applyCalibrationCorrection(dx.segment(calib_start_, cd));
   for (int i = 0; i < numClones(); ++i) {
     const Eigen::Index c = cloneCol(i);
-    auto& T = clones_[static_cast<std::size_t>(i)].T_wb;
+    auto& T = clones_[static_cast<std::size_t>(i)].pose.value;
     T.translation() += dx.segment<3>(c);
     T.so3() = T.so3() * Sophus::SO3d::exp(dx.segment<3>(c + 3));
   }
@@ -937,14 +1154,176 @@ void SchmidtMsckf::applyUpdate(const std::vector<TrackResidual>& tracks,
 void SchmidtMsckf::marginalizeClone(int clone_id) {
   const int i = cloneIndex(clone_id);
   if (i < 0) return;
-  removeBlock(cloneCol(i), kCloneDim);
+  LinearizationView before;
+  if (recorder_) before = linearizationView();
+  const bool keyframe = clones_[static_cast<std::size_t>(i)].keyframe;
+  const Eigen::Index n = dim();
+  const Eigen::Index pos = cloneCol(i);
+  removeBlock(pos, kCloneDim);
   clones_.erase(clones_.begin() + i);
+  if (recorder_) {
+    Eigen::MatrixXd M = withoutRows(Eigen::MatrixXd::Identity(n, n), pos, kCloneDim);
+    record(LinearizationStep::Kind::kRemove, StateBlock::kClone, std::move(M), std::move(before),
+           keyframe);
+  }
 
   // Drop observations made by the removed clone
   for (auto& [id, track] : tracks_) {
     std::erase_if(track, [&](const TrackObs& o) { return o.clone_id == clone_id; });
   }
   std::erase_if(tracks_, [](const auto& kv) { return kv.second.empty(); });
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostic Jacobian switches and the cost of the first estimates (phase 2)
+// ---------------------------------------------------------------------------
+void SchmidtMsckf::setDiagnosticJacobians(JacobianPoint point, Truth truth) {
+  if (point == JacobianPoint::kTruth && (!truth.imu || !truth.point)) {
+    throw std::invalid_argument("SchmidtMsckf: true-state Jacobians need a truth");
+  }
+  jacobians_ = point;
+  truth_ = std::move(truth);
+}
+
+bool SchmidtMsckf::linearizeFor(const Clone& clone, const Eigen::Vector3d& p,
+                                const Eigen::Vector3d& p_first, int feature_id,
+                                const Eigen::Vector4d& z, bool stereo, Eigen::VectorXd& r,
+                                Eigen::MatrixXd& H_pose, Eigen::MatrixXd& H_f,
+                                Eigen::MatrixXd* H_calib) const {
+  const Sophus::SE3d& T = clone.pose.value;
+  switch (jacobians_) {
+    case JacobianPoint::kFirstEstimates:
+      return msckf::linearizeRig(rig_, T, p, clone.pose.first, p_first, z, stereo, r, H_pose, H_f,
+                                 H_calib);
+    case JacobianPoint::kLatest:
+      return msckf::linearizeRig(rig_, T, p, T, p, z, stereo, r, H_pose, H_f, H_calib);
+    case JacobianPoint::kTruth: {
+      if (!msckf::linearizeRig(rig_, T, p, T, p, z, stereo, r, H_pose, H_f, H_calib)) return false;
+      const std::optional<Eigen::Vector3d> p_true = truth_.point(feature_id);
+      if (!p_true) return true;  // no true point: the latest estimates
+      const Sophus::SE3d T_true = truth_.imu(clone.time).T_wb;
+      Eigen::VectorXd r_true;  // H, J_π and H_f at the truth; the residual stays z − h(x̂)
+      return msckf::linearizeRig(rig_, T_true, *p_true, T_true, *p_true, z, stereo, r_true, H_pose,
+                                 H_f, H_calib);
+    }
+  }
+  return false;
+}
+
+Eigen::Matrix<double, 6, 1> SchmidtMsckf::cloneError(const Clone& clone) const {
+  const Sophus::SE3d T_true = truth_.imu(clone.time).T_wb;
+  Eigen::Matrix<double, 6, 1> e;
+  e.head<3>() = T_true.translation() - clone.pose.value.translation();
+  e.tail<3>() = (clone.pose.value.so3().inverse() * T_true.so3()).log();
+  return e;
+}
+
+bool SchmidtMsckf::fejObservation(const Clone& clone, const Eigen::Vector3d& p,
+                                  const Eigen::Vector4d& z, bool stereo,
+                                  const Eigen::MatrixXd& H_pose, const Eigen::MatrixXd& H_f,
+                                  const Eigen::MatrixXd* H_calib,
+                                  const std::optional<Eigen::Vector3d>& p_true,
+                                  FejObservation& out) const {
+  // Ĥ: everything at the current estimates
+  Eigen::VectorXd r;
+  Eigen::MatrixXd Hp;
+  Eigen::MatrixXd Hf;
+  Eigen::MatrixXd Hc;
+  const Sophus::SE3d& T = clone.pose.value;
+  if (!msckf::linearizeRig(rig_, T, p, T, p, z, stereo, r, Hp, Hf,
+                           H_calib != nullptr ? &Hc : nullptr)) {
+    return false;
+  }
+  out.dH_pose = Hp - H_pose;
+  out.dH_f = Hf - H_f;
+  if (H_calib != nullptr) out.dH_calib = Hc - *H_calib;
+  out.has_eps = static_cast<bool>(truth_.imu) && p_true.has_value();
+  if (out.has_eps) {
+    // The calibration columns of ΔH are zero unless the Jacobians are at the truth, and the
+    // simulator has no calibration error: they are left out of ε.
+    out.eps = (out.dH_pose * cloneError(clone)) + (out.dH_f * (*p_true - p));
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Test view of the first-estimate contract (see the table in the header)
+// ---------------------------------------------------------------------------
+Eigen::Index SchmidtMsckf::LinearizationView::dim() const {
+  return kImuDim + imu_intrinsics_dim + calib_dim +
+         (kCloneDim * static_cast<Eigen::Index>(clones.size())) +
+         (kLandmarkDim * static_cast<Eigen::Index>(landmarks.size()));
+}
+
+SchmidtMsckf::LinearizationView SchmidtMsckf::linearizationView() const {
+  LinearizationView v{.imu = imu_,
+                      .imu_intrinsics_dim = imu_intr_dim_,
+                      .calib_dim = calib_dim_,
+                      .clones = {},
+                      .landmarks = {}};
+  v.clones.reserve(clones_.size());
+  for (const auto& c : clones_)
+    v.clones.push_back(c.pose);
+  v.landmarks.reserve(landmarks_.size());
+  for (const auto& l : landmarks_)
+    v.landmarks.push_back(l.point);
+  return v;
+}
+
+Eigen::MatrixXd SchmidtMsckf::unobservableDirections(const LinearizationView& view) {
+  const Eigen::Vector3d g = Eigen::Vector3d::UnitZ();  // the gravity axis
+  Eigen::MatrixXd N = Eigen::MatrixXd::Zero(view.dim(), 4);
+  // A point-like block at p: [I | ĝ×p] in rows `row`
+  const auto point = [&](Eigen::Index row, const Eigen::Vector3d& p) {
+    N.block<3, 3>(row, 0).setIdentity();
+    N.block<3, 1>(row, 3) = g.cross(p);
+  };
+  Eigen::Index row = 0;
+  for (const StateBlock block : kStateLayout) {
+    switch (block) {
+      case StateBlock::kImu: {
+        const ImuState& x = view.imu.first;
+        point(row, x.T_wb.translation());
+        N.block<3, 1>(row + 3, 3) = g.cross(x.v);
+        N.block<3, 1>(row + 6, 3) = x.T_wb.rotationMatrix().transpose() * g;
+        row += kImuDim;  // b_g, b_a, s_g: zero rows
+        break;
+      }
+      case StateBlock::kImuIntrinsics:
+        row += view.imu_intrinsics_dim;  // zero rows
+        break;
+      case StateBlock::kCalibration:
+        row += view.calib_dim;  // zero rows
+        break;
+      case StateBlock::kClone:
+        for (const auto& c : view.clones) {
+          point(row, c.first.translation());
+          N.block<3, 1>(row + 3, 3) = c.first.rotationMatrix().transpose() * g;
+          row += kCloneDim;
+        }
+        break;
+      case StateBlock::kLandmark:
+        for (const auto& l : view.landmarks) {
+          point(row, l.first);
+          row += kLandmarkDim;
+        }
+        break;
+    }
+  }
+  return N;
+}
+
+void SchmidtMsckf::record(LinearizationStep::Kind kind, StateBlock block, Eigen::MatrixXd M,
+                          LinearizationView before, bool keyframe) const {
+  // An update does not change the state layout or any first estimate: after = before
+  LinearizationView after = kind == LinearizationStep::Kind::kUpdate ? before : linearizationView();
+  const LinearizationStep step{.kind = kind,
+                               .block = block,
+                               .keyframe = keyframe,
+                               .M = std::move(M),
+                               .before = std::move(before),
+                               .after = std::move(after)};
+  recorder_(step);
 }
 
 }  // namespace ekf_vio

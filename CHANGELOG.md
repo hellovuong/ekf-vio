@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased: cost of first estimates (FEJ++ phase 2, diagnostics only)
+
+- **FEJ cost diagnostics.** `SchmidtMsckf::setFejDiagnostics(true)` logs per update the clone gaps
+  by age, the update jump, the promotion gap, `ρ` (variance of the residual part due to the first
+  estimates over `tr(S)`, for track rows with the triangulated point's term and for landmark rows),
+  `‖ΔH_θ‖` per landmark update and, given a simulator truth, `ε = ΔH x̃`. `euroc_main --log-dir`
+  writes `fej.csv` and `fej_clones.csv`; `sim_nees` takes a `fej.csv` path.
+- **Diagnostic Jacobian switches.** `setDiagnosticJacobians(kLatest | kTruth)` (also
+  `EKF_VIO_DIAG_JACOBIANS=latest` for `euroc_main`, and the `first|latest|truth` argument of `sim_nees`).
+  They break the contract on purpose and are not for use. With the defaults nothing changes: EuRoC
+  V1_01 output is byte-identical.
+- **Result** (`docs/ekf_vio_math.md` §10.7): median ρ ≈ 10⁻⁵, per-clone ε median 0.0015 px, simulator
+  RMSE equal to the true-state filter, magistrale 2 yaw 0.06° apart from the latest-estimate filter.
+  No threshold of the plan is met.
+
+## Unreleased: first-estimate contract (FEJ++ phase 1)
+
+- **First-estimate contract in the code.** `schmidt_msckf.hpp` holds the table of the rows of the
+  unobservable subspace N and the first estimate of each state block, calibration and IMU intrinsics
+  included (zero rows, no first estimate). Values and first estimates share one type,
+  `Estimate<T> {value, first}`. No change to any estimate: the simulator and EuRoC V1_01 outputs are
+  byte-identical to before.
+- **Exact step-wise tests** (`FirstEstimateContractTest`): `Φ N(x̄_k) = N(x̄_k+1)`, `A N = N'` for
+  clones and landmarks, and `H N = 0` for every stacked update, to 10⁻⁹, with negative controls
+  (`docs/ekf_vio_math.md` §10.7). For tests, `SchmidtMsckf::setLinearizationRecorder` reports the
+  matrix of every step and `linearizationView` the first estimates; `UpdateStats` counts the accepted
+  pair residuals (`pair_tracks_accepted`).
+
 ## Unreleased: sensor model and online calibration
 
 - **Stereo measurement has 4 rows**, `[u_l, v_l, u_r, v_r]`, instead of 3 with `v_r = v_l`; a feature
