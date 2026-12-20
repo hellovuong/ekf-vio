@@ -1,42 +1,46 @@
 # ============================================================
-# EKF-VIO configuration for TUM-VI room sequences (512x512)
+# EKF-VIO configuration for TUM-VI room sequences (512x512 fisheye)
 #
-# For sequences converted with scripts/prepare_tumvi.py, not for the raw
-# fisheye images: the camera block describes the rectified pinhole pair that
-# script writes, and the script checks it against the dataset calibration.
-# Estimator and tracker settings are identical to euroc.yaml; the initial
-# covariance differs (see the comment on that block).
+# For sequences converted with scripts/prepare_tumvi.py: the images are the
+# dataset's own fisheye images, the camera block is the equidistant
+# (Kannala-Brandt) pair of dso/camchain.yaml, and the script checks it against
+# the dataset calibration.  The tracker detects inside the image circle, rejects
+# outliers on rays and matches left to right along the epipolar curve of the
+# current left-right estimate.
 # ============================================================
 
-# ── Stereo Camera (rectified, 10.1 cm baseline) ───────────────
+# ── Stereo Camera (raw fisheye) ───────────────────────────────
 camera:
   image_width:  512
   image_height: 512
 
   cam0:
-    fx: 200.0
-    fy: 200.0
-    cx: 255.5
-    cy: 255.5
-    distortion: [0.0, 0.0, 0.0, 0.0]
+    model: equidistant
+    fx: 190.97847715128717
+    fy: 190.9733070521226
+    cx: 254.93170605935475
+    cy: 256.8974428996504
+    distortion: [0.0034823894022493434, 0.0007150348452162257, -0.0020532361418706202, 0.00020293673591811182]
 
   cam1:
-    fx: 200.0
-    fy: 200.0
-    cx: 255.5
-    cy: 255.5
-    distortion: [0.0, 0.0, 0.0, 0.0]
+    model: equidistant
+    fx: 190.44236969414825
+    fy: 190.4344384721956
+    cx: 252.59949716835982
+    cy: 254.91723064636983
+    distortion: [0.0034003170790442797, 0.001766278153469831, -0.00266312569781606, 0.0003299517423931039]
 
-  # T_BS = sensor→body (EuRoC convention), row-major 4×4
-  T_BS0: [ -0.9994451374688729,    0.027205177376433437, -0.01921706308840818,   0.04557483564969807,
-            0.018912176607657722, -0.011420242236132054, -0.9997559240350767,   -0.07116180183799713,
-           -0.027418000762051017, -0.9995646334235652,    0.010899396452433064, -0.04468125411714442,
-            0.0,                   0.0,                   0.0,                   1.0 ]
+  # T_BS = sensor→body (EuRoC convention), row-major 4×4, from dso/camchain.yaml:
+  # T_BS0 = T_cam0_imu⁻¹, T_BS1 = (T_cn_cnm1 T_cam0_imu)⁻¹
+  T_BS0: [ -0.9995250378696754, 0.007501918507405213, -0.02989013031643313, 0.04557483564969807,
+          0.02961534388586324, -0.03439736061393148, -0.9989693453701762, -0.07116180183799713,
+          -0.008522328211654747, -0.9993800792498841, 0.03415885127385621, -0.04468125411714442,
+          0, 0, 0, 1 ]
 
-  T_BS1: [ -0.9994451374688729,    0.027205177376433437, -0.01921706308840818,  -0.05545633914259552,
-            0.018912176607657722, -0.011420242236132054, -0.9997559240350767,   -0.06925002164224776,
-           -0.027418000762051017, -0.9995646334235652,    0.010899396452433064, -0.047452864807513394,
-            0.0,                   0.0,                   0.0,                   1.0 ]
+  T_BS1: [ -0.9995110484978571, 0.008104079263822511, -0.03019913624589135, -0.05545633914259532,
+          0.03029911637660059, 0.01251164372019239, -0.9994625667418539, -0.06925002164224778,
+          -0.007721883028733344, -0.9998888851620978, -0.01275107257394088, -0.04745286480751342,
+          0, 0, 0, 1 ]
 
 # ── IMU noise (inflated values from the dataset's dso/imu_config.yaml) ──
 imu:
@@ -70,12 +74,11 @@ tracker:
   fast_threshold:    20
   lk_win_size:       21
   lk_max_level:      3
-  min_disparity:        1.0   # pixels
-  max_disparity:      200.0   # pixels
-  stereo_search_radius: 40   # ZNCC 1-D search half-width around left x (px); raise for close objects
-  use_lk_stereo:      false  # true = LK optical-flow stereo; false = ZNCC patch matching (default)
-  ransac_thresh_px:     1.0   # E-matrix RANSAC inlier threshold (px)
-  epipolar_thresh_px: 3.0   # max vertical disparity for rectified stereo (px)
+  min_disparity:        1.0   # pixels (pinhole pairs only; unused for the fisheye pair)
+  max_disparity:      200.0   # pixels (pinhole pairs only; unused for the fisheye pair)
+  ransac_thresh_px:     1.0   # E-matrix RANSAC inlier threshold (px, on normalised rays)
+  min_zncc:             0.8   # lowest ZNCC of an accepted left-right match
+  max_detect_theta:     1.2   # rad: detect within 69° of the axis (better than 57° and 83° on the rooms)
 
 # ── Initial Covariance (diagonal blocks, variances) ───────────
 # The runner starts from the ground-truth pose and velocity, which are tight.
@@ -90,17 +93,18 @@ initial_covariance:
   accel_bias:  1.0e-2    # ~0.1 m/s^2
   gyro_scale:  2.5e-5    # 0.5 %, always estimated from zero
 
-# ── Online calibration (sensor model stages 3 and 4) ──────────
+# ── Online calibration ────────────────────────────────────────
 # Each block: fixed (config value), consider (its uncertainty is used, the
 # value never moves) or estimate.  Zero process noise; priors in the
 # estimator (CalibrationParams).
 #
-# IMU intrinsics are estimated: on rooms 1-6 the median position NEES falls
-# from 65 to 25 and the ATE improves in rooms 1, 4, 5, 6 and magistrale 2.
-# The camera blocks stay fixed: estimated on TUM-VI they remove the 0.24 px
-# left-right vertical offset, but their values do not repeat between rooms
-# within their sigmas and magistrale 2 gets worse (see the stage 3 table of
-# the sensor-model PR).
+# IMU intrinsics are estimated: they lower the position NEES in five of six
+# rooms and fix the accelerometer z bias artefact.  The camera blocks stay
+# fixed: estimated on TUM-VI their values do not repeat between rooms within
+# their sigmas (see docs/ekf_vio_math.md, sections 13 and 16).  The
+# left-to-right matcher reads the current left-right estimate; with
+# stereo_extrinsics: estimate its gate also follows the filter's covariance,
+# which did not improve the runs.
 calibration:
   imu_intrinsics:    estimate
   imu_extrinsics:    fixed
