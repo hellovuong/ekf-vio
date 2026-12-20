@@ -1271,7 +1271,7 @@ TEST(SchmidtMsckfTest, FirstEstimatesJacobiansKeepYawDirectionOfFullState) {
 // schmidt_msckf.hpp).  With N(x̄) the unobservable directions at the first
 // estimates over the full state:
 //   predict, clone, promotion, removal:  ‖M N(x̄_before) − N(x̄_after)‖ < 1e-9
-//   update:                              ‖H N(x̄)‖ < 1e-9 ‖H‖
+//   update:                              ‖h_i N(x̄)‖ < 1e-9 ‖h_i‖ for each row h_i of H
 // The negative controls evaluate N with one block's first estimate replaced by
 // its current value; the same check must then fail, so the test can tell.
 // ==========================================================================
@@ -1303,10 +1303,22 @@ View swapped(View v, Swap swap) {
   return v;
 }
 
-// Violation of the contract by one step, relative for an update (‖H N‖ / ‖H‖)
+// Violation of the contract by one step.  For an update, row by row relative to the row,
+// max_i ‖h_i N‖ / max(‖h_i‖, 10⁻³ max_j ‖h_j‖), so one bad row is not diluted by the others.
+// The floor is needed because H N = 0 makes H rank deficient by up to 4, so the QR
+// compression of the track rows leaves rows that are pure round-off (‖h_i‖ ≈ 10⁻¹⁵ ‖H‖);
+// relative to their own norm those rows give O(1) for any H.
+constexpr double kRowFloor = 1e-3;
 double violation(const Step& s, Swap swap) {
   const Eigen::MatrixXd N0 = ekf_vio::SchmidtMsckf::unobservableDirections(swapped(s.before, swap));
-  if (s.kind == Step::Kind::kUpdate) return (s.M * N0).norm() / s.M.norm();
+  if (s.kind == Step::Kind::kUpdate) {
+    const Eigen::MatrixXd HN = s.M * N0;
+    const double floor = kRowFloor * s.M.rowwise().norm().maxCoeff();
+    double worst = 0.0;
+    for (Eigen::Index i = 0; i < s.M.rows(); ++i)
+      worst = std::max(worst, HN.row(i).norm() / std::max(s.M.row(i).norm(), floor));
+    return worst;
+  }
   const Eigen::MatrixXd N1 = ekf_vio::SchmidtMsckf::unobservableDirections(swapped(s.after, swap));
   return (s.M * N0 - N1).norm();
 }
@@ -1316,6 +1328,7 @@ struct ContractRun {
   std::map<Swap, double> worst_swapped;
   int steps = 0, updates = 0, keyframes_left = 0, promotions = 0, landmarks_removed = 0;
   int pair_tracks = 0, gate_rejections = 0, max_dim = 0;
+  int layout_mismatches = 0;  // view dimension ≠ the matrix of the step or ≠ P
 };
 
 // A simulated run with the recorder on.  Every step is checked as it happens,
@@ -1331,6 +1344,10 @@ ContractRun runContract(const ekf_vio::SchmidtMsckf::Params& params, unsigned se
   filter.setLinearizationRecorder([&](const Step& s) {
     ++out.steps;
     out.max_dim = std::max(out.max_dim, static_cast<int>(s.after.dim()));
+    // A block missing from the view (kStateLayout, LinearizationView::dim) would give N the
+    // wrong rows without failing to compile; the dimensions catch it.
+    if (s.M.cols() != s.before.dim()) ++out.layout_mismatches;
+    if (s.kind != Step::Kind::kUpdate && s.M.rows() != s.after.dim()) ++out.layout_mismatches;
     double& w = out.worst[s.kind];
     w = std::max(w, violation(s, Swap::kNone));
     for (const Swap swap : {Swap::kImu, Swap::kClones, Swap::kLandmarks}) {
@@ -1352,11 +1369,14 @@ ContractRun runContract(const ekf_vio::SchmidtMsckf::Params& params, unsigned se
   (void)simu.imu(0.0);
   for (int k = 1; k <= steps; ++k) {
     filter.predict(simu.imu(k * dt), dt);
+    if (filter.linearizationView().dim() != filter.covariance().rows()) ++out.layout_mismatches;
     if (k % 10 != 0) continue;
     filter.update(simu.stereoFeatures(k * dt));
+    if (filter.linearizationView().dim() != filter.covariance().rows()) ++out.layout_mismatches;
     out.pair_tracks += filter.lastStats().pair_tracks_accepted;
-    out.gate_rejections +=
-        filter.lastStats().landmark_obs - filter.lastStats().landmark_obs_accepted;
+    for (const auto& d : filter.lastLandmarkDiagnostics()) {
+      if (d.outcome == ekf_vio::SchmidtMsckf::LandmarkOutcome::kGateRejected) ++out.gate_rejections;
+    }
     for (const auto& d : filter.lastDiagnostics()) {
       if (d.outcome == ekf_vio::SchmidtMsckf::TrackOutcome::kGateRejected) ++out.gate_rejections;
     }
@@ -1372,6 +1392,7 @@ void expectContract(const ContractRun& run) {
   EXPECT_GT(run.landmarks_removed, 0);
   EXPECT_GT(run.pair_tracks, 0);
   EXPECT_GT(run.gate_rejections, 0);
+  EXPECT_EQ(run.layout_mismatches, 0);
   for (const auto kind :
        {Step::Kind::kPredict, Step::Kind::kAugment, Step::Kind::kUpdate, Step::Kind::kRemove}) {
     ASSERT_TRUE(run.worst.contains(kind));
@@ -1405,7 +1426,7 @@ TEST(FirstEstimateContractTest, HoldsWithCalibrationAndImuIntrinsics) {
     auto& c = params.calibration;
     c.imu_extrinsics = c.stereo_extrinsics = c.time_offset = c.intrinsics = c.imu_intrinsics = mode;
     const ContractRun run = runContract(params, 8U, 20.0);
-    EXPECT_EQ(run.max_dim > ERR_DIM + ekf_vio::IMU_INTRINSICS_DIM + msckf::kCalibDim, true);
+    EXPECT_GT(run.max_dim, ERR_DIM + ekf_vio::IMU_INTRINSICS_DIM + msckf::kCalibDim);
     expectContract(run);
   }
 }

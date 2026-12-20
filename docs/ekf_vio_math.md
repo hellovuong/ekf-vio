@@ -844,17 +844,23 @@ update            H N(x̄) = 0                 (stacked rows after projection an
 ```
 
 For the promotion, `A = [I; −R_f⁻¹ H_x1]`, and `Q₁ᵀ(H_x N_x + H_f N_f) = 0` gives
-`−R_f⁻¹ H_x1 N_x = N_f(p̄_f)`: the identity holds because `p_fej` is the point `H_f` was evaluated at,
-not the corrected `p_new`. For a clone with the time offset in the state the selector also has the
+`−R_f⁻¹ H_x1 N_x = N_f(p̄_f)`: the identity holds because the first estimate `Landmark::point.first` is the point `H_f`
+was evaluated at, not the corrected `p_new`. For a clone with the time offset in the state the selector also has the
 columns `v̂ δt_d` and `ω̂ δt_d`; they meet the zero row of `t_d` in N.
 
 `FirstEstimateContractTest` records every step of a 20 s simulator run (pair tracks, keyframes
 leaving, landmark promotion and removal, χ² and RMS gate rejections) and checks each identity: the
-largest violation is 5·10⁻¹⁶ (predict), 1·10⁻¹³ (augmentation), 9·10⁻¹⁶ relative to ‖H‖ (update)
-and 0 (removal), against a bound of 10⁻⁹; the same with all calibration and IMU intrinsics states
-in P, in estimate and in consider mode. Negative controls evaluate N with the IMU, the clones or the
-landmarks at their current value instead: the largest violation is then 8·10⁻³ to 0.7, so the test
-detects any one first estimate that is not the one the Jacobians used. The full-state yaw test
+largest violation is 5·10⁻¹⁶ (predict), 1·10⁻¹³ (augmentation), 1.4·10⁻¹² (update) and 0
+(removal), against a bound of 10⁻⁹; the same with all calibration and IMU intrinsics states in P,
+in estimate and in consider mode. The update is checked row by row, `‖h_i N‖ / ‖h_i‖`, so a single
+bad row is not diluted by the others. The norm of a row is floored at 10⁻³ of the largest: `H N = 0`
+makes H rank deficient, so the QR compression of the track rows leaves rows of pure round-off
+(about 10⁻¹⁵ ‖H‖) that give O(1) relative to their own norm whatever H is. The test also checks that
+the dimension of the view equals that of P and of the matrix of each step, which catches a state
+block missing from the layout. Negative controls evaluate N with the IMU, all clones or all
+landmarks at their current value instead: the largest violation over the run is then 8·10⁻³ to
+0.7. So the test detects a first estimate that is wrong for a whole category; a single clone with
+the wrong first estimate is not tested separately. The full-state yaw test
 (`FirstEstimatesJacobiansKeepYawDirectionOfFullState`) now compares `P_b − P_a` with `s² n̄ n̄ᵀ`, n̄ the
 yaw column of N at the first estimates, to 5·10⁻¹⁰ relative, instead of comparing n with the
 directions at the current estimates to 0.02.

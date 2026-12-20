@@ -944,6 +944,8 @@ void SchmidtMsckf::applyUpdate(const std::vector<TrackResidual>& tracks,
   S = 0.5 * (S + S.transpose()).eval();
   S.diagonal().array() += sig2;
 
+  // Recorded before the solve: an update that is then skipped (S not positive definite) is
+  // still checked, since its H was formed at the same first estimates.
   if (recorder_) {
     Eigen::MatrixXd H = Eigen::MatrixXd::Zero(m, n);
     H.block(0, calib_start_, rt, nx) = H_t;
@@ -1099,12 +1101,14 @@ Eigen::MatrixXd SchmidtMsckf::unobservableDirections(const LinearizationView& vi
 
 void SchmidtMsckf::record(LinearizationStep::Kind kind, StateBlock block, Eigen::MatrixXd M,
                           LinearizationView before, bool keyframe) const {
+  // An update does not change the state layout or any first estimate: after = before
+  LinearizationView after = kind == LinearizationStep::Kind::kUpdate ? before : linearizationView();
   const LinearizationStep step{.kind = kind,
                                .block = block,
                                .keyframe = keyframe,
                                .M = std::move(M),
                                .before = std::move(before),
-                               .after = linearizationView()};
+                               .after = std::move(after)};
   recorder_(step);
 }
 
