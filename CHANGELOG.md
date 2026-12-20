@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased: motion prior for the tracker (frontend stage 1)
+
+- **Predicted optical flow.** The runner predicts the left camera's motion from the filter state
+  and the IMU readings up to the new exposure (`ImuMeanPredictor`, `cameraMotion`) and calls
+  `StereoTracker::setMotionPrior` before each frame. Each feature's flow starts at
+  `π(R b + λ t)` (its ray `b`, inverse range `λ`), 0.12 px median from where it lands against
+  13 px from the previous pixel, so it runs with a 15 px window and one pyramid level above the
+  base. The current image's pyramid is built once and reused as the previous one.
+- **Epipolar-arc gate** (`tracker.motion_prior.gate`, off by default): rejects tracks by the angle
+  of their new ray from the arc `(R b + λ t)/‖·‖`, `λ ∈ [0, 1/r_min]`, instead of the
+  essential-matrix RANSAC, with a RANSAC fallback for a frame where fewer than half pass. Off
+  because on magistrale 2 it keeps fisheye edge tracks that RANSAC drops (3.19 → 4.06 m).
+- **Result** (`docs/ekf_vio_math.md` §17): TUM-VI rooms 1–3, mean of six starts, ATE 0.081 / 0.059 /
+  0.099 → 0.071 / 0.063 / 0.076 m, RPE trans 1.05 → 0.91 cm, spread over starts down in rooms 1 and
+  3; tracker 6.6 → 5.8 ms per frame. EuRoC V1_01 and V1_02 slightly better on every metric.
+  `tracker.motion_prior.enabled: false` reproduces the previous output exactly.
+- **Bad prior fallback** (`tracker.motion_prior.min_tracked_ratio`): when fewer than half of the
+  previous points survive the predicted flow and the outlier test, all points are tracked again
+  without the prediction (full window and pyramid) and tested with RANSAC, and the result with
+  more inliers is kept, so the front end does not depend on the filter's health. Counted in the
+  run summary.
+- **Gate width** gains the rotation error of a time-offset error, `f |ω| σ_td`
+  (`gate_sigma_td`, 1 ms).
+- **`MotionPriorSource`** (library) keeps the bookkeeping of which frame the filter state belongs
+  to, with unit tests for the updated, lagging and dropped-frame cases; the runner only forwards
+  events to it. `ImuPropagator::propagateMean` integrates the mean without Φ, Q_d and Γ.
+- **Behaviour changes.** A point that optical flow places outside the image is now lost, with or
+  without the prior (OpenCV keeps points up to one window outside). A config without a
+  `tracker.motion_prior` block keeps the prior off; both shipped configs turn it on.
+
 ## Unreleased: start from rest without ground truth
 
 - **`StaticInitializer`** (`initialization.mode: static`): the first state and `P0` from a 1 s

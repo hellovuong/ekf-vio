@@ -44,6 +44,26 @@ class StereoTracker {
     // Fisheye mode (setRig): left-to-right matcher along the epipolar curve
     GuidedMatchParams guided;
     double max_detect_theta = 1.45;  // rad from the optical axis, inside the image circle
+    // Motion prior (setMotionPrior): optical flow starts at the predicted pixel with a smaller
+    // window and fewer pyramid levels.  With `gate`, the epipolar-arc gate replaces the
+    // essential-matrix RANSAC.  Without a prior the tracker runs as above.
+    struct Prior {
+      int lk_win_size = 15;
+      int lk_max_level = 1;  // pyramid levels above the base
+      // Off by default: on raw magistrale 2 the gate, uniform in angle, keeps fisheye edge
+      // tracks that the RANSAC threshold on x/z drops, and the error grows (math doc §17).
+      bool gate = false;
+      double gate_px = 1.0;           // gate at zero range [px]
+      double gate_sigma_t = 0.003;    // m, translation error of the prior: + f λ σ_t
+      double gate_sigma_td = 0.001;   // s, time-offset error: rotation error |ω| σ_td, + f |ω| σ_td
+      double min_range = 0.3;         // m, nearest point the gate allows
+      double min_inlier_ratio = 0.5;  // fewer tracks pass: RANSAC for this frame instead
+      // Fewer tracks than this share of the previous ones survive the predicted flow and the
+      // outlier test (a bad prior): all are tracked again from their previous pixels with the
+      // full window and pyramid (lk_win_size, lk_max_level above) and tested with RANSAC; the
+      // result with more inliers is kept.
+      double min_tracked_ratio = 0.5;
+    } prior;
 
     // Debug image saving (empty = disabled)
     // Saves debug_save_count frames starting at debug_save_start_frame:
@@ -66,15 +86,18 @@ class StereoTracker {
   //   previous + detected = lk_lost + ransac_rejected + stereo_failed +
   //                         disparity_failed + depth_failed + output
   struct TrackStats {
-    int previous = 0;          // points carried over from the previous frame
-    int lk_lost = 0;           // temporal optical flow failed
-    int ransac_rejected = 0;   // essential-matrix outliers
-    int detected = 0;          // new corners
-    int stereo_failed = 0;     // no match in the right image
-    int disparity_failed = 0;  // matched, disparity outside the limits
-    int depth_failed = 0;      // triangulated depth outside the limits
-    int output = 0;            // features returned
-    int mono = 0;              // of those, seen by the left camera only (fisheye mode)
+    int previous = 0;            // points carried over from the previous frame
+    int lk_lost = 0;             // temporal optical flow failed
+    int ransac_rejected = 0;     // outliers: off the motion prior's epipolar arc, or RANSAC
+    int detected = 0;            // new corners
+    int stereo_failed = 0;       // no match in the right image
+    int disparity_failed = 0;    // matched, disparity outside the limits
+    int depth_failed = 0;        // triangulated depth outside the limits
+    int output = 0;              // features returned
+    int mono = 0;                // of those, seen by the left camera only (fisheye mode)
+    bool prior_used = false;     // optical flow started at the motion prior's prediction
+    bool gate_fallback = false;  // too few tracks passed the prior's gate: RANSAC was used
+    int lk_fallback = 0;         // bad prior: tracks kept by the flow without it (0: not needed)
   };
   [[nodiscard]] const TrackStats& lastStats() const { return stats_; }
 
@@ -83,6 +106,14 @@ class StereoTracker {
   // right match as left-only observations.  Call before each track() with the current estimate;
   // P_S is the covariance of [θ_S, p_S] (null: gate at its minimum).
   void setRig(const StereoRig& rig, const Eigen::Matrix<double, 6, 6>* P_S);
+
+  // Motion of the left camera from the previous frame to the next one, T_{c1 c0}, over dt
+  // seconds (dt > 0 adds the time-offset term |ω| σ_td to the gate, |ω| = ‖log R‖ / dt).  Used
+  // by the next track() call only; set it before every call that has one.
+  void setMotionPrior(const Sophus::SE3d& T_c1_c0, double dt = 0.0) {
+    prior_ = T_c1_c0;
+    prior_rate_ = dt > 0.0 ? T_c1_c0.so3().log().norm() / dt : 0.0;
+  }
 
   // What happened to one point in the last track() call
   enum class PointOutcome : std::uint8_t {
@@ -150,6 +181,17 @@ class StereoTracker {
   // Triangulate from stereo (assuming rectified cameras)
   [[nodiscard]] Eigen::Vector3d triangulate(double u_l, double v_l, double u_r) const;
 
+  // Predicted left pixels of prev_pts_ under the motion prior (prev pixel where it fails), and
+  // the inverse range used for each (median of the known ones if a track has none)
+  void predictWithPrior(const CameraModel& cam, const Sophus::SE3d& T,
+                        std::vector<cv::Point2f>& predicted, std::vector<double>& lambdas) const;
+  // Reject tracks whose ray is off the prior's epipolar arc.  Returns the number that passed.
+  int gateWithPrior(const CameraModel& cam, const Sophus::SE3d& T,
+                    const std::vector<cv::Point2f>& curr, const std::vector<double>& lambdas,
+                    std::vector<uchar>& status) const;
+  // Left camera: the rig's, or the rectified pinhole of cam_
+  [[nodiscard]] CameraModel leftCamera(const cv::Size& size) const;
+
   // Outlier rejection with fundamental matrix RANSAC
   void rejectOutliers(std::vector<cv::Point2f>& prev, std::vector<cv::Point2f>& curr,
                       std::vector<uchar>& status) const;
@@ -164,6 +206,9 @@ class StereoTracker {
   // Pyramid is pre-built and stored so the next temporal LK call reuses it
   // rather than rebuilding it from the raw image (saves one pyramid build/frame).
   std::vector<cv::Mat> prev_pyramid_;
+  std::vector<cv::Mat> cur_pyramid_;
+  std::optional<Sophus::SE3d> prior_;
+  double prior_rate_ = 0.0;  // |ω| of the prior [rad/s], 0 if unknown
   std::vector<cv::Point2f> prev_pts_;
   std::vector<int> prev_ids_;            // persistent feature IDs (parallel to prev_pts_)
   std::map<int, cv::Point2f> id_to_pt_;  // feature id → left pixel
@@ -174,7 +219,7 @@ class StereoTracker {
   // Fisheye mode
   std::optional<StereoRig> rig_;
   std::optional<Eigen::Matrix<double, 6, 6>> P_S_;
-  std::unordered_map<int, double> inv_range_;  // feature id → inverse range of its last match
+  std::unordered_map<int, double> inv_range_;  // feature id → inverse range [1/m] along its ray
   cv::Mat circle_mask_;                        // pixels within max_detect_theta
   void rejectOutliersOnRays(const std::vector<cv::Point2f>& prev,
                             const std::vector<cv::Point2f>& curr, std::vector<uchar>& status) const;

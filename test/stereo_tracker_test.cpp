@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <cmath>
 #include <gtest/gtest.h>
+#include <optional>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace {
@@ -436,4 +438,184 @@ TEST(StereoTrackerTest, DiagnosticsAccountForEveryPoint) {
     lost += s.previous + s.detected - s.output;
   }
   EXPECT_GT(lost, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Motion prior (frontend stage 1)
+// ---------------------------------------------------------------------------
+namespace {
+
+// A stereo pair of a textured plane 2 m in front of the camera, and the same scene after the
+// rig turned by `yaw` about the left camera's y axis.  The new left image is the old one under
+// the rotation homography K R K⁻¹, exact for any depth; the right images are the left ones
+// shifted by the plane's disparity (approximate after the turn, which does not matter for the
+// temporal tracking tested here).
+struct TurnedScene {
+  cv::Mat left0, right0, left1, right1;
+  cv::Matx33d H;  // previous left pixel → new left pixel
+  Sophus::SE3d T_c1_c0;
+};
+
+TurnedScene makeTurnedScene(const ekf_vio::StereoCamera& cam, double yaw) {
+  TurnedScene s;
+  constexpr int kDisparity = 24;  // fx · baseline / 2 m
+  makeShiftedStereoPair(640, 480, kDisparity, s.left0, s.right0);
+  cv::GaussianBlur(s.left0, s.left0, {5, 5}, 1.5);
+  cv::GaussianBlur(s.right0, s.right0, {5, 5}, 1.5);
+  s.T_c1_c0 = Sophus::SE3d(Sophus::SO3d::rotY(yaw), Eigen::Vector3d::Zero());
+  const Eigen::Matrix3d K =
+      (Eigen::Matrix3d() << cam.fx, 0.0, cam.cx, 0.0, cam.fy, cam.cy, 0.0, 0.0, 1.0).finished();
+  const Eigen::Matrix3d H = K * s.T_c1_c0.rotationMatrix() * K.inverse();
+  for (int r = 0; r < 3; ++r) {
+    for (int c = 0; c < 3; ++c)
+      s.H(r, c) = H(r, c);
+  }
+  cv::warpPerspective(s.left0, s.left1, cv::Mat(s.H), s.left0.size(), cv::INTER_CUBIC);
+  s.right1 = cv::Mat::zeros(s.left1.size(), CV_8U);
+  s.left1.colRange(kDisparity, s.left1.cols)
+      .copyTo(s.right1.colRange(0, s.left1.cols - kDisparity));
+  return s;
+}
+
+cv::Point2d apply(const cv::Matx33d& H, double u, double v) {
+  const cv::Vec3d q = H * cv::Vec3d(u, v, 1.0);
+  return {q[0] / q[2], q[1] / q[2]};
+}
+
+ekf_vio::StereoTracker::Params priorTestParams() {
+  ekf_vio::StereoTracker::Params p;
+  p.max_features = 200;
+  p.min_disparity = 2.0;
+  return p;
+}
+
+}  // namespace
+
+// A 0.12 rad turn moves the image by ~52 px.  With the prior the flow starts at the predicted
+// pixel and one pyramid level above the base is enough; the features keep their ids and land
+// where the homography puts them, with RANSAC (default) and with the gate.
+namespace {
+class StereoTrackerPriorGate : public ::testing::TestWithParam<bool> {};
+}  // namespace
+
+TEST_P(StereoTrackerPriorGate, TracksALargeTurnFromThePrediction) {
+  const auto cam = makeCamera();
+  const TurnedScene sc = makeTurnedScene(cam, 0.12);
+  auto params = priorTestParams();
+  params.prior.gate = GetParam();
+  ekf_vio::StereoTracker tracker(cam, params);
+  const auto f0 = tracker.track(sc.left0, sc.right0);
+  ASSERT_GT(f0.size(), 100u);
+  tracker.setMotionPrior(sc.T_c1_c0);
+  const auto f1 = tracker.track(sc.left1, sc.right1);
+  const auto& st = tracker.lastStats();
+  EXPECT_TRUE(st.prior_used);
+  EXPECT_FALSE(st.gate_fallback);
+
+  std::unordered_map<int, cv::Point2d> before;
+  for (const auto& f : f0)
+    before[f.id] = {f.u_l, f.v_l};
+  int expected = 0;  // features whose new position is inside the image
+  for (const auto& f : f0) {
+    const cv::Point2d q = apply(sc.H, f.u_l, f.v_l);
+    if (q.x > 20 && q.y > 20 && q.x < 620 && q.y < 460) ++expected;
+  }
+  int kept = 0;
+  int wrong = 0;  // more than 0.5 px from the true position
+  double err2 = 0.0;
+  for (const auto& f : f1) {
+    const auto it = before.find(f.id);
+    if (it == before.end()) continue;
+    const cv::Point2d q = apply(sc.H, it->second.x, it->second.y);
+    const double e2 = ((f.u_l - q.x) * (f.u_l - q.x)) + ((f.v_l - q.y) * (f.v_l - q.y));
+    ++kept;
+    if (e2 > 0.25) {
+      ++wrong;
+      continue;
+    }
+    err2 += e2;
+  }
+  ASSERT_GT(kept, wrong);
+  EXPECT_GT(kept - wrong, static_cast<int>(0.9 * expected));
+  EXPECT_LT(std::sqrt(err2 / (kept - wrong)), 0.25);  // px RMS, mostly image interpolation
+  // Under a pure rotation the essential matrix is degenerate, so RANSAC passes a few tracks that
+  // optical flow got wrong (here ~4 %, near the border); the gate rejects them all.
+  if (GetParam()) {
+    EXPECT_EQ(wrong, 0);
+  } else {
+    EXPECT_LT(wrong, kept / 10);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(RansacAndGate, StereoTrackerPriorGate, ::testing::Bool());
+
+// With the gate on, a prior that is off by 0.012 rad (~5 px) still lets the flow converge, but
+// the true tracks are off its arc: the gate would reject most of them, so the frame falls back
+// to RANSAC and the tracks survive.
+TEST(StereoTrackerPrior, WrongPriorFallsBackToRansac) {
+  const auto cam = makeCamera();
+  const TurnedScene sc = makeTurnedScene(cam, 0.05);
+  auto params = priorTestParams();
+  params.prior.gate = true;
+  ekf_vio::StereoTracker tracker(cam, params);
+  const auto f0 = tracker.track(sc.left0, sc.right0);
+  ASSERT_GT(f0.size(), 100u);
+  tracker.setMotionPrior(Sophus::SE3d(Sophus::SO3d::rotY(0.05 + 0.012), Eigen::Vector3d::Zero()));
+  const auto f1 = tracker.track(sc.left1, sc.right1);
+  EXPECT_TRUE(tracker.lastStats().gate_fallback);
+  std::unordered_set<int> ids0;
+  for (const auto& f : f0)
+    ids0.insert(f.id);
+  const auto kept = std::ranges::count_if(f1, [&](const auto& f) { return ids0.contains(f.id); });
+  EXPECT_GT(kept, static_cast<long>(0.8 * static_cast<double>(f0.size())));
+}
+
+// The prior applies to one call only: the next call without one tracks as before.
+TEST(StereoTrackerPrior, PriorIsUsedOnce) {
+  const auto cam = makeCamera();
+  ekf_vio::StereoTracker tracker(cam, priorTestParams());
+  cv::Mat left;
+  cv::Mat right;
+  makeShiftedStereoPair(640, 480, 24, left, right);
+  tracker.track(left, right);
+  tracker.setMotionPrior(Sophus::SE3d());
+  tracker.track(left, right);
+  EXPECT_TRUE(tracker.lastStats().prior_used);
+  tracker.track(left, right);
+  EXPECT_FALSE(tracker.lastStats().prior_used);
+}
+
+// A prior that is off by 0.1 rad (~44 px here) starts the flow outside its reach, where it
+// converges to wrong places: the outlier test rejects most of them, so all points are tracked
+// again from their previous pixels with the full window and pyramid.  The frame keeps as many
+// correct tracks as a tracker without a prior.
+TEST(StereoTrackerPrior, BadPriorFallsBackToTheFullFlow) {
+  const auto cam = makeCamera();
+  const TurnedScene sc = makeTurnedScene(cam, 0.05);
+  const auto correctTracks = [&](const std::optional<Sophus::SE3d>& prior, int* fallback) {
+    ekf_vio::StereoTracker tracker(cam, priorTestParams());
+    const auto f0 = tracker.track(sc.left0, sc.right0);
+    if (prior) tracker.setMotionPrior(*prior);
+    const auto f1 = tracker.track(sc.left1, sc.right1);
+    *fallback = tracker.lastStats().lk_fallback;
+    std::unordered_map<int, cv::Point2d> before;
+    for (const auto& f : f0)
+      before[f.id] = {f.u_l, f.v_l};
+    int good = 0;
+    for (const auto& f : f1) {
+      const auto it = before.find(f.id);
+      if (it == before.end()) continue;
+      const cv::Point2d q = apply(sc.H, it->second.x, it->second.y);
+      good += static_cast<int>(std::hypot(f.u_l - q.x, f.v_l - q.y) < 0.5);
+    }
+    return good;
+  };
+  int fallback = 0;
+  const int reference = correctTracks(std::nullopt, &fallback);
+  ASSERT_GT(reference, 100);
+  EXPECT_EQ(fallback, 0);
+  const int good = correctTracks(
+      Sophus::SE3d(Sophus::SO3d::rotY(0.05 + 0.1), Eigen::Vector3d::Zero()), &fallback);
+  EXPECT_GT(fallback, 0);
+  EXPECT_GE(good, reference - 2);
 }

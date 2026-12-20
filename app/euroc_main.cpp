@@ -23,6 +23,7 @@
 #include "ekf_vio/config.hpp"
 #include "ekf_vio/euroc_reader.hpp"
 #include "ekf_vio/logging.hpp"
+#include "ekf_vio/motion_prior.hpp"
 #include "ekf_vio/schmidt_msckf.hpp"
 #include "ekf_vio/sequencer.hpp"
 #include "ekf_vio/stereo_rectifier.hpp"
@@ -273,6 +274,15 @@ int main(int argc, char** argv) {
   }
   auto last_init_status = StaticInitializer::Status::kAccepted;
   ImuData last_imu{};
+
+  // ── Motion prior for the tracker ─────────────────────────────────────────
+  // The camera motion from the previous tracked frame to the next one: the pose of the previous
+  // frame (after its update, or predicted if the filter has not reached it yet) and a mean-only
+  // prediction of the current state to the new exposure time.
+  MotionPriorSource prior_source(cfg.imu.gravity);
+  long prior_frames = 0;  // frames tracked with a prior, RANSAC fallbacks, re-tracked points
+  long prior_fallbacks = 0;
+  long lk_fallbacks = 0;
   int stereo_count = 0;
 
   // ── Per-stage timing accumulators (microseconds) ─────────────────────────
@@ -465,6 +475,7 @@ int main(int argc, char** argv) {
     const ImuState prior = estimator.state();
 #endif  // EKF_VIO_WITH_RERUN
     estimator.update(frame.features);
+    prior_source.onUpdate(frame.stamp, exposure_time, estimator.state().T_wb);
     const auto t3 = Clock::now();
     const double update_us = std::chrono::duration<double, std::micro>(t3 - t2).count();
     t_rectify_us += frame.rectify_us;
@@ -521,14 +532,18 @@ int main(int argc, char** argv) {
       print_timing();
     }
   };
-  Sequencer<PendingFrame> sequencer(
-      {.time_offset = [&] { return estimator.timeOffset(); },
-       .predict = [&](const ImuData& m, double dt) { estimator.predict(m, dt); },
-       .update = on_frame});
+  Sequencer<PendingFrame> sequencer({.time_offset = [&] { return estimator.timeOffset(); },
+                                     .predict =
+                                         [&](const ImuData& m, double dt) {
+                                           estimator.predict(m, dt);
+                                           prior_source.onFilterTime(m.timestamp);
+                                         },
+                                     .update = on_frame});
 
   reader.replay(
       [&](const ImuData& imu) {
         last_imu = imu;
+        prior_source.addImu(imu);
         if (!initialized && static_init) static_init->addImu(imu);
         sequencer.pushImu(imu);
       },
@@ -569,6 +584,7 @@ int main(int argc, char** argv) {
           initialized = true;
           // The state is at the stamp of this frame (the time offset is assumed small here)
           sequencer.start(stereo.timestamp, last_imu);
+          prior_source.onFilterTime(stereo.timestamp);
           return;
         }
 
@@ -593,7 +609,16 @@ int main(int argc, char** argv) {
           rectifier.rectify(stereo.left, stereo.right, frame.left, frame.right);
         }
         const auto t1 = Clock::now();
+        if (cfg.tracker.motion_prior) {
+          if (const auto prior = prior_source.prior(stereo.timestamp, estimator.state(),
+                                                    estimator.timeOffset(), estimator.rig().T_c0_i))
+            tracker.setMotionPrior(prior->T_c1_c0, prior->dt);
+        }
         frame.features = tracker.track(frame.left, frame.right);
+        prior_source.onTracked(stereo.timestamp);
+        prior_frames += static_cast<long>(tracker.lastStats().prior_used);
+        prior_fallbacks += static_cast<long>(tracker.lastStats().gate_fallback);
+        lk_fallbacks += tracker.lastStats().lk_fallback;
         ++tracked_frames;
         tracked_features += static_cast<long>(frame.features.size());
         for (const auto& f : frame.features)
@@ -629,6 +654,7 @@ int main(int argc, char** argv) {
               stereo.timestamp, z.x(), z.y(), z.z(), init->tilt_sigma * 180.0 / M_PI,
               init->x0.b_g.x(), init->x0.b_g.y(), init->x0.b_g.z());
           sequencer.start(stereo.timestamp, last_imu);
+          prior_source.onFilterTime(stereo.timestamp);
           return;
         }
         frame.rectify_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
@@ -676,6 +702,10 @@ int main(int argc, char** argv) {
               static_cast<double>(tracked_features) / static_cast<double>(tracked_frames),
               100.0 * static_cast<double>(stereo_features) /
                   static_cast<double>(std::max(tracked_features, 1L)));
+    log->info(
+        "Motion prior: {} of {} frames, RANSAC fallback in {}, {} points tracked again "
+        "without it",
+        prior_frames, tracked_frames, prior_fallbacks, lk_fallbacks);
   }
   log->info("Processed {} stereo frames, {} IMU samples", stereo_count, reader.numImu());
   log->info("Final pos: ({:.3f}, {:.3f}, {:.3f})", p_final.x(), p_final.y(), p_final.z());
