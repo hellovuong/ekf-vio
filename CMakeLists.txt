@@ -184,6 +184,9 @@ if(BUILD_TESTING)
   target_include_directories(schmidt_msckf_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test)
   set_tests_properties(schmidt_msckf_test PROPERTIES TIMEOUT 600)
 
+  # Ordering of IMU samples and frames at the exposure time
+  ekf_vio_add_gtest(sequencer_test)
+
   # Online calibration on the simulator (tens of seconds of simulated motion)
   ekf_vio_add_gtest(calibration_test)
   target_include_directories(calibration_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test)

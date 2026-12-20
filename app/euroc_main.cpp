@@ -392,7 +392,9 @@ int main(int argc, char** argv) {
     std::vector<StereoTracker::PointDiagnostic> point_diagnostics;
 #endif  // EKF_VIO_WITH_RERUN
   };
-  const auto on_frame = [&](PendingFrame&& frame, double /*exposure_time*/) {
+  // The filter state, and so every pose written below, is at the exposure time (image stamp +
+  // estimated time offset), not at the image stamp.
+  const auto on_frame = [&](PendingFrame&& frame, double exposure_time) {
     const auto t2 = Clock::now();
 #ifdef EKF_VIO_WITH_RERUN
     const ImuState prior = estimator.state();
@@ -407,10 +409,10 @@ int main(int argc, char** argv) {
 
     ++stereo_count;
     const ImuState& s = estimator.state();
-    write_logs(frame.stamp, s);
+    write_logs(exposure_time, s);
     const auto& p = s.T_wb.translation();
     const auto& q = s.T_wb.unit_quaternion();
-    traj_out << std::fixed << std::setprecision(9) << frame.stamp << "," << p.x() << "," << p.y()
+    traj_out << std::fixed << std::setprecision(9) << exposure_time << "," << p.x() << "," << p.y()
              << "," << p.z() << "," << q.w() << "," << q.x() << "," << q.y() << "," << q.z()
              << "\n";
 
@@ -418,7 +420,7 @@ int main(int argc, char** argv) {
     // ── Hand a copy of this frame to the Rerun thread ────────────────
     if (rerun_logger) {
       VioFrame vf;
-      vf.timestamp = frame.stamp;
+      vf.timestamp = exposure_time;
       vf.index = stereo_count;
       vf.prior = prior;
       vf.posterior = s;
@@ -437,7 +439,7 @@ int main(int argc, char** argv) {
       vf.features = frame.features;
       vf.track_stats = frame.track_stats;
       vf.point_diagnostics = frame.point_diagnostics;
-      vf.ground_truth = interpolateGroundTruth(reader.groundTruth(), frame.stamp, kGtMaxGap);
+      vf.ground_truth = interpolateGroundTruth(reader.groundTruth(), exposure_time, kGtMaxGap);
       vf.left = frame.left;
       if (debug_mode) vf.right = frame.right;
       vf.rectify_ms = frame.rectify_us / 1e3;
@@ -545,6 +547,10 @@ int main(int argc, char** argv) {
   if (sequencer.lateFrames() > 0) {
     log->warn("{} frames were processed after their exposure time (time offset below -{} ms)",
               sequencer.lateFrames(), 30);
+  }
+  if (sequencer.skippedGaps() > 0) {
+    log->warn("{} IMU gaps over {} s were not integrated: the state jumped over them",
+              sequencer.skippedGaps(), Sequencer<PendingFrame>::kMaxImuGap);
   }
 
 #ifdef EKF_VIO_WITH_RERUN

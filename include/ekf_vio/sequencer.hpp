@@ -17,7 +17,10 @@
 //
 //  A frame whose exposure time falls before the last processed IMU sample
 //  (an offset more negative than the lag) is processed at once, at the
-//  current time; such frames are counted in late_frames().
+//  current time; such frames are counted in lateFrames().
+//
+//  A gap between IMU samples longer than kMaxImuGap is not integrated: the
+//  state jumps over it unchanged, and the gap is counted in skippedGaps().
 // ===========================================================================
 
 #include "ekf_vio/types.hpp"
@@ -68,6 +71,8 @@ class Sequencer {
   }
 
   [[nodiscard]] int lateFrames() const { return late_; }
+  [[nodiscard]] int skippedGaps() const { return gaps_; }
+  static constexpr double kMaxImuGap = 0.5;  // s
   [[nodiscard]] std::size_t queuedFrames() const { return frames_.size(); }
 
  private:
@@ -106,7 +111,11 @@ class Sequencer {
   }
   void step(const ImuData& m) {
     const double dt = m.timestamp - last_.timestamp;
-    if (dt > 0.0 && dt <= 0.5) cb_.predict(m, dt);
+    if (dt > kMaxImuGap) {
+      ++gaps_;
+    } else if (dt > 0.0) {
+      cb_.predict(m, dt);
+    }
     last_ = m;
   }
   void emit(double t) {
@@ -123,6 +132,7 @@ class Sequencer {
   std::deque<ImuData> imu_;
   std::deque<std::pair<double, Frame>> frames_;
   int late_ = 0;
+  int gaps_ = 0;
 };
 
 }  // namespace ekf_vio
