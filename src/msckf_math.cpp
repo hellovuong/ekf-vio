@@ -212,6 +212,33 @@ bool schmidtUpdate(Eigen::MatrixXd& P, Eigen::Index n_active, const Eigen::Matri
   return true;
 }
 
+bool schmidtUpdateMasked(Eigen::MatrixXd& P, const std::vector<bool>& active,
+                         const Eigen::MatrixXd& PHt, const Eigen::MatrixXd& S,
+                         const Eigen::VectorXd& r, Eigen::VectorXd& dx) {
+  const Eigen::Index n = P.rows();
+  std::vector<Eigen::Index> A;
+  std::vector<Eigen::Index> C;
+  for (Eigen::Index i = 0; i < n; ++i)
+    (active[static_cast<std::size_t>(i)] ? A : C).push_back(i);
+  const Eigen::LLT<Eigen::MatrixXd> llt(S);
+  if (llt.info() != Eigen::Success) return false;
+  const Eigen::MatrixXd PHt_A = PHt(A, Eigen::all);
+  const Eigen::MatrixXd K_A = llt.solve(PHt_A.transpose()).transpose();
+  Eigen::VectorXd dx_new = Eigen::VectorXd::Zero(n);
+  dx_new(A) = K_A * r;
+  if (!dx_new.allFinite()) return false;
+  dx = std::move(dx_new);
+  Eigen::MatrixXd P_AA = P(A, A) - (K_A * PHt_A.transpose());
+  P_AA = 0.5 * (P_AA + P_AA.transpose()).eval();
+  P(A, A) = P_AA;
+  if (!C.empty()) {
+    const Eigen::MatrixXd P_AC = P(A, C) - (K_A * PHt(C, Eigen::all).transpose());
+    P(A, C) = P_AC;
+    P(C, A) = P_AC.transpose();
+  }
+  return true;
+}
+
 void compressMeasurement(Eigen::MatrixXd& H, Eigen::VectorXd& r) {
   const Eigen::Index m = H.rows();
   const Eigen::Index n = H.cols();

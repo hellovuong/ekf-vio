@@ -115,6 +115,16 @@ bool schmidtUpdate(Eigen::MatrixXd& P, Eigen::Index n_active, Eigen::Index h0,
 bool schmidtUpdate(Eigen::MatrixXd& P, Eigen::Index n_active, const Eigen::MatrixXd& PHt,
                    const Eigen::MatrixXd& S, const Eigen::VectorXd& r, Eigen::VectorXd& dx);
 
+// Schmidt update with an arbitrary set of consider states: active[i] = false means state i gets
+// gain 0 and its mean is not changed (calibration blocks in "consider" mode sit between active
+// states).  With A the active and C the consider indices:
+//   K_A = (P Hᵀ)_A S⁻¹,   P_AA ← P_AA − K_A (P Hᵀ)_Aᵀ,   P_AC ← P_AC − K_A (P Hᵀ)_Cᵀ,
+//   P_CC unchanged.
+// Equal to the contiguous schmidtUpdate when the active states come first.
+bool schmidtUpdateMasked(Eigen::MatrixXd& P, const std::vector<bool>& active,
+                         const Eigen::MatrixXd& PHt, const Eigen::MatrixXd& S,
+                         const Eigen::VectorXd& r, Eigen::VectorXd& dx);
+
 // 95th percentile of χ²(dof) (Wilson–Hilferty approximation, <1% error for
 // dof ≥ 2).
 double chi2Quantile95(int dof);

@@ -182,6 +182,11 @@ if(BUILD_TESTING)
   target_include_directories(schmidt_msckf_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test)
   set_tests_properties(schmidt_msckf_test PROPERTIES TIMEOUT 600)
 
+  # Online calibration on the simulator (tens of seconds of simulated motion)
+  ekf_vio_add_gtest(calibration_test)
+  target_include_directories(calibration_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test)
+  set_tests_properties(calibration_test PROPERTIES TIMEOUT 600)
+
   # Monte Carlo consistency test: allow for Debug builds (unoptimised Eigen)
   ekf_vio_add_gtest(imu_propagator_test)
   target_include_directories(imu_propagator_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test)

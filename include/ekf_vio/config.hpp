@@ -16,6 +16,7 @@
 #include <Eigen/Dense>
 #include <yaml-cpp/yaml.h>
 
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -80,6 +81,7 @@ struct InitialCovarianceConfig {
 };
 
 struct Config {
+  SchmidtMsckf::CalibrationParams calibration;  // optional block `calibration:`; all fixed if absent
   CameraConfig camera;
   ImuConfig imu;
   EstimatorConfig estimator;
@@ -110,6 +112,41 @@ inline Eigen::Matrix4d loadMatrix4d(const YAML::Node& n) {
 }
 
 }  // namespace detail
+
+inline SchmidtMsckf::CalibMode parseCalibMode(const YAML::Node& n, const std::string& key) {
+  const auto v = n.as<std::string>();
+  if (v == "fixed") return SchmidtMsckf::CalibMode::kFixed;
+  if (v == "consider") return SchmidtMsckf::CalibMode::kConsider;
+  if (v == "estimate") return SchmidtMsckf::CalibMode::kEstimate;
+  throw std::invalid_argument("calibration." + key + ": expected fixed, consider or estimate, got " +
+                              v);
+}
+
+inline SchmidtMsckf::CalibrationParams loadCalibration(const YAML::Node& n) {
+  SchmidtMsckf::CalibrationParams c;
+  if (!n) return c;
+  const auto mode = [&](const char* key, SchmidtMsckf::CalibMode& m) {
+    if (n[key]) m = parseCalibMode(n[key], key);
+  };
+  const auto num = [&](const char* key, double& v) {
+    if (n[key]) v = n[key].as<double>();
+  };
+  mode("imu_extrinsics", c.imu_extrinsics);
+  mode("stereo_extrinsics", c.stereo_extrinsics);
+  mode("time_offset", c.time_offset);
+  mode("intrinsics", c.intrinsics);
+  mode("distortion", c.distortion);
+  num("sigma_theta_ci", c.sigma_theta_ci);
+  num("sigma_p_ci", c.sigma_p_ci);
+  num("sigma_theta_s", c.sigma_theta_s);
+  num("sigma_p_s", c.sigma_p_s);
+  num("sigma_time_offset", c.sigma_time_offset);
+  num("sigma_focal_rel", c.sigma_focal_rel);
+  num("sigma_center", c.sigma_center);
+  num("sigma_distortion", c.sigma_distortion);
+  num("initial_time_offset", c.initial_time_offset);
+  return c;
+}
 
 // ── Main loader ──────────────────────────────────────────────
 
@@ -179,6 +216,8 @@ inline Config loadConfig(const std::string& path) {
   cfg.initial_covariance.accel_bias = ic["accel_bias"].as<double>();
   cfg.initial_covariance.gyro_scale = ic["gyro_scale"].as<double>();
 
+  cfg.calibration = loadCalibration(root["calibration"]);
+
   return cfg;
 }
 
@@ -199,7 +238,8 @@ inline StereoTracker::Params toTrackerParams(const TrackerConfig& tc) {
   return p;
 }
 
-inline SchmidtMsckf::Params toEstimatorParams(const ImuConfig& imu, const EstimatorConfig& est) {
+inline SchmidtMsckf::Params toEstimatorParams(const ImuConfig& imu, const EstimatorConfig& est,
+                                              const SchmidtMsckf::CalibrationParams& calib = {}) {
   SchmidtMsckf::Params p;
   p.imu = {.sigma_gyro = imu.noise_gyro,
            .sigma_accel = imu.noise_accel,
@@ -214,6 +254,7 @@ inline SchmidtMsckf::Params toEstimatorParams(const ImuConfig& imu, const Estima
   p.min_track_length = est.min_track_length;
   p.max_landmarks = est.max_landmarks;
   p.gate_rms_px = est.gate_rms_px;
+  p.calibration = calib;
   return p;
 }
 
