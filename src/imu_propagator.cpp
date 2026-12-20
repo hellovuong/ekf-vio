@@ -27,23 +27,24 @@ struct Deriv {
   ImuGamma dGamma;
 };
 
-// One RK4 stage.  u_g = ω_meas − b_g and u_a = a_meas − b_a are the uncorrected
-// readings (inputs of the intrinsics columns); omega_c and a_c the corrected ones.
+// One RK4 stage.  omega_c and a_c are the corrected readings at the current estimate (they
+// drive the state); omega_lin = ω_meas − b_g and a_lin = a_meas − b_a at the linearisation
+// point drive the bias and intrinsics columns.
 struct StageIn {
-  Eigen::Vector3d omega_c, a_c, omega_lin, u_g, u_a;
+  Eigen::Vector3d omega_c, a_c, omega_lin, a_lin;
 };
 
-Deriv evalDeriv(const StageIn& in, const PVQ& pvq, const ImuState& x, const Eigen::Vector3d& s_lin,
+Deriv evalDeriv(const StageIn& in, const PVQ& pvq, const ImuPropagator::LinPoint& lin,
                 const Eigen::Vector3d& g, const ImuMat& Phi, const ImuMat& Q, const ImuGamma& Gamma,
                 const ImuMat& gqgt) {
   Deriv d;
   d.dp = pvq.v;
   d.dv = pvq.R.matrix() * in.a_c + g;
-  const ImuMat F = ImuPropagator::computeF(in.omega_c, in.a_c, pvq.R.matrix(), in.omega_lin, s_lin,
-                                           x.m_g, x.d_a);
+  const ImuMat F = ImuPropagator::computeF(in.omega_c, in.a_c, pvq.R.matrix(), in.omega_lin,
+                                           lin.s_g, lin.m_g, lin.d_a);
   d.dPhi = F * Phi;
   d.dQ = F * Q + Q * F.transpose() + gqgt;
-  d.dGamma = F * Gamma + ImuPropagator::computeB(pvq.R.matrix(), in.u_g, in.u_a);
+  d.dGamma = F * Gamma + ImuPropagator::computeB(pvq.R.matrix(), in.omega_lin, in.a_lin);
   return d;
 }
 
@@ -71,8 +72,7 @@ ImuPropagator::ImuPropagator(const NoiseParams& noise) : gravity_(noise.gravity)
 
 // ---------------------------------------------------------------------------
 ImuPropagator::Transition ImuPropagator::propagate(ImuState& x, const ImuData& imu, double dt,
-                                                   const Eigen::Vector3d& b_lin,
-                                                   const Eigen::Vector3d& s_lin) {
+                                                   const LinPoint& lin) {
   // ── Invalidate stale buffered IMU ───────────────────────────────────────
   // Callers skip steps when dt<=0 or dt>0.5 but still advance their clock.
   // Without this check the next step would midpoint-interpolate against a
@@ -90,23 +90,20 @@ ImuPropagator::Transition ImuPropagator::propagate(ImuState& x, const ImuData& i
   const ImuData& first = has_prev_imu_ ? prev_imu_ : imu;
   StageIn s1;
   StageIn s4;
-  s1.u_g = first.gyro - x.b_g;
-  s1.u_a = first.accel - x.b_a;
-  s4.u_g = imu.gyro - x.b_g;
-  s4.u_a = imu.accel - x.b_a;
-  s1.omega_c = Tg * s1.u_g;
-  s1.a_c = Ta * s1.u_a;
-  s4.omega_c = Tg * s4.u_g;
-  s4.a_c = Ta * s4.u_a;
-  // Rates for the gyro bias and scale columns of F
-  s1.omega_lin = first.gyro - b_lin;
-  s4.omega_lin = imu.gyro - b_lin;
+  s1.omega_c = Tg * (first.gyro - x.b_g);
+  s1.a_c = Ta * (first.accel - x.b_a);
+  s4.omega_c = Tg * (imu.gyro - x.b_g);
+  s4.a_c = Ta * (imu.accel - x.b_a);
+  // Readings at the linearisation point, for the bias and intrinsics columns
+  s1.omega_lin = first.gyro - lin.b_g;
+  s4.omega_lin = imu.gyro - lin.b_g;
+  s1.a_lin = first.accel - lin.b_a;
+  s4.a_lin = imu.accel - lin.b_a;
   StageIn s2;
   s2.omega_c = 0.5 * (s1.omega_c + s4.omega_c);
   s2.a_c = 0.5 * (s1.a_c + s4.a_c);
   s2.omega_lin = 0.5 * (s1.omega_lin + s4.omega_lin);
-  s2.u_g = 0.5 * (s1.u_g + s4.u_g);
-  s2.u_a = 0.5 * (s1.u_a + s4.u_a);
+  s2.a_lin = 0.5 * (s1.a_lin + s4.a_lin);
   const Eigen::Vector3d& omega_mid = s2.omega_c;
   const Eigen::Vector3d grav = g();
 
@@ -123,27 +120,27 @@ ImuPropagator::Transition ImuPropagator::propagate(ImuState& x, const ImuData& i
   const ImuMat Q0 = ImuMat::Zero();
   const ImuGamma G0 = ImuGamma::Zero();
 
-  const Deriv d1 = evalDeriv(s1, pvq0, x, s_lin, grav, Phi0, Q0, G0, gqgt_);
+  const Deriv d1 = evalDeriv(s1, pvq0, lin, grav, Phi0, Q0, G0, gqgt_);
 
   PVQ pvq2;
   pvq2.p = pvq0.p + 0.5 * dt * d1.dp;
   pvq2.v = pvq0.v + 0.5 * dt * d1.dv;
   pvq2.R = R_mid;
-  const Deriv d2 = evalDeriv(s2, pvq2, x, s_lin, grav, Phi0 + 0.5 * dt * d1.dPhi,
-                             Q0 + 0.5 * dt * d1.dQ, G0 + 0.5 * dt * d1.dGamma, gqgt_);
+  const Deriv d2 = evalDeriv(s2, pvq2, lin, grav, Phi0 + 0.5 * dt * d1.dPhi, Q0 + 0.5 * dt * d1.dQ,
+                             G0 + 0.5 * dt * d1.dGamma, gqgt_);
 
   PVQ pvq3;
   pvq3.p = pvq0.p + 0.5 * dt * d2.dp;
   pvq3.v = pvq0.v + 0.5 * dt * d2.dv;
   pvq3.R = R_mid;
-  const Deriv d3 = evalDeriv(s2, pvq3, x, s_lin, grav, Phi0 + 0.5 * dt * d2.dPhi,
-                             Q0 + 0.5 * dt * d2.dQ, G0 + 0.5 * dt * d2.dGamma, gqgt_);
+  const Deriv d3 = evalDeriv(s2, pvq3, lin, grav, Phi0 + 0.5 * dt * d2.dPhi, Q0 + 0.5 * dt * d2.dQ,
+                             G0 + 0.5 * dt * d2.dGamma, gqgt_);
 
   PVQ pvq4;
   pvq4.p = pvq0.p + dt * d3.dp;
   pvq4.v = pvq0.v + dt * d3.dv;
   pvq4.R = R_end;
-  const Deriv d4 = evalDeriv(s4, pvq4, x, s_lin, grav, Phi0 + dt * d3.dPhi, Q0 + dt * d3.dQ,
+  const Deriv d4 = evalDeriv(s4, pvq4, lin, grav, Phi0 + dt * d3.dPhi, Q0 + dt * d3.dQ,
                              G0 + dt * d3.dGamma, gqgt_);
 
   constexpr double k1_6 = 1.0 / 6.0;

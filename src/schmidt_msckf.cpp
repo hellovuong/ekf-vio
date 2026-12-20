@@ -100,8 +100,7 @@ SchmidtMsckf::SchmidtMsckf(StereoRig rig, const Params& params)
 void SchmidtMsckf::initialize(const ImuState& x0, const ImuMat& P0) {
   imu_ = x0;
   imu_fej_ = x0;
-  b_g_first_ = x0.b_g;
-  s_g_first_ = x0.s_g;
+  imu_lin_ = ImuPropagator::LinPoint::of(x0);
   rig_ = rig0_;
   td_ = params_.calibration.initial_time_offset;
   omega_.setZero();
@@ -203,7 +202,7 @@ Eigen::Index SchmidtMsckf::landmarkCol(int j) const {
 // which are static.
 // ---------------------------------------------------------------------------
 void SchmidtMsckf::predict(const ImuData& imu, double dt) {
-  ImuPropagator::Transition tr = propagator_.propagate(imu_, imu, dt, b_g_first_, s_g_first_);
+  ImuPropagator::Transition tr = propagator_.propagate(imu_, imu, dt, imu_lin_);
   ImuPropagator::applyFirstEstimates(tr.Phi, imu_fej_, imu_, dt, propagator_.g());
   imu_fej_ = imu_;
   // Body rate for the time-offset column of the next clone (see augmentClone): the mean of the

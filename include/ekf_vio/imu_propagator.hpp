@@ -47,6 +47,24 @@ class ImuPropagator {
     double gravity = GRAVITY;             // m/s², magnitude of g (world −z)
   };
 
+  // Linearisation point of the bias and intrinsics columns of Φ and Γ.  At a constant
+  // reading, an error along
+  //   (I + D_g) δb_g = δD_g (ω_meas − b_g)      (gyro: bias vs scale and misalignment)
+  //   (I + D_a) δb_a = δD_a (a_meas − b_a)      (accel: bias vs scale and misalignment)
+  // leaves the corrected reading unchanged, so it is unobservable.  The bias and intrinsics
+  // columns are the only parts of Φ and Γ that depend on these estimates; held at one point,
+  // they keep that direction the same across updates (first estimates).
+  struct LinPoint {
+    Eigen::Vector3d b_g = Eigen::Vector3d::Zero();
+    Eigen::Vector3d s_g = Eigen::Vector3d::Zero();
+    Eigen::Matrix<double, 6, 1> m_g = Eigen::Matrix<double, 6, 1>::Zero();
+    Eigen::Vector3d b_a = Eigen::Vector3d::Zero();
+    Eigen::Matrix<double, 6, 1> d_a = Eigen::Matrix<double, 6, 1>::Zero();
+    static LinPoint of(const ImuState& x) {
+      return {.b_g = x.b_g, .s_g = x.s_g, .m_g = x.m_g, .b_a = x.b_a, .d_a = x.d_a};
+    }
+  };
+
   struct Transition {
     ImuMat Phi;                         // error-state transition over the step
     ImuMat Q_d;                         // discrete process noise accumulated over the step
@@ -59,14 +77,11 @@ class ImuPropagator {
   // the end of the interval) and the buffered previous reading.  Biases and
   // scale are held constant.  Returns Φ and Q_d for the step.
   Transition propagate(ImuState& x, const ImuData& imu, double dt) {
-    return propagate(x, imu, dt, x.b_g, x.s_g);
+    return propagate(x, imu, dt, LinPoint::of(x));
   }
-  // The same with the gyro bias and scale columns of Φ evaluated at (b_lin, s_lin).
-  // At a constant rate, δb_g = diag((ω_meas − b_g) / (1 + s_g)) δs_g is unobservable.
-  // Bias and scale have the identity in Φ, so this direction must not change between
-  // steps: b_lin and s_lin must stay the same for the whole run.
-  Transition propagate(ImuState& x, const ImuData& imu, double dt, const Eigen::Vector3d& b_lin,
-                       const Eigen::Vector3d& s_lin);
+  // The same with the bias and intrinsics columns of Φ and Γ evaluated at `lin` (see
+  // LinPoint); lin must stay the same for the whole run.
+  Transition propagate(ImuState& x, const ImuData& imu, double dt, const LinPoint& lin);
 
   // First-estimates form of the θ column of Φ for a step x0 → x1:
   //   Φ_θθ = R1ᵀ R0
@@ -85,14 +100,15 @@ class ImuPropagator {
 
   // Continuous-time error-state Jacobian F (18×18) at rotation R, for the corrected
   // readings omega_c = (I + D_g)(ω_meas − b_g) and a_c = (I + D_a)(a_meas − b_a).
-  // omega_lin = ω_meas − b_lin and s_lin are used in the gyro bias and scale columns;
-  // m_g and d_a (default zero) are the off-diagonal gyro and the accelerometer entries.
+  // omega_lin = ω_meas − b_lin, s_lin, m_g and d_a (default zero) give the bias and scale
+  // columns, at the linearisation point.
   static ImuMat computeF(
       const Eigen::Vector3d& omega_c, const Eigen::Vector3d& a_c, const Eigen::Matrix3d& R,
       const Eigen::Vector3d& omega_lin, const Eigen::Vector3d& s_lin,
       const Eigen::Matrix<double, 6, 1>& m_g = Eigen::Matrix<double, 6, 1>::Zero(),
       const Eigen::Matrix<double, 6, 1>& d_a = Eigen::Matrix<double, 6, 1>::Zero());
-  // Input matrix of the intrinsics: rows θ get O(u_g), rows v get R L(u_a).
+  // Input matrix of the intrinsics: rows θ get O(u_g), rows v get R L(u_a), with u_g, u_a the
+  // readings minus the biases of the linearisation point.
   static ImuGamma computeB(const Eigen::Matrix3d& R, const Eigen::Vector3d& u_g,
                            const Eigen::Vector3d& u_a);
   // D_g and D_a from their parameters

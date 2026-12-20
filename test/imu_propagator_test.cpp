@@ -471,12 +471,69 @@ TEST(ImuPropagatorTest, FixedBiasAndScalePointKeepsTheirUnobservableDirection) {
         x.s_g += Eigen::Vector3d(-0.001, 0.002, 0.002);
       }
       imu.timestamp = k * dt;
-      const ImuPropagator::Transition tr =
-          fixed_point ? prop.propagate(x, imu, dt, b0, s0) : prop.propagate(x, imu, dt);
+      const ImuPropagator::Transition tr = fixed_point
+                                               ? prop.propagate(x, imu, dt, {.b_g = b0, .s_g = s0})
+                                               : prop.propagate(x, imu, dt);
       Phi = tr.Phi * Phi;
     }
     return (Phi * N - N).cwiseAbs().maxCoeff();
   };
   EXPECT_LT(drift(true), 1e-12);
   EXPECT_GT(drift(false), 1e-3);
+}
+
+// The same for the intrinsics: at constant readings, a gyro misalignment error with the bias
+// error (I + D_g) δb_g = O(ω_meas − b_g) δm_g, and an accelerometer error with
+// (I + D_a) δb_a = L(a_meas − b_a) δd_a, leave the corrected readings unchanged.  With the bias
+// and intrinsics columns of Φ and Γ at one point, [[Φ, Γ], [0, I]] keeps these 12 directions
+// over an update that moves biases and intrinsics; at the current estimates it does not.
+TEST(ImuPropagatorTest, FixedPointKeepsTheIntrinsicsUnobservableDirections) {
+  ImuData imu;
+  imu.gyro = Eigen::Vector3d(0.3, -0.5, 0.9);
+  imu.accel = Eigen::Vector3d(0.8, -0.6, 9.5);
+  ImuPropagator::LinPoint lin;
+  lin.b_g = Eigen::Vector3d(0.01, -0.02, 0.005);
+  lin.s_g = Eigen::Vector3d(0.002, 0.001, -0.003);
+  lin.m_g << 0.001, -0.002, 0.0015, 0.0005, -0.001, 0.002;
+  lin.b_a = Eigen::Vector3d(0.05, -0.03, 0.02);
+  lin.d_a << 0.003, -0.001, 0.002, 0.0005, 0.001, -0.002;
+  constexpr int kAug = ERR_DIM + ekf_vio::IMU_INTRINSICS_DIM;
+  Eigen::Matrix<double, kAug, ekf_vio::IMU_INTRINSICS_DIM> N =
+      Eigen::Matrix<double, kAug, 12>::Zero();
+  const Eigen::Matrix3d Tg =
+      Eigen::Matrix3d::Identity() + ImuPropagator::gyroMatrix(lin.s_g, lin.m_g);
+  const Eigen::Matrix3d Ta = Eigen::Matrix3d::Identity() + ImuPropagator::accelMatrix(lin.d_a);
+  N.block<3, 6>(9, 0) = Tg.inverse() * ImuPropagator::offDiagJacobian(imu.gyro - lin.b_g);
+  N.block<3, 6>(12, 6) = Ta.inverse() * ImuPropagator::lowerJacobian(imu.accel - lin.b_a);
+  N.bottomRows<ekf_vio::IMU_INTRINSICS_DIM>().setIdentity();
+
+  const auto drift = [&](bool fixed_point) {
+    ImuPropagator prop(defaultNoise());
+    ImuState x = movingStep().x0;
+    x.b_g = lin.b_g;
+    x.s_g = lin.s_g;
+    x.m_g = lin.m_g;
+    x.b_a = lin.b_a;
+    x.d_a = lin.d_a;
+    constexpr double dt = 0.005;
+    Eigen::Matrix<double, kAug, kAug> A = Eigen::Matrix<double, kAug, kAug>::Identity();
+    for (int k = 1; k <= 200; ++k) {
+      if (k == 101) {  // an update moves biases and intrinsics
+        x.b_g += Eigen::Vector3d(0.004, 0.003, -0.005);
+        x.m_g += Eigen::Matrix<double, 6, 1>::Constant(0.002);
+        x.b_a += Eigen::Vector3d(-0.02, 0.01, 0.03);
+        x.d_a += Eigen::Matrix<double, 6, 1>::Constant(-0.003);
+      }
+      imu.timestamp = k * dt;
+      const ImuPropagator::Transition tr =
+          fixed_point ? prop.propagate(x, imu, dt, lin) : prop.propagate(x, imu, dt);
+      Eigen::Matrix<double, kAug, kAug> step = Eigen::Matrix<double, kAug, kAug>::Identity();
+      step.topLeftCorner<ERR_DIM, ERR_DIM>() = tr.Phi;
+      step.topRightCorner<ERR_DIM, ekf_vio::IMU_INTRINSICS_DIM>() = tr.Gamma;
+      A = step * A;
+    }
+    return (A * N - N).cwiseAbs().maxCoeff();
+  };
+  EXPECT_LT(drift(true), 1e-12);
+  EXPECT_GT(drift(false), 1e-5);
 }
