@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased: start from rest without ground truth
+
+- **`StaticInitializer`** (`initialization.mode: static`): the first state and `P0` from a 1 s
+  window at rest. Tilt from the mean accelerometer reading, gyro bias from the mean gyro reading,
+  zero velocity. `P0` keeps the tilt and accel-bias correlation (`P_θ,ba = [ẑ]× P_ba / g`); the
+  variances of the means are measured from the sub-window means, so rotor vibration is covered.
+  Rest is detected by the camera (median feature displacement) and confirmed by the IMU means
+  (`docs/ekf_vio_math.md` §11.1).
+- **Default unchanged**: the shipped configs keep `mode: ground_truth`.
+- **Results**: simulation, 1000 starts: tilt RMS 0.585° (predicted 0.584°), mean NEES 6.98 for
+  8 degrees of freedom. EuRoC ATE from rest against the ground-truth start: V1_01 0.074 / 0.076 m,
+  V1_02 0.066 / 0.071 m, V2_01 0.062 / 0.061 m.
+- A start in motion (TUM-VI) is not covered yet.
+
 ## Unreleased: cost of first estimates (FEJ++ phase 2, diagnostics only)
 
 - **FEJ cost diagnostics.** `SchmidtMsckf::setFejDiagnostics(true)` logs per update the clone gaps

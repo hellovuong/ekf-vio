@@ -53,6 +53,39 @@ TEST(ConfigTest, ShippedConfigsLoadWithoutWarning) {
   EXPECT_EQ(tumvi.camera.cam1.model, "equidistant");
 }
 
+// The shipped configs start from ground truth; `initialization.mode: static` selects the rest
+// window and an unknown mode is an error.
+TEST(ConfigTest, InitializationMode) {
+  using Mode = ekf_vio::InitializationConfig::Mode;
+  const std::string euroc = std::string(kConfigDir) + "/euroc.yaml";
+  EXPECT_EQ(ekf_vio::loadConfig(euroc).initialization.mode, Mode::kGroundTruth);
+  // No block at all: ground truth
+  EXPECT_EQ(ekf_vio::loadConfig(std::string(kConfigDir) + "/tumvi_room.yaml").initialization.mode,
+            Mode::kGroundTruth);
+
+  const std::filesystem::path path =
+      std::filesystem::temp_directory_path() / "ekf_vio_config_test_init.yaml";
+  YAML::Node root = YAML::LoadFile(euroc);
+  root["initialization"]["mode"] = "static";
+  root["initialization"]["static"]["window"] = 1.5;
+  root["initialization"]["static"]["accel_bias_sigma"] = 0.2;
+  std::ofstream(path) << root;
+  const ekf_vio::Config cfg = ekf_vio::loadConfig(path.string());
+  EXPECT_EQ(cfg.initialization.mode, Mode::kStatic);
+  const auto p =
+      ekf_vio::toStaticInitializerParams(cfg.initialization, cfg.imu, cfg.initial_covariance);
+  EXPECT_DOUBLE_EQ(p.window, 1.5);
+  EXPECT_DOUBLE_EQ(p.accel_bias_sigma, 0.2);
+  EXPECT_DOUBLE_EQ(p.max_feature_motion, 1.0);
+  EXPECT_DOUBLE_EQ(p.sigma_accel, cfg.imu.noise_accel);
+  EXPECT_DOUBLE_EQ(p.yaw_var, cfg.initial_covariance.orientation);
+
+  root["initialization"]["mode"] = "dynamic";
+  std::ofstream(path) << root;
+  EXPECT_THROW(ekf_vio::loadConfig(path.string()), std::runtime_error);
+  std::filesystem::remove(path);
+}
+
 // max_clones was replaced by the keyframe window: say so instead of silently
 // ignoring the value.
 TEST(ConfigTest, WarnsAboutRemovedMaxClones) {
