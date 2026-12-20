@@ -76,7 +76,7 @@ struct TrackerConfig {
   double max_detect_theta = 1.45;  // fisheye: detect within this angle of the axis [rad]
   // Motion prior from the filter (optional block tracker.motion_prior): predicted optical flow
   // and the epipolar-arc gate instead of RANSAC.  See StereoTracker::Params::Prior.
-  bool motion_prior = true;
+  bool motion_prior = false;  // a config without the block keeps the previous behaviour
   StereoTracker::Params::Prior prior;
 };
 
@@ -236,6 +236,8 @@ inline Config loadConfig(const std::string& path) {
     if (mp["gate"]) pr.gate = mp["gate"].as<bool>();
     if (mp["gate_px"]) pr.gate_px = mp["gate_px"].as<double>();
     if (mp["gate_sigma_t"]) pr.gate_sigma_t = mp["gate_sigma_t"].as<double>();
+    if (mp["gate_sigma_td"]) pr.gate_sigma_td = mp["gate_sigma_td"].as<double>();
+    if (mp["min_tracked_ratio"]) pr.min_tracked_ratio = mp["min_tracked_ratio"].as<double>();
     if (mp["min_range"]) pr.min_range = mp["min_range"].as<double>();
     if (mp["min_inlier_ratio"]) pr.min_inlier_ratio = mp["min_inlier_ratio"].as<double>();
   }

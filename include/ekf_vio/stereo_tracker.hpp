@@ -55,8 +55,14 @@ class StereoTracker {
       bool gate = false;
       double gate_px = 1.0;           // gate at zero range [px]
       double gate_sigma_t = 0.003;    // m, translation error of the prior: + f λ σ_t
+      double gate_sigma_td = 0.001;   // s, time-offset error: rotation error |ω| σ_td, + f |ω| σ_td
       double min_range = 0.3;         // m, nearest point the gate allows
       double min_inlier_ratio = 0.5;  // fewer tracks pass: RANSAC for this frame instead
+      // Fewer tracks than this share of the previous ones survive the predicted flow and the
+      // outlier test (a bad prior): all are tracked again from their previous pixels with the
+      // full window and pyramid (lk_win_size, lk_max_level above) and tested with RANSAC; the
+      // result with more inliers is kept.
+      double min_tracked_ratio = 0.5;
     } prior;
 
     // Debug image saving (empty = disabled)
@@ -91,6 +97,7 @@ class StereoTracker {
     int mono = 0;                // of those, seen by the left camera only (fisheye mode)
     bool prior_used = false;     // optical flow started at the motion prior's prediction
     bool gate_fallback = false;  // too few tracks passed the prior's gate: RANSAC was used
+    int lk_fallback = 0;         // bad prior: tracks kept by the flow without it (0: not needed)
   };
   [[nodiscard]] const TrackStats& lastStats() const { return stats_; }
 
@@ -100,9 +107,13 @@ class StereoTracker {
   // P_S is the covariance of [θ_S, p_S] (null: gate at its minimum).
   void setRig(const StereoRig& rig, const Eigen::Matrix<double, 6, 6>* P_S);
 
-  // Motion of the left camera from the previous frame to the next one, T_{c1 c0}.  Used by the
-  // next track() call only; set it before every call that has one.
-  void setMotionPrior(const Sophus::SE3d& T_c1_c0) { prior_ = T_c1_c0; }
+  // Motion of the left camera from the previous frame to the next one, T_{c1 c0}, over dt
+  // seconds (dt > 0 adds the time-offset term |ω| σ_td to the gate, |ω| = ‖log R‖ / dt).  Used
+  // by the next track() call only; set it before every call that has one.
+  void setMotionPrior(const Sophus::SE3d& T_c1_c0, double dt = 0.0) {
+    prior_ = T_c1_c0;
+    prior_rate_ = dt > 0.0 ? T_c1_c0.so3().log().norm() / dt : 0.0;
+  }
 
   // What happened to one point in the last track() call
   enum class PointOutcome : std::uint8_t {
@@ -197,6 +208,7 @@ class StereoTracker {
   std::vector<cv::Mat> prev_pyramid_;
   std::vector<cv::Mat> cur_pyramid_;
   std::optional<Sophus::SE3d> prior_;
+  double prior_rate_ = 0.0;  // |ω| of the prior [rad/s], 0 if unknown
   std::vector<cv::Point2f> prev_pts_;
   std::vector<int> prev_ids_;            // persistent feature IDs (parallel to prev_pts_)
   std::map<int, cv::Point2f> id_to_pt_;  // feature id → left pixel

@@ -1410,6 +1410,27 @@ uses a 15 px window and one level above the base (`lk_win_size`, `lk_max_level` 
 `motion_prior`) instead of 21 px and three. The pyramid of each image is built once and kept as the
 previous one for the next frame.
 
+**Bad prior.** From the prediction the flow reaches about `win/2 · 2^levels` ≈ 14 px. A prior that
+is off by more (a velocity error of ~1.5 m/s or a rotation error of ~0.07 rad at `f` = 190,
+`λ` = 1 m⁻¹, 50 ms) starts it outside that reach, where on texture it still converges, to the
+wrong place: the flow status does not show it, the outlier test does. If fewer than
+`min_tracked_ratio` of the previous points survive the flow and the outlier test, all points are
+tracked again from their previous pixels with the full window and pyramid and tested with
+RANSAC, and the result with more inliers is kept, so a diverging filter cannot take the front end
+down with it (`lk_fallback` in the tracker's statistics; a synthetic 0.1 rad error keeps as many
+correct tracks as no prior). On TUM-VI the test also fires in the few frames after an
+auto-exposure step (about 2× in brightness), where most tracks are lost with or without the
+prior; there the prior's result has as many inliers and stays.
+
+**Bookkeeping** (`MotionPriorSource`). The filter runs behind the tracker: a frame waits in the
+sequencer until the IMU covers its exposure. When a frame is tracked the filter has either updated
+with the previous tracked frame (its posterior pose there is `T_wb0`, and the current state, at
+or after that exposure, is predicted on to the new one), or not reached the previous frame yet
+(the state is predicted to it, then on), or passed it without an update (the frame was dropped as
+late: no prior). Both poses come from the same estimate, so the relative motion is IMU integration
+only. The prediction integrates the mean only (`ImuPropagator::propagateMean`, the nominal part of
+the same RK4 step without Φ, Q_d and Γ).
+
 **Epipolar-arc gate (optional, `gate: true`).** A static point seen along `b` must appear in the
 new frame on the arc of directions
 
@@ -1417,9 +1438,13 @@ new frame on the arc of directions
 a(λ) = (R b + λ t) / ‖R b + λ t‖,     λ ∈ [0, 1/r_min]
 ```
 
-A track is kept if `f d ≤ gate_px + f λ σ_t`, with `d` the angle of its new ray from the arc
-(the out-of-plane angle where the ray projects onto the arc, the angle to the nearer end otherwise)
-and `σ_t` the translation error allowed for the prediction. A frame in which fewer than
+A track is kept if `f d ≤ gate_px + f (λ σ_t + |ω| σ_td)`, with `d` the angle of its new ray from
+the arc (the out-of-plane angle where the ray projects onto the arc, the angle to the nearer end
+otherwise), `σ_t` the translation error allowed for the prediction and `|ω| σ_td` the rotation
+error of a time-offset error `σ_td` at the frame's mean rate `|ω| = ‖log R‖ / Δt` (2 rad/s and 1 ms:
+2 mrad, 0.4 px at `f` = 190, 0.9 px at `f` = 458). Gyro bias (σ_bg Δt ≈ 5·10⁻⁵ rad) and scale errors
+are smaller and left out. Constant `σ_t`, `σ_td` are a simplification; the filter's covariance
+(`σ_t ≈ √P_vv Δt`) would be the better source, to try when the gate is enabled. A frame in which fewer than
 `min_inlier_ratio` of the tracks pass uses RANSAC instead. Unlike RANSAC the gate bounds the range,
 has no degenerate case under pure rotation (a synthetic turn: RANSAC passes 4 % wrong tracks, the
 gate none) and costs 0.03 ms instead of 1.6 ms. It is **off by default**: it is uniform in angle,

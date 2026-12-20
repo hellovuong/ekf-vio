@@ -252,32 +252,10 @@ int main(int argc, char** argv) {
   // The camera motion from the previous tracked frame to the next one: the pose of the previous
   // frame (after its update, or predicted if the filter has not reached it yet) and a mean-only
   // prediction of the current state to the new exposure time.
-  ImuMeanPredictor imu_predictor(cfg.imu.gravity);
-  double filter_time = -1.0;    // time of the filter state
-  double updated_stamp = -1.0;  // the last frame the filter updated with, and its pose
-  Sophus::SE3d updated_T_wb;
-  double tracked_stamp = -1.0;  // the last frame the tracker saw
-  long prior_frames = 0;        // frames tracked with a prior, and of those, RANSAC fallbacks
+  MotionPriorSource prior_source(cfg.imu.gravity);
+  long prior_frames = 0;  // frames tracked with a prior, RANSAC fallbacks, re-tracked points
   long prior_fallbacks = 0;
-  const auto motionPrior = [&](double stamp) -> std::optional<Sophus::SE3d> {
-    if (!cfg.tracker.motion_prior || tracked_stamp < 0.0) return std::nullopt;
-    const double td = estimator.timeOffset();
-    const double te0 = tracked_stamp + td;
-    const double te1 = stamp + td;
-    ImuState x = estimator.state();
-    double t = filter_time;
-    Sophus::SE3d T_wb0;
-    if (updated_stamp == tracked_stamp && filter_time >= te0) {
-      T_wb0 = updated_T_wb;
-    } else if (filter_time <= te0 && imu_predictor.predict(x, filter_time, te0)) {
-      T_wb0 = x.T_wb;  // the filter has not reached the previous frame yet
-      t = te0;
-    } else {
-      return std::nullopt;
-    }
-    if (!imu_predictor.predict(x, t, te1)) return std::nullopt;
-    return cameraMotion(T_wb0, x.T_wb, estimator.rig().T_c0_i);
-  };
+  long lk_fallbacks = 0;
   int stereo_count = 0;
 
   // ── Per-stage timing accumulators (microseconds) ─────────────────────────
@@ -470,9 +448,7 @@ int main(int argc, char** argv) {
     const ImuState prior = estimator.state();
 #endif  // EKF_VIO_WITH_RERUN
     estimator.update(frame.features);
-    filter_time = exposure_time;
-    updated_stamp = frame.stamp;
-    updated_T_wb = estimator.state().T_wb;
+    prior_source.onUpdate(frame.stamp, exposure_time, estimator.state().T_wb);
     const auto t3 = Clock::now();
     const double update_us = std::chrono::duration<double, std::micro>(t3 - t2).count();
     t_rectify_us += frame.rectify_us;
@@ -533,14 +509,14 @@ int main(int argc, char** argv) {
                                      .predict =
                                          [&](const ImuData& m, double dt) {
                                            estimator.predict(m, dt);
-                                           filter_time = m.timestamp;
+                                           prior_source.onFilterTime(m.timestamp);
                                          },
                                      .update = on_frame});
 
   reader.replay(
       [&](const ImuData& imu) {
         last_imu = imu;
-        imu_predictor.addImu(imu);
+        prior_source.addImu(imu);
         sequencer.pushImu(imu);
       },
 
@@ -580,7 +556,7 @@ int main(int argc, char** argv) {
           initialized = true;
           // The state is at the stamp of this frame (the time offset is assumed small here)
           sequencer.start(stereo.timestamp, last_imu);
-          filter_time = stereo.timestamp;
+          prior_source.onFilterTime(stereo.timestamp);
           return;
         }
 
@@ -603,11 +579,16 @@ int main(int argc, char** argv) {
           rectifier.rectify(stereo.left, stereo.right, frame.left, frame.right);
         }
         const auto t1 = Clock::now();
-        if (const auto prior = motionPrior(stereo.timestamp)) tracker.setMotionPrior(*prior);
+        if (cfg.tracker.motion_prior) {
+          if (const auto prior = prior_source.prior(stereo.timestamp, estimator.state(),
+                                                    estimator.timeOffset(), estimator.rig().T_c0_i))
+            tracker.setMotionPrior(prior->T_c1_c0, prior->dt);
+        }
         frame.features = tracker.track(frame.left, frame.right);
-        tracked_stamp = stereo.timestamp;
+        prior_source.onTracked(stereo.timestamp);
         prior_frames += static_cast<long>(tracker.lastStats().prior_used);
         prior_fallbacks += static_cast<long>(tracker.lastStats().gate_fallback);
+        lk_fallbacks += tracker.lastStats().lk_fallback;
         ++tracked_frames;
         tracked_features += static_cast<long>(frame.features.size());
         for (const auto& f : frame.features)
@@ -653,8 +634,10 @@ int main(int argc, char** argv) {
               static_cast<double>(tracked_features) / static_cast<double>(tracked_frames),
               100.0 * static_cast<double>(stereo_features) /
                   static_cast<double>(std::max(tracked_features, 1L)));
-    log->info("Motion prior: {} of {} frames, RANSAC fallback in {}", prior_frames, tracked_frames,
-              prior_fallbacks);
+    log->info(
+        "Motion prior: {} of {} frames, RANSAC fallback in {}, {} points tracked again "
+        "without it",
+        prior_frames, tracked_frames, prior_fallbacks, lk_fallbacks);
   }
   log->info("Processed {} stereo frames, {} IMU samples", stereo_count, reader.numImu());
   log->info("Final pos: ({:.3f}, {:.3f}, {:.3f})", p_final.x(), p_final.y(), p_final.z());

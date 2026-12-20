@@ -44,16 +44,45 @@ bool ImuMeanPredictor::predict(ImuState& x, double t0, double t1) const {
   for (; it != buf_.end() && last.timestamp < t1; ++it) {
     if (it->timestamp - last.timestamp > kMaxGap) return false;
     const ImuData m = it->timestamp > t1 ? lerp(last, *it, t1) : *it;
-    prop.propagate(y, m, m.timestamp - last.timestamp);
+    prop.propagateMean(y, m, m.timestamp - last.timestamp);
     last = m;
   }
   if (last.timestamp < t1) {  // after the newest reading: hold it
     ImuData m = last;
     m.timestamp = t1;
-    prop.propagate(y, m, t1 - last.timestamp);
+    prop.propagateMean(y, m, t1 - last.timestamp);
   }
   x = y;
   return true;
+}
+
+void MotionPriorSource::onUpdate(double stamp, double exposure_time, const Sophus::SE3d& T_wb) {
+  filter_time_ = exposure_time;
+  updated_stamp_ = stamp;
+  updated_T_wb_ = T_wb;
+}
+
+std::optional<MotionPriorSource::Prior> MotionPriorSource::prior(double stamp, const ImuState& x,
+                                                                 double td,
+                                                                 const Sophus::SE3d& T_ci) const {
+  if (tracked_stamp_ < 0.0 || filter_time_ < 0.0 || stamp <= tracked_stamp_) return std::nullopt;
+  const double te0 = tracked_stamp_ + td;
+  const double te1 = stamp + td;
+  ImuState y = x;
+  double t = filter_time_;
+  Sophus::SE3d T_wb0;
+  if (updated_stamp_ == tracked_stamp_ && filter_time_ >= te0) {
+    // The filter has updated with the previous frame: its pose there, and the current state
+    // (at or after te0) for the rest
+    T_wb0 = updated_T_wb_;
+  } else if (filter_time_ <= te0 && predictor_.predict(y, filter_time_, te0)) {
+    T_wb0 = y.T_wb;  // the filter has not reached the previous frame yet
+    t = te0;
+  } else {
+    return std::nullopt;  // e.g. the previous frame was dropped after the filter passed it
+  }
+  if (!predictor_.predict(y, t, te1)) return std::nullopt;
+  return Prior{.T_c1_c0 = cameraMotion(T_wb0, y.T_wb, T_ci), .dt = te1 - te0};
 }
 
 double angleToEpipolarArc(const Eigen::Vector3d& b0, const Eigen::Vector3d& b1,

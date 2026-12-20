@@ -83,6 +83,10 @@ class ImuPropagator {
   // LinPoint); lin must stay the same for the whole run.
   Transition propagate(ImuState& x, const ImuData& imu, double dt, const LinPoint& lin);
 
+  // The nominal-state part of propagate() alone (same RK4 stages, same result to rounding):
+  // no Φ, Q_d or Γ.  For predictions that need the mean only.
+  void propagateMean(ImuState& x, const ImuData& imu, double dt);
+
   // First-estimates form of the θ column of Φ for a step x0 → x1:
   //   Φ_θθ = R1ᵀ R0
   //   Φ_vθ = −[v1 − v0 − g dt]× R0

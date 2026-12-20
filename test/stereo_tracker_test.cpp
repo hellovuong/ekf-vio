@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <gtest/gtest.h>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -582,4 +583,39 @@ TEST(StereoTrackerPrior, PriorIsUsedOnce) {
   EXPECT_TRUE(tracker.lastStats().prior_used);
   tracker.track(left, right);
   EXPECT_FALSE(tracker.lastStats().prior_used);
+}
+
+// A prior that is off by 0.1 rad (~44 px here) starts the flow outside its reach, where it
+// converges to wrong places: the outlier test rejects most of them, so all points are tracked
+// again from their previous pixels with the full window and pyramid.  The frame keeps as many
+// correct tracks as a tracker without a prior.
+TEST(StereoTrackerPrior, BadPriorFallsBackToTheFullFlow) {
+  const auto cam = makeCamera();
+  const TurnedScene sc = makeTurnedScene(cam, 0.05);
+  const auto correctTracks = [&](const std::optional<Sophus::SE3d>& prior, int* fallback) {
+    ekf_vio::StereoTracker tracker(cam, priorTestParams());
+    const auto f0 = tracker.track(sc.left0, sc.right0);
+    if (prior) tracker.setMotionPrior(*prior);
+    const auto f1 = tracker.track(sc.left1, sc.right1);
+    *fallback = tracker.lastStats().lk_fallback;
+    std::unordered_map<int, cv::Point2d> before;
+    for (const auto& f : f0)
+      before[f.id] = {f.u_l, f.v_l};
+    int good = 0;
+    for (const auto& f : f1) {
+      const auto it = before.find(f.id);
+      if (it == before.end()) continue;
+      const cv::Point2d q = apply(sc.H, it->second.x, it->second.y);
+      good += static_cast<int>(std::hypot(f.u_l - q.x, f.v_l - q.y) < 0.5);
+    }
+    return good;
+  };
+  int fallback = 0;
+  const int reference = correctTracks(std::nullopt, &fallback);
+  ASSERT_GT(reference, 100);
+  EXPECT_EQ(fallback, 0);
+  const int good = correctTracks(
+      Sophus::SE3d(Sophus::SO3d::rotY(0.05 + 0.1), Eigen::Vector3d::Zero()), &fallback);
+  EXPECT_GT(fallback, 0);
+  EXPECT_GE(good, reference - 2);
 }

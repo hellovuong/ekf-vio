@@ -16,6 +16,19 @@
   0.099 → 0.071 / 0.063 / 0.076 m, RPE trans 1.05 → 0.91 cm, spread over starts down in rooms 1 and
   3; tracker 6.6 → 5.8 ms per frame. EuRoC V1_01 and V1_02 slightly better on every metric.
   `tracker.motion_prior.enabled: false` reproduces the previous output exactly.
+- **Bad prior fallback** (`tracker.motion_prior.min_tracked_ratio`): when fewer than half of the
+  previous points survive the predicted flow and the outlier test, all points are tracked again
+  without the prediction (full window and pyramid) and tested with RANSAC, and the result with
+  more inliers is kept, so the front end does not depend on the filter's health. Counted in the
+  run summary.
+- **Gate width** gains the rotation error of a time-offset error, `f |ω| σ_td`
+  (`gate_sigma_td`, 1 ms).
+- **`MotionPriorSource`** (library) keeps the bookkeeping of which frame the filter state belongs
+  to, with unit tests for the updated, lagging and dropped-frame cases; the runner only forwards
+  events to it. `ImuPropagator::propagateMean` integrates the mean without Φ, Q_d and Γ.
+- **Behaviour changes.** A point that optical flow places outside the image is now lost, with or
+  without the prior (OpenCV keeps points up to one window outside). A config without a
+  `tracker.motion_prior` block keeps the prior off; both shipped configs turn it on.
 
 ## Unreleased: cost of first estimates (FEJ++ phase 2, diagnostics only)
 

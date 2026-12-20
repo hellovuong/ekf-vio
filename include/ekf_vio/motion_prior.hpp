@@ -9,6 +9,7 @@
 #include <sophus/se3.hpp>
 
 #include <deque>
+#include <optional>
 
 namespace ekf_vio {
 
@@ -48,6 +49,47 @@ class ImuMeanPredictor {
  private:
   double gravity_;
   std::deque<ImuData> buf_;
+};
+
+// The camera motion between the frame the tracker saw last and the next one, from the filter.
+// Keeps the bookkeeping of which frame the filter state belongs to: the filter runs behind the
+// tracker (frames wait in the Sequencer until the IMU covers their exposure), so when a frame
+// is tracked the filter is either
+//   - updated with the previous tracked frame (its posterior pose there is used, and the state,
+//     at or after that exposure, is predicted on to the new one), or
+//   - still before the previous frame's exposure (the state is predicted to it, then on), or
+//   - past it without an update from it (the frame was dropped): no prior.
+// Both poses come from the same estimate, so the relative motion is IMU integration only.
+class MotionPriorSource {
+ public:
+  struct Prior {
+    Sophus::SE3d T_c1_c0;  // left camera motion, previous frame → new one
+    double dt;             // s between the two exposures
+  };
+
+  explicit MotionPriorSource(double gravity = GRAVITY) : predictor_(gravity) {}
+
+  void addImu(const ImuData& m) { predictor_.addImu(m); }
+  // The filter state is now at time t (after a prediction step, or at initialisation)
+  void onFilterTime(double t) { filter_time_ = t; }
+  // The filter updated with the frame of `stamp` at its exposure time; T_wb its posterior pose
+  void onUpdate(double stamp, double exposure_time, const Sophus::SE3d& T_wb);
+  // The tracker processed the frame of `stamp`
+  void onTracked(double stamp) { tracked_stamp_ = stamp; }
+
+  // Motion from the last tracked frame to the frame of `stamp`, given the filter's current
+  // state x (at the time of the last onFilterTime/onUpdate), time offset td (exposure = stamp
+  // + td) and camera ← IMU transform T_ci.  None before the first tracked frame, when the
+  // IMU readings do not cover the interval, or when the previous frame was dropped.
+  [[nodiscard]] std::optional<Prior> prior(double stamp, const ImuState& x, double td,
+                                           const Sophus::SE3d& T_ci) const;
+
+ private:
+  ImuMeanPredictor predictor_;
+  double filter_time_ = -1.0;
+  double updated_stamp_ = -1.0;
+  Sophus::SE3d updated_T_wb_;
+  double tracked_stamp_ = -1.0;
 };
 
 // Motion of a camera between two body poses: T_{c1 c0} = T_ci T_wb1⁻¹ T_wb0 T_ci⁻¹

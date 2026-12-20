@@ -537,3 +537,33 @@ TEST(ImuPropagatorTest, FixedPointKeepsTheIntrinsicsUnobservableDirections) {
   EXPECT_LT(drift(true), 1e-12);
   EXPECT_GT(drift(false), 1e-5);
 }
+
+// propagateMean is the nominal-state part of propagate: same state after many uneven steps,
+// with biases and IMU intrinsics set.
+TEST(ImuPropagatorMean, MatchesTheFullPropagation) {
+  std::mt19937 rng(5);
+  std::normal_distribution<double> n(0.0, 1.0);
+  const auto vec = [&](double s) { return Eigen::Vector3d(s * n(rng), s * n(rng), s * n(rng)); };
+  ekf_vio::ImuState x;
+  x.v = vec(1.0);
+  x.b_g = vec(0.01);
+  x.b_a = vec(0.05);
+  x.s_g = vec(0.002);
+  x.m_g = Eigen::Matrix<double, 6, 1>::Constant(-0.001);
+  x.d_a = Eigen::Matrix<double, 6, 1>::Constant(0.001);
+  ekf_vio::ImuState y = x;
+  ekf_vio::ImuPropagator full(ekf_vio::ImuPropagator::NoiseParams{});
+  ekf_vio::ImuPropagator mean(ekf_vio::ImuPropagator::NoiseParams{});
+  double t = 0.0;
+  for (int k = 0; k < 40; ++k) {
+    const double dt = 0.004 + (0.002 * (k % 3));
+    t += dt;
+    const ekf_vio::ImuData m{
+        .timestamp = t, .gyro = vec(1.0), .accel = Eigen::Vector3d(0.0, 0.0, 9.81) + vec(2.0)};
+    full.propagate(x, m, dt);
+    mean.propagateMean(y, m, dt);
+  }
+  EXPECT_LT((x.T_wb.translation() - y.T_wb.translation()).norm(), 1e-12);
+  EXPECT_LT((x.v - y.v).norm(), 1e-12);
+  EXPECT_LT((x.T_wb.so3().inverse() * y.T_wb.so3()).log().norm(), 1e-12);
+}

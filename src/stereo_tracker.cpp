@@ -108,6 +108,50 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
       get_logger()->debug("[Tracker] outliers: {}/{} inliers ({} rejected)", n_in, n_lk_ok,
                           n_lk_ok - n_in);
     }
+
+    // From the prediction the flow reaches about win/2 · 2^levels px (15 px window, one level:
+    // ~14 px).  A bad prior (filter diverging; ~0.07 rad rotation error at f = 190) starts it
+    // outside that reach, where on texture it still converges, to the wrong place, so the flow
+    // status alone does not show it: the outlier test does.  If fewer than min_tracked_ratio of
+    // the previous points survive, track all points again from their previous pixels with the
+    // full window and pyramid, test them with RANSAC, and keep whichever result has more
+    // inliers.  The front end then does not depend on the filter's health.  (Frames after an
+    // auto-exposure step also lose most tracks; there the flow without the prior does no
+    // better, and the prior's result stays.)
+    const auto inliers = [](const std::vector<uchar>& st) {
+      return std::ranges::count_if(st, [](auto v) { return v > 0; });
+    };
+    const auto n_kept = inliers(status_temporal);
+    if (prior && static_cast<double>(n_kept) <
+                     params_.prior.min_tracked_ratio * static_cast<double>(n_prev)) {
+      std::vector<cv::Point2f> full_pts;
+      std::vector<uchar> full_lk;
+      std::vector<float> e;
+      cv::calcOpticalFlowPyrLK(prev_pyramid_, cur_pyramid_, prev_pts_, full_pts, full_lk, e,
+                               cv::Size(params_.lk_win_size, params_.lk_win_size),
+                               params_.lk_max_level, criteria);
+      for (std::size_t i = 0; i < full_pts.size(); ++i) {
+        if (full_lk[i] != 0 && !cam.inImage(Eigen::Vector2d(full_pts[i].x, full_pts[i].y), 1.0))
+          full_lk[i] = 0;
+      }
+      std::vector<uchar> full_in = full_lk;
+      if (full_pts.size() >= 5) {
+        if (rig_) {
+          rejectOutliersOnRays(prev_pts_, full_pts, full_in);
+        } else {
+          rejectOutliers(prev_pts_, full_pts, full_in);
+        }
+      }
+      const auto n_full = inliers(full_in);
+      if (n_full > n_kept) {
+        curr_pts = std::move(full_pts);
+        status_lk = std::move(full_lk);
+        status_temporal = std::move(full_in);
+        stats_.lk_fallback = static_cast<int>(n_full);
+      }
+      get_logger()->debug("[Tracker] {}/{} kept with the prior, {} without it", n_kept, n_prev,
+                          n_full);
+    }
   }
 
   // -----------------------------------------------------------------------
@@ -500,7 +544,9 @@ int StereoTracker::gateWithPrior(const CameraModel& cam, const Sophus::SE3d& T,
       continue;
     }
     const double d = angleToEpipolarArc(b0, b1, T, lambda_max);
-    const double gate = params_.prior.gate_px + (f * lambdas[i] * params_.prior.gate_sigma_t);
+    // Translation error × inverse range, and the rotation error of a time-offset error
+    const double gate = params_.prior.gate_px + (f * ((lambdas[i] * params_.prior.gate_sigma_t) +
+                                                      (prior_rate_ * params_.prior.gate_sigma_td)));
     if (f * d > gate) {
       status[i] = 0;
     } else {
