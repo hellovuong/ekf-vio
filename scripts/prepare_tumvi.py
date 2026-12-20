@@ -13,8 +13,8 @@ The images stay the raw fisheye images: the runner models the equidistant
 (Kannala-Brandt) pair directly (config/tumvi_room.yaml).  Two things are
 converted:
 
-1. The 16-bit images are written as 8-bit PNGs (the top 8 bits, which is what
-   the runner reads anyway), which halves the size of the converted sequence.
+1. The 16-bit images are written as 8-bit PNGs, converted as the runner's own
+   image reader would, which halves the size of the converted sequence.
    The script checks the camera block of the config against dso/camchain.yaml
    and refuses to run if they disagree.
 
@@ -90,11 +90,11 @@ def check_config(path, cams):
 
 def convert_image(job):
     src, dst = job
-    img = cv2.imread(src, cv2.IMREAD_UNCHANGED)
+    # The same conversion the runner applies to a 16-bit image (scale by 1/256 with
+    # rounding), so the converted sequence gives it exactly the pixels of the original.
+    img = cv2.imread(src, cv2.IMREAD_GRAYSCALE)
     if img is None:
         raise RuntimeError(f"cannot read {src}")
-    if img.dtype == np.uint16:
-        img = (img >> 8).astype(np.uint8)
     if not cv2.imwrite(dst, img, [cv2.IMWRITE_PNG_COMPRESSION, 1]):
         raise RuntimeError(f"cannot write {dst}")
 

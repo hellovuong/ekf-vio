@@ -98,17 +98,15 @@ initial_covariance:
 # value never moves) or estimate.  Zero process noise; priors in the
 # estimator (CalibrationParams).
 #
-# IMU intrinsics are estimated: they lower the position NEES in five of six
-# rooms and fix the accelerometer z bias artefact.  The camera blocks stay
-# fixed: estimated on TUM-VI their values do not repeat between rooms within
-# their sigmas (see docs/ekf_vio_math.md, sections 13 and 16).  The
-# left-to-right matcher reads the current left-right estimate; with
-# stereo_extrinsics: estimate its gate also follows the filter's covariance,
-# which did not improve the runs.
+# Estimated: IMU intrinsics, left camera <- IMU, right camera <- left camera and
+# the time offset.  The right camera <- IMU transform is their composition, so
+# the rig stays one rigid body by construction.  The left-to-right matcher
+# reads the current left-right estimate, and its gate follows that estimate's
+# covariance.  Camera intrinsics and distortion stay at the calibration.
 calibration:
   imu_intrinsics:    estimate
-  imu_extrinsics:    fixed
-  stereo_extrinsics: fixed
-  time_offset:       fixed
+  imu_extrinsics:    estimate
+  stereo_extrinsics: estimate
+  time_offset:       estimate
   intrinsics:        fixed
   distortion:        fixed
