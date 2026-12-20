@@ -1597,6 +1597,53 @@ of the optical flow; weak-texture tracks suffer most. Two fixes were tried and d
 Stage 3 (predicted left-right matches, left-only retry every few frames) targets the stereo
 time, and a gain-invariant patch aligner (ECC, stage 4) the exposure steps.
 
+## 19. Predicted Stereo Matches and a RANSAC-like Gate
+
+Stage 2 tripled the tracking time (section 18). On room 1 the time went to the left-right search
+(6.8 ms) and the essential-matrix RANSAC with its bad-prior check (8.4 ms).
+
+**Predicted range.** With the motion prior, a tracked feature with inverse range `λ` along its ray
+`b` is at `(R b + λ t)/λ` in the new frame, so its inverse range there is
+
+```
+λ' = λ / ‖R b + λ t‖
+```
+
+and that, not last frame's `λ`, seeds its left-right match.
+
+**Direct refinement** (`stereo_direct_seed`). The match of a seeded feature starts at the curve
+point `c(λ') = π₁(R_S b' + λ' p_S)` and goes straight to the 2-D refinement, without the ZNCC
+search along ±30 % of `λ`. A range error `δλ` moves the start by about `f ‖p_S‖ δλ` ≈ 190 · 0.1 m
+· δλ, under a pixel for `δλ` < 0.05 m⁻¹, well inside the refinement's reach; the ZNCC and
+curve-distance checks still apply (a synthetic seed 3× off is rejected, never accepted at the
+wrong pixel).
+
+**Left-only retry** (`stereo_retry_interval`). A tracked feature without a right match has no
+seed and searches the whole curve (hundreds of ZNCC samples). It now does so every 5th frame and
+stays a left-only observation in between; new corners always search. The pyramids of both images
+are built once per frame and shared with the refinement.
+
+**Gate on the normalised plane** (`motion_prior.gate_plane`). The angle gate of section 17 lost
+on magistrale 2 because it is uniform in angle, while RANSAC works on normalised coordinates
+`(x/z, y/z)`, where an angle `δ` at `θ` from the optical axis becomes `δ / cos²θ` (radially), so its
+threshold is in effect `cos²θ` tighter at the fisheye edge, where tracks carry a systematic error
+(section 15). Dividing the gate's angle by `cos²θ` (the smaller `cos θ` of the two rays) gives the
+gate the same edge behaviour; rays with `z` < 0.2 of the unit ray, which RANSAC cannot normalise
+and keeps, the gate keeps too. It then costs 0.05 ms instead of RANSAC's search, and works from
+the prior's motion instead of a 5-point hypothesis from the noisy tracks.
+
+**Results** (`config/tumvi_room.yaml`, six starts each; Track: room 1, start 0, one run alone):
+
+| | room1 ATE | room2 ATE | room3 ATE | rooms RPE trans | magistrale 2 ATE | Track |
+|---|---|---|---|---|---|---|
+| Stage 2 (grid, RANSAC) | 0.036 ± 0.004 | 0.044 ± 0.002 | 0.052 ± 0.002 | 0.72 cm | 3.19 ± 0.30 | 17.2 ms |
+| + predicted stereo, retry 5 | 0.036 ± 0.003 | 0.047 ± 0.004 | 0.053 ± 0.004 | 0.72 cm | 3.40 ± 0.20 | 14.5 ms |
+| + angle gate | 0.045 ± 0.003 | 0.045 ± 0.002 | 0.048 ± 0.002 | 0.72 cm | 3.69 ± 0.18 | |
+| **+ plane gate (default)** | 0.040 ± 0.004 | 0.040 ± 0.003 | 0.056 ± 0.002 | 0.69 cm | **2.59 ± 0.17** | 12.0 ms |
+
+EuRoC keeps RANSAC (`gate: false`): its pinhole images have no fisheye edge, and with the plane
+gate V1_01 / V1_02 are 0.053 / 0.035 m against 0.051 / 0.034 m with RANSAC.
+
 ---
 
 *Source references: `src/imu_propagator.cpp`, `src/msckf_math.cpp`, `src/schmidt_msckf.cpp`,

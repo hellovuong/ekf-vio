@@ -81,6 +81,8 @@ struct TrackerConfig {
   bool motion_prior = false;  // a config without the block keeps the previous behaviour
   StereoTracker::Params::Prior prior;
   StereoTracker::Params::Grid grid;
+  int stereo_retry_interval = 1;  // fisheye: full stereo search of a rangeless track every n frames
+  bool stereo_direct_seed = false;  // fisheye: refine from the seed's curve point, no ZNCC search
 };
 
 struct InitialCovarianceConfig {
@@ -249,6 +251,10 @@ inline Config loadConfig(const std::string& path) {
   if (tr["epipolar_thresh_px"])
     cfg.tracker.epipolar_thresh_px = tr["epipolar_thresh_px"].as<double>();
   if (tr["min_zncc"]) cfg.tracker.min_zncc = tr["min_zncc"].as<double>();
+  if (tr["stereo_retry_interval"])
+    cfg.tracker.stereo_retry_interval = tr["stereo_retry_interval"].as<int>();
+  if (tr["stereo_direct_seed"])
+    cfg.tracker.stereo_direct_seed = tr["stereo_direct_seed"].as<bool>();
   if (tr["max_detect_theta"]) cfg.tracker.max_detect_theta = tr["max_detect_theta"].as<double>();
   if (const auto& gd = tr["grid"]) {
     auto& g = cfg.tracker.grid;
@@ -268,6 +274,7 @@ inline Config loadConfig(const std::string& path) {
     if (mp["gate_px"]) pr.gate_px = mp["gate_px"].as<double>();
     if (mp["gate_sigma_t"]) pr.gate_sigma_t = mp["gate_sigma_t"].as<double>();
     if (mp["gate_sigma_td"]) pr.gate_sigma_td = mp["gate_sigma_td"].as<double>();
+    if (mp["gate_plane"]) pr.gate_plane = mp["gate_plane"].as<bool>();
     if (mp["min_tracked_ratio"]) pr.min_tracked_ratio = mp["min_tracked_ratio"].as<double>();
     if (mp["min_range"]) pr.min_range = mp["min_range"].as<double>();
     if (mp["min_inlier_ratio"]) pr.min_inlier_ratio = mp["min_inlier_ratio"].as<double>();
@@ -327,6 +334,8 @@ inline StereoTracker::Params toTrackerParams(const TrackerConfig& tc) {
   p.ransac_thresh_px = tc.ransac_thresh_px;
   p.epipolar_thresh_px = tc.epipolar_thresh_px;
   p.guided.min_zncc = tc.min_zncc;
+  p.guided.direct_seed = tc.stereo_direct_seed;
+  p.stereo_retry_interval = tc.stereo_retry_interval;
   p.max_detect_theta = tc.max_detect_theta;
   p.prior = tc.prior;
   p.grid = tc.grid;

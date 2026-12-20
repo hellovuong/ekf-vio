@@ -125,12 +125,11 @@ std::vector<std::pair<double, Eigen::Vector2d>> sampleEpipolarCurve(const Stereo
   return out;
 }
 
-std::vector<GuidedMatch> matchLeftToRight(const cv::Mat& left, const cv::Mat& right,
-                                          const StereoRig& rig,
-                                          const std::vector<Eigen::Vector2d>& left_px,
-                                          const std::vector<double>& seeds,
-                                          const Eigen::Matrix<double, 6, 6>* P_S,
-                                          const GuidedMatchParams& params) {
+std::vector<GuidedMatch> matchLeftToRight(
+    const cv::Mat& left, const cv::Mat& right, const StereoRig& rig,
+    const std::vector<Eigen::Vector2d>& left_px, const std::vector<double>& seeds,
+    const Eigen::Matrix<double, 6, 6>* P_S, const GuidedMatchParams& params,
+    const std::vector<cv::Mat>* left_pyr, const std::vector<cv::Mat>* right_pyr) {
   const std::size_t n = left_px.size();
   std::vector<GuidedMatch> out(n);
   const double lambda_max = 1.0 / params.min_range;
@@ -151,6 +150,17 @@ std::vector<GuidedMatch> matchLeftToRight(const cv::Mat& left, const cv::Mat& ri
     double lo = 0.0;
     double hi = lambda_max;
     const bool seeded = i < seeds.size() && seeds[i] > 0.0;
+    if (seeded && params.direct_seed) {
+      Eigen::Vector2d uv;
+      if (curvePoint(rig, rays[i], std::min(seeds[i], lambda_max), uv) &&
+          rig.cam1.inImage(uv, margin)) {
+        lk_left.emplace_back(static_cast<float>(left_px[i].x()),
+                             static_cast<float>(left_px[i].y()));
+        lk_right.emplace_back(static_cast<float>(uv.x()), static_cast<float>(uv.y()));
+        lk_index.push_back(i);
+        continue;
+      }
+    }
     if (seeded) {
       lo = std::max(0.0, seeds[i] * (1.0 - params.seed_window));
       hi = std::min(lambda_max, seeds[i] * (1.0 + params.seed_window));
@@ -177,9 +187,15 @@ std::vector<GuidedMatch> matchLeftToRight(const cv::Mat& left, const cv::Mat& ri
   std::vector<uchar> status;
   std::vector<float> err;
   const cv::TermCriteria crit(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 30, 0.01);
-  cv::calcOpticalFlowPyrLK(left, right, lk_left, lk_right, status, err,
-                           cv::Size(params.lk_win, params.lk_win), params.lk_levels, crit,
-                           cv::OPTFLOW_USE_INITIAL_FLOW);
+  if (left_pyr != nullptr && right_pyr != nullptr) {
+    cv::calcOpticalFlowPyrLK(*left_pyr, *right_pyr, lk_left, lk_right, status, err,
+                             cv::Size(params.lk_win, params.lk_win), params.lk_levels, crit,
+                             cv::OPTFLOW_USE_INITIAL_FLOW);
+  } else {
+    cv::calcOpticalFlowPyrLK(left, right, lk_left, lk_right, status, err,
+                             cv::Size(params.lk_win, params.lk_win), params.lk_levels, crit,
+                             cv::OPTFLOW_USE_INITIAL_FLOW);
+  }
 
   // 3. Checks and gate
   for (std::size_t k = 0; k < lk_index.size(); ++k) {

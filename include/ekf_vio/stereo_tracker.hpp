@@ -43,6 +43,10 @@ class StereoTracker {
     double min_track_quality = 0.001;
     // Fisheye mode (setRig): left-to-right matcher along the epipolar curve
     GuidedMatchParams guided;
+    // Fisheye mode: a tracked feature without a right match (no range) searches the whole
+    // epipolar curve only every stereo_retry_interval frames (new corners always do); in
+    // between it stays a left-only observation.  1: every frame.
+    int stereo_retry_interval = 1;
     double max_detect_theta = 1.45;  // rad from the optical axis, inside the image circle
     // Motion prior (setMotionPrior): optical flow starts at the predicted pixel with a smaller
     // window and fewer pyramid levels.  With `gate`, the epipolar-arc gate replaces the
@@ -58,6 +62,9 @@ class StereoTracker {
       double gate_sigma_td = 0.001;   // s, time-offset error: rotation error |ω| σ_td, + f |ω| σ_td
       double min_range = 0.3;         // m, nearest point the gate allows
       double min_inlier_ratio = 0.5;  // fewer tracks pass: RANSAC for this frame instead
+      // Measure the distance from the arc as RANSAC does on normalised coordinates: the angle
+      // divided by cos²θ (θ from the optical axis), so the gate tightens at the fisheye edge.
+      bool gate_plane = false;
       // Fewer tracks than this share of the previous ones survive the predicted flow and the
       // outlier test (a bad prior): all are tracked again from their previous pixels with the
       // full window and pyramid (lk_win_size, lk_max_level above) and tested with RANSAC; the
@@ -197,8 +204,11 @@ class StereoTracker {
 
   // Predicted left pixels of prev_pts_ under the motion prior (prev pixel where it fails), and
   // the inverse range used for each (median of the known ones if a track has none)
+  // Predicted pixels of the previous points, the inverse range used for each (its own, else the
+  // frame's median) and, for points with their own range, that range moved to the new frame.
   void predictWithPrior(const CameraModel& cam, const Sophus::SE3d& T,
-                        std::vector<cv::Point2f>& predicted, std::vector<double>& lambdas) const;
+                        std::vector<cv::Point2f>& predicted, std::vector<double>& lambdas,
+                        std::vector<double>& moved) const;
   // Reject tracks whose ray is off the prior's epipolar arc.  Returns the number that passed.
   int gateWithPrior(const CameraModel& cam, const Sophus::SE3d& T,
                     const std::vector<cv::Point2f>& curr, const std::vector<double>& lambdas,
@@ -235,6 +245,8 @@ class StereoTracker {
   std::optional<StereoRig> rig_;
   std::optional<Eigen::Matrix<double, 6, 6>> P_S_;
   std::unordered_map<int, double> inv_range_;  // feature id → inverse range [1/m] along its ray
+  std::unordered_map<int, int> last_search_;   // feature id → frame of its last full stereo search
+  std::vector<cv::Mat> right_pyramid_;         // right image, for the left-right refinement
   cv::Mat circle_mask_;                        // pixels within max_detect_theta
   void rejectOutliersOnRays(const std::vector<cv::Point2f>& prev,
                             const std::vector<cv::Point2f>& curr, std::vector<uchar>& status) const;

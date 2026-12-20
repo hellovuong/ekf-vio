@@ -292,12 +292,15 @@ The `StereoTracker` uses:
    - fisheye input (TUM-VI): the **guided matcher** searches along the epipolar curve
      `c(λ) = π₁(R_S b + λ p_S)` of the filter's current left-right transform, refines with 2-D LK,
      and gates the distance from the curve by `max(1 px, 3σ)` from the filter's covariance of that
-     transform. Features without a right match are kept as left-only observations.
-4. **Essential-matrix RANSAC** for outlier rejection (on normalised rays for the fisheye). The
-   motion prior offers a cheaper gate on the angle between a track's new ray and the epipolar arc
-   that the predicted motion allows (`motion_prior.gate`, off by default because it keeps fisheye
-   edge tracks that RANSAC drops). See the [Mathematical Reference](docs/ekf_vio_math.md),
-   section 17
+     transform. Features without a right match are kept as left-only observations. A tracked
+     feature with a range starts the refinement at the curve point of its range predicted to the
+     new frame, without the search (`stereo_direct_seed`); one without a right match searches
+     again every `stereo_retry_interval` frames.
+4. **Outlier rejection**: essential-matrix RANSAC (on normalised rays for the fisheye), or, with
+   the motion prior, a gate on the angle between a track's new ray and the epipolar arc that the
+   predicted motion allows (`motion_prior.gate`), measured like RANSAC on the normalised plane
+   (`gate_plane`, tighter at the fisheye edge). TUM-VI uses the gate, EuRoC RANSAC. See the
+   [Mathematical Reference](docs/ekf_vio_math.md), sections 17-19
 5. **Triangulation** for 3-D initialisation (rectified formula, or the matcher's range on the ray)
 
 ---

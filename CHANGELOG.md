@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased: predicted stereo matches and a RANSAC-like gate (frontend stage 3)
+
+- **Predicted range seeds**: a tracked feature's inverse range is moved to the new frame,
+  `λ' = λ / ‖R b + λ t‖`, before it seeds the left-right match.
+- **Direct refinement** (`tracker.stereo_direct_seed`): a seeded match starts the 2-D
+  refinement at its curve point without the ZNCC search. Pyramids of both images are built once
+  per frame and shared (`matchLeftToRight` takes them optionally).
+- **Left-only retry** (`tracker.stereo_retry_interval`): a track without a right match searches
+  the whole curve every n-th frame (5 on TUM-VI) instead of every frame.
+- **Plane gate** (`tracker.motion_prior.gate_plane`): the epipolar-arc gate divides its angle by
+  `cos²θ`, as RANSAC's normalised coordinates do, so it is tighter at the fisheye edge. On TUM-VI
+  the gate (`gate: true`) now replaces RANSAC; EuRoC keeps RANSAC.
+- **Result** (`docs/ekf_vio_math.md` §19): TUM-VI magistrale 2 3.19 ± 0.30 → 2.59 ± 0.17 m, rooms
+  1–3 0.036 / 0.044 / 0.052 → 0.040 / 0.040 / 0.056 m, RPE trans 0.72 → 0.69 cm; tracking on
+  room 1 17.2 → 12.0 ms. EuRoC unchanged.
+
 ## Unreleased: keypoint distribution (frontend stage 2)
 
 - **Grid detection** (`tracker.grid`, on in both shipped configs): every frame the best corner of

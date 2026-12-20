@@ -6,6 +6,7 @@
 #include "ekf_vio/guided_matcher.hpp"
 
 #include <opencv2/imgproc.hpp>
+#include <opencv2/video/tracking.hpp>
 
 #include <cmath>
 #include <gtest/gtest.h>
@@ -165,6 +166,58 @@ TEST(GuidedMatcherTest, MatchesTexturedPlaneThroughFisheyeModels) {
                    std::to_string(ok) + "/" + std::to_string(matches.size()));
     EXPECT_GT(ok, static_cast<int>(0.9 * static_cast<double>(matches.size()))) << seeded;
     EXPECT_LT(rms, 0.1) << seeded;
+  }
+}
+
+// Direct seeding (no ZNCC search) from a seed 10 % off, with the pyramids built once outside
+// the call: as accurate as the search.  A seed far off (×3) lands outside the refinement's
+// reach: those matches fail the checks instead of being accepted at the wrong pixel.
+TEST(GuidedMatcherTest, DirectSeedFromSharedPyramids) {
+  const StereoRig rig = tumviRig();
+  const PlaneScene scene(rig);
+  std::vector<Eigen::Vector2d> left_px;
+  std::vector<Eigen::Vector2d> truth;
+  std::vector<double> seeds;
+  for (int v = 120; v <= 390; v += 18) {
+    for (int u = 120; u <= 390; u += 18) {
+      const Eigen::Vector2d uv(u + 0.37, v + 0.61);
+      Eigen::Vector3d P;
+      Eigen::Vector2d uv_r;
+      if (!scene.hit(rig, 0, uv, P) || !rig.cam1.project(rig.T_c1_c0 * P, uv_r)) continue;
+      left_px.push_back(uv);
+      truth.push_back(uv_r);
+      seeds.push_back((left_px.size() % 2 == 0 ? 1.1 : 0.9) / P.norm());
+    }
+  }
+  ASSERT_GT(left_px.size(), 150U);
+  ekf_vio::GuidedMatchParams params;
+  params.direct_seed = true;
+  std::vector<cv::Mat> lp;
+  std::vector<cv::Mat> rp;
+  cv::buildOpticalFlowPyramid(scene.left, lp, cv::Size(21, 21), 3);
+  cv::buildOpticalFlowPyramid(scene.right, rp, cv::Size(params.lk_win, params.lk_win),
+                              params.lk_levels);
+  const Eigen::Matrix<double, 6, 6> P_S = Eigen::Matrix<double, 6, 6>::Identity() * 1e-8;
+  const auto near = ekf_vio::matchLeftToRight(scene.left, scene.right, rig, left_px, seeds, &P_S,
+                                              params, &lp, &rp);
+  double sum2 = 0.0;
+  int ok = 0;
+  for (std::size_t i = 0; i < near.size(); ++i) {
+    if (!near[i].ok) continue;
+    sum2 += (near[i].uv_r - truth[i]).squaredNorm();
+    ++ok;
+  }
+  EXPECT_GT(ok, static_cast<int>(0.9 * static_cast<double>(near.size())));
+  EXPECT_LT(std::sqrt(sum2 / std::max(ok, 1)), 0.1);
+
+  for (auto& s : seeds)
+    s *= 3.0;
+  const auto far = ekf_vio::matchLeftToRight(scene.left, scene.right, rig, left_px, seeds, &P_S,
+                                             params, &lp, &rp);
+  for (std::size_t i = 0; i < far.size(); ++i) {
+    if (far[i].ok) {
+      EXPECT_LT((far[i].uv_r - truth[i]).norm(), 0.5);
+    }
   }
 }
 
