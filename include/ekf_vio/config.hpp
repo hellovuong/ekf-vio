@@ -26,7 +26,9 @@ namespace ekf_vio {
 
 struct CameraIntrinsics {
   double fx, fy, cx, cy;
-  std::vector<double> distortion;  // radtan [k1, k2, p1, p2]
+  std::vector<double> distortion;  // radtan [k1, k2, p1, p2]; equidistant [k1, k2, k3, k4]
+  // pinhole (rectified by the runner) or equidistant (raw fisheye, used as is)
+  std::string model = "pinhole";
 };
 
 struct CameraConfig {
@@ -70,6 +72,8 @@ struct TrackerConfig {
   bool use_lk_stereo = false;
   double ransac_thresh_px;
   double epipolar_thresh_px = 3.0;
+  double min_zncc = 0.8;           // fisheye left-to-right matcher (stage 5)
+  double max_detect_theta = 1.45;  // fisheye: detect within this angle of the axis [rad]
 };
 
 struct InitialCovarianceConfig {
@@ -101,6 +105,11 @@ inline CameraIntrinsics loadIntrinsics(const YAML::Node& n) {
   ci.cx = n["cx"].as<double>();
   ci.cy = n["cy"].as<double>();
   ci.distortion = n["distortion"].as<std::vector<double>>();
+  if (n["model"]) ci.model = n["model"].as<std::string>();
+  if (ci.model != "pinhole" && ci.model != "equidistant")
+    throw std::invalid_argument("camera model: expected pinhole or equidistant, got " + ci.model);
+  if (ci.model == "equidistant" && ci.distortion.size() != 4)
+    throw std::invalid_argument("equidistant camera: distortion needs k1..k4");
   return ci;
 }
 
@@ -212,6 +221,8 @@ inline Config loadConfig(const std::string& path) {
   if (tr["use_lk_stereo"]) cfg.tracker.use_lk_stereo = tr["use_lk_stereo"].as<bool>();
   if (tr["epipolar_thresh_px"])
     cfg.tracker.epipolar_thresh_px = tr["epipolar_thresh_px"].as<double>();
+  if (tr["min_zncc"]) cfg.tracker.min_zncc = tr["min_zncc"].as<double>();
+  if (tr["max_detect_theta"]) cfg.tracker.max_detect_theta = tr["max_detect_theta"].as<double>();
 
   // Initial covariance
   const auto& ic = root["initial_covariance"];
@@ -241,6 +252,8 @@ inline StereoTracker::Params toTrackerParams(const TrackerConfig& tc) {
   p.use_lk_stereo = tc.use_lk_stereo;
   p.ransac_thresh_px = tc.ransac_thresh_px;
   p.epipolar_thresh_px = tc.epipolar_thresh_px;
+  p.guided.min_zncc = tc.min_zncc;
+  p.max_detect_theta = tc.max_detect_theta;
   return p;
 }
 

@@ -189,12 +189,48 @@ int main(int argc, char** argv) {
   }
 
   // ── Stereo rectification + camera setup ─────────────────────────────────
+  // Raw fisheye input (camera model equidistant): no rectification, the rig is the calibrated
+  // pair and the tracker matches left to right along its epipolar curve.
+  const bool fisheye = cfg.camera.cam0.model == "equidistant";
   StereoRectifier rectifier;
-  rectifier.init(cfg.camera);
-  auto cam = makeStereoCamera(rectifier, cfg.camera);
+  StereoCamera cam;
+  std::optional<StereoRig> fisheye_rig;
+  if (fisheye) {
+    const auto model = [&](const CameraIntrinsics& c) {
+      CameraModel::Intrinsics xi;
+      xi << c.fx, c.fy, c.cx, c.cy, c.distortion[0], c.distortion[1], c.distortion[2],
+          c.distortion[3];
+      return CameraModel(CameraModel::Type::kEquidistant, xi, cfg.camera.image_width,
+                         cfg.camera.image_height);
+    };
+    const auto se3 = [](const Eigen::Matrix4d& M) {
+      Eigen::Quaterniond q(M.block<3, 3>(0, 0));
+      q.normalize();
+      return Sophus::SE3d(q, M.block<3, 1>(0, 3));
+    };
+    StereoRig rig;
+    rig.cam0 = model(cfg.camera.cam0);
+    rig.cam1 = model(cfg.camera.cam1);
+    rig.T_c0_i = se3(cfg.camera.T_BS0).inverse();
+    rig.T_c1_c0 = se3(cfg.camera.T_BS1).inverse() * se3(cfg.camera.T_BS0);
+    fisheye_rig = rig;
+    // Only the non-fisheye paths of the tracker read this
+    cam = {.fx = rig.cam0.intrinsics()(0),
+           .fy = rig.cam0.intrinsics()(1),
+           .cx = rig.cam0.intrinsics()(2),
+           .cy = rig.cam0.intrinsics()(3),
+           .baseline = rig.T_c1_c0.translation().norm(),
+           .T_cam_imu = rig.T_c0_i};
+    log->info("Raw fisheye input: equidistant pair, baseline {:.4f} m", cam.baseline);
+  } else {
+    rectifier.init(cfg.camera);
+    cam = makeStereoCamera(rectifier, cfg.camera);
+  }
 
   // ── Initialise VIO subsystems ────────────────────────────────────────────
-  SchmidtMsckf estimator(cam, toEstimatorParams(cfg.imu, cfg.estimator, cfg.calibration));
+  const auto est_params = toEstimatorParams(cfg.imu, cfg.estimator, cfg.calibration);
+  SchmidtMsckf estimator = fisheye ? SchmidtMsckf(*fisheye_rig, est_params)
+                                   : SchmidtMsckf(cam, est_params);
 
   auto tracker_params = toTrackerParams(cfg.tracker);
   if (debug_mode) {
@@ -205,6 +241,9 @@ int main(int argc, char** argv) {
   }
   StereoTracker tracker(cam, tracker_params);
 
+  long tracked_frames = 0;    // front-end summary: features per frame and stereo share
+  long tracked_features = 0;
+  long stereo_features = 0;
   bool initialized = false;
   ImuData last_imu{};
   int stereo_count = 0;
@@ -470,9 +509,27 @@ int main(int argc, char** argv) {
         const auto t0 = Clock::now();
         PendingFrame frame;
         frame.stamp = stereo.timestamp;
-        rectifier.rectify(stereo.left, stereo.right, frame.left, frame.right);
+        if (fisheye) {
+          frame.left = stereo.left;
+          frame.right = stereo.right;
+          // The matcher uses the current rig estimate and its left-right covariance
+          if (estimator.calibrationDim() > 0) {
+            const Eigen::Matrix<double, 6, 6> P_S =
+                estimator.calibrationCovariance().block<6, 6>(msckf::kCalibThetaS,
+                                                              msckf::kCalibThetaS);
+            tracker.setRig(estimator.rig(), &P_S);
+          } else {
+            tracker.setRig(estimator.rig(), nullptr);
+          }
+        } else {
+          rectifier.rectify(stereo.left, stereo.right, frame.left, frame.right);
+        }
         const auto t1 = Clock::now();
         frame.features = tracker.track(frame.left, frame.right);
+        ++tracked_frames;
+        tracked_features += static_cast<long>(frame.features.size());
+        for (const auto& f : frame.features)
+          stereo_features += static_cast<long>(f.stereo);
         const auto t2 = Clock::now();
         frame.rectify_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
         frame.track_us = std::chrono::duration<double, std::micro>(t2 - t1).count();
@@ -505,6 +562,12 @@ int main(int argc, char** argv) {
     return 1;
   }
   log->info("=== Done ===");
+  if (tracked_frames > 0) {
+    log->info("Front end: {:.1f} features per frame, {:.1f} % with a right match",
+              static_cast<double>(tracked_features) / static_cast<double>(tracked_frames),
+              100.0 * static_cast<double>(stereo_features) /
+                  static_cast<double>(std::max(tracked_features, 1L)));
+  }
   log->info("Processed {} stereo frames, {} IMU samples", stereo_count, reader.numImu());
   log->info("Final pos: ({:.3f}, {:.3f}, {:.3f})", p_final.x(), p_final.y(), p_final.z());
   log->info("Trajectory saved to euroc_traj.csv");

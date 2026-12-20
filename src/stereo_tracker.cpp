@@ -63,7 +63,11 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
 
     // Reject outliers via E matrix RANSAC
     if (curr_pts.size() >= 5) {
-      rejectOutliers(prev_pts_, curr_pts, status_temporal);
+      if (rig_) {
+        rejectOutliersOnRays(prev_pts_, curr_pts, status_temporal);
+      } else {
+        rejectOutliers(prev_pts_, curr_pts, status_temporal);
+      }
 
       int n_after_ransac = 0;
       if (get_logger()->should_log(spdlog::level::debug)) {
@@ -122,6 +126,26 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
     left_pts_all.push_back(pt);
     ids_all.push_back(-1);  // new feature, will be assigned below
     origin_all.push_back(pt);
+  }
+
+  if (rig_) {
+    // Fisheye mode: guided matching, left-only features kept
+    std::vector<cv::Point2f> kept;
+    features = buildGuidedFeatures(img_left, img_right, left_pts_all, ids_all, kept);
+    for (const auto& f : features)
+      record(f.id, cv::Point2f(static_cast<float>(f.u_l), static_cast<float>(f.v_l)),
+             cv::Point2f(static_cast<float>(f.u_l), static_cast<float>(f.v_l)),
+             PointOutcome::kTracked);
+    stats_.output = static_cast<int>(features.size());
+    cv::buildOpticalFlowPyramid(img_left, prev_pyramid_,
+                                cv::Size(params_.lk_win_size, params_.lk_win_size),
+                                params_.lk_max_level);
+    prev_pts_ = kept;
+    prev_ids_.clear();
+    for (const auto& f : features)
+      prev_ids_.push_back(f.id);
+    ++frame_count_;
+    return features;
   }
 
   // -----------------------------------------------------------------------
@@ -222,7 +246,9 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
 // ---------------------------------------------------------------------------
 void StereoTracker::detectNew(const cv::Mat& img, std::vector<cv::Point2f>& pts) {
   // Build a mask that suppresses existing feature locations
-  cv::Mat mask = cv::Mat::ones(img.size(), CV_8U) * 255;
+  cv::Mat mask = circle_mask_.empty() || circle_mask_.size() != img.size()
+                     ? cv::Mat(cv::Mat::ones(img.size(), CV_8U) * 255)
+                     : circle_mask_.clone();
   for (auto& pt : prev_pts_) {
     cv::circle(mask, pt, 10, 0, -1);
   }
@@ -406,6 +432,115 @@ void StereoTracker::rejectOutliers(std::vector<cv::Point2f>& prev, std::vector<c
       s = ransac_status[idx++];
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Fisheye mode (sensor model, stage 5)
+// ---------------------------------------------------------------------------
+void StereoTracker::setRig(const StereoRig& rig, const Eigen::Matrix<double, 6, 6>* P_S) {
+  const bool first = !rig_;
+  rig_ = rig;
+  P_S_.reset();
+  if (P_S != nullptr) P_S_ = *P_S;
+  if (first || circle_mask_.empty()) {
+    // Detect only where the ray is within max_detect_theta of the optical axis
+    const int w = rig.cam0.width();
+    const int h = rig.cam0.height();
+    circle_mask_ = cv::Mat::zeros(h, w, CV_8U);
+    const double cos_max = std::cos(params_.max_detect_theta);
+    for (int v = 0; v < h; ++v) {
+      for (int u = 0; u < w; ++u) {
+        Eigen::Vector3d r;
+        if (rig.cam0.unproject(Eigen::Vector2d(u, v), r) && r.z() / r.norm() >= cos_max)
+          circle_mask_.at<uchar>(v, u) = 255;
+      }
+    }
+  }
+}
+
+// Essential-matrix RANSAC on normalised rays (x/z, y/z) instead of pixels: the pixel model
+// of findEssentialMat is a pinhole, which the fisheye is not.  Rays more than ~78° off the
+// axis (z < 0.2 of the unit ray) have no usable normalised coordinates and are kept.
+void StereoTracker::rejectOutliersOnRays(const std::vector<cv::Point2f>& prev,
+                                         const std::vector<cv::Point2f>& curr,
+                                         std::vector<uchar>& status) const {
+  std::vector<cv::Point2f> p_in;
+  std::vector<cv::Point2f> c_in;
+  std::vector<std::size_t> idx;
+  for (std::size_t i = 0; i < status.size(); ++i) {
+    if (!status[i]) continue;
+    Eigen::Vector3d a;
+    Eigen::Vector3d b;
+    if (!rig_->cam0.unproject(Eigen::Vector2d(prev[i].x, prev[i].y), a) ||
+        !rig_->cam0.unproject(Eigen::Vector2d(curr[i].x, curr[i].y), b)) {
+      status[i] = 0;
+      continue;
+    }
+    if (a.z() < 0.2 || b.z() < 0.2) continue;
+    p_in.emplace_back(static_cast<float>(a.x() / a.z()), static_cast<float>(a.y() / a.z()));
+    c_in.emplace_back(static_cast<float>(b.x() / b.z()), static_cast<float>(b.y() / b.z()));
+    idx.push_back(i);
+  }
+  if (p_in.size() < 5) return;
+  std::vector<uchar> inl;
+  const double f = rig_->cam0.intrinsics()(0);
+  cv::findEssentialMat(p_in, c_in, cv::Mat::eye(3, 3, CV_64F), cv::RANSAC, 0.99,
+                       params_.ransac_thresh_px / f, inl);
+  if (inl.size() != idx.size()) return;
+  for (std::size_t k = 0; k < idx.size(); ++k)
+    status[idx[k]] = inl[k];
+}
+
+std::vector<Feature> StereoTracker::buildGuidedFeatures(const cv::Mat& left, const cv::Mat& right,
+                                                        const std::vector<cv::Point2f>& left_pts,
+                                                        const std::vector<int>& ids,
+                                                        std::vector<cv::Point2f>& kept_pts) {
+  std::vector<Eigen::Vector2d> px(left_pts.size());
+  std::vector<double> seeds(left_pts.size(), -1.0);
+  for (std::size_t i = 0; i < left_pts.size(); ++i) {
+    px[i] = Eigen::Vector2d(left_pts[i].x, left_pts[i].y);
+    if (ids[i] >= 0) {
+      const auto it = inv_range_.find(ids[i]);
+      if (it != inv_range_.end()) seeds[i] = it->second;
+    }
+  }
+  const auto matches =
+      matchLeftToRight(left, right, *rig_, px, seeds, P_S_ ? &*P_S_ : nullptr, params_.guided);
+  std::vector<Feature> out;
+  std::unordered_map<int, double> next_range;
+  constexpr double kDefaultRange = 3.0;  // m, triangulation seed of a left-only feature
+  for (std::size_t i = 0; i < left_pts.size(); ++i) {
+    Eigen::Vector3d ray;
+    if (!rig_->cam0.unproject(px[i], ray)) {
+      ++stats_.stereo_failed;
+      continue;
+    }
+    Feature f;
+    f.id = ids[i] >= 0 ? ids[i] : next_id_++;
+    f.u_l = px[i].x();
+    f.v_l = px[i].y();
+    const GuidedMatch& m = matches[i];
+    if (m.ok) {
+      f.stereo = true;
+      f.u_r = m.uv_r.x();
+      f.v_r = m.uv_r.y();
+      const double lambda = std::max(m.lambda, 1.0 / 30.0);
+      f.p_c = ray / lambda;
+      next_range[f.id] = m.lambda > 1.0 / 30.0 ? m.lambda : -1.0;
+    } else {
+      f.stereo = false;
+      f.u_r = f.u_l;
+      f.v_r = f.v_l;
+      const double lambda = seeds[i] > 0.0 ? seeds[i] : 1.0 / kDefaultRange;
+      f.p_c = ray / lambda;
+      if (seeds[i] > 0.0) next_range[f.id] = seeds[i];
+      ++stats_.mono;
+    }
+    out.push_back(f);
+    kept_pts.push_back(left_pts[i]);
+  }
+  inv_range_ = std::move(next_range);
+  return out;
 }
 
 // only debug code from here so it doesn't count into Code Cov

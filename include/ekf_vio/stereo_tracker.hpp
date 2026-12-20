@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #pragma once
+#include "ekf_vio/camera_model.hpp"
+#include "ekf_vio/guided_matcher.hpp"
 #include "ekf_vio/types.hpp"
 
 #include <opencv2/core.hpp>
@@ -9,6 +11,8 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
+#include <unordered_map>
 #include <string>
 #include <vector>
 
@@ -37,6 +41,9 @@ class StereoTracker {
     double ransac_thresh_px = 1.5;    // for outlier rejection via E-matrix
     double epipolar_thresh_px = 3.0;  // max vertical disparity for rectified stereo match
     double min_track_quality = 0.001;
+    // Fisheye mode (setRig): left-to-right matcher along the epipolar curve
+    GuidedMatchParams guided;
+    double max_detect_theta = 1.45;  // rad from the optical axis, inside the image circle
 
     // Debug image saving (empty = disabled)
     // Saves debug_save_count frames starting at debug_save_start_frame:
@@ -67,8 +74,15 @@ class StereoTracker {
     int disparity_failed = 0;  // matched, disparity outside the limits
     int depth_failed = 0;      // triangulated depth outside the limits
     int output = 0;            // features returned
+    int mono = 0;              // of those, seen by the left camera only (fisheye mode)
   };
   [[nodiscard]] const TrackStats& lastStats() const { return stats_; }
+
+  // Fisheye mode (sensor model, stage 5): track on the raw images of `rig`, reject outliers on
+  // rays, match left to right along the epipolar curve of the rig, and keep features without a
+  // right match as left-only observations.  Call before each track() with the current estimate;
+  // P_S is the covariance of [θ_S, p_S] (null: gate at its minimum).
+  void setRig(const StereoRig& rig, const Eigen::Matrix<double, 6, 6>* P_S);
 
   // What happened to one point in the last track() call
   enum class PointOutcome : std::uint8_t {
@@ -157,6 +171,17 @@ class StereoTracker {
   TrackStats stats_;
   bool diagnostics_enabled_ = false;
   std::vector<PointDiagnostic> diagnostics_;
+  // Fisheye mode
+  std::optional<StereoRig> rig_;
+  std::optional<Eigen::Matrix<double, 6, 6>> P_S_;
+  std::unordered_map<int, double> inv_range_;  // feature id → inverse range of its last match
+  cv::Mat circle_mask_;                         // pixels within max_detect_theta
+  void rejectOutliersOnRays(const std::vector<cv::Point2f>& prev,
+                            const std::vector<cv::Point2f>& curr, std::vector<uchar>& status) const;
+  std::vector<Feature> buildGuidedFeatures(const cv::Mat& left, const cv::Mat& right,
+                                           const std::vector<cv::Point2f>& left_pts,
+                                           const std::vector<int>& ids,
+                                           std::vector<cv::Point2f>& kept_pts);
   int frame_count_ = 0;  // incremented each track() call; used for debug save indexing
 
   void saveFlowImage(const cv::Mat& img_left, const std::vector<cv::Point2f>& prev_pts,

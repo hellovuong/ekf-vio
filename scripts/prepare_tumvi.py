@@ -203,10 +203,14 @@ def main():
     ap.add_argument("--max-gap", type=float, default=0.02,
                     help="longest mocap gap to interpolate across [s] (default: 0.02)")
     ap.add_argument("--jobs", type=int, default=os.cpu_count())
+    ap.add_argument("--raw", action="store_true",
+                    help="keep the raw fisheye images (links, no rectification), for "
+                         "config/tumvi_room_raw.yaml")
     args = ap.parse_args()
 
     maps, T_BS0, T_BS1 = load_calibration(args.src / "dso" / "camchain.yaml")
-    check_config(args.config, T_BS0, T_BS1)
+    if not args.raw:
+        check_config(args.config, T_BS0, T_BS1)
 
     src, dst = args.src / "mav0", args.dst / "mav0"
     jobs = []
@@ -220,8 +224,13 @@ def main():
                  for f in files]
         if cam == 0:
             cam0_stamps = stamps
-    with Pool(args.jobs, initializer=_init_worker, initargs=(maps,)) as pool:
-        pool.map(convert_image, jobs, chunksize=50)
+    if args.raw:
+        for src_img, dst_img, _ in jobs:
+            if not os.path.lexists(dst_img):
+                os.symlink(os.path.abspath(src_img), dst_img)
+    else:
+        with Pool(args.jobs, initializer=_init_worker, initargs=(maps,)) as pool:
+            pool.map(convert_image, jobs, chunksize=50)
 
     (dst / "imu0").mkdir(parents=True, exist_ok=True)
     (dst / "imu0" / "data.csv").write_text((src / "imu0" / "data.csv").read_text())
