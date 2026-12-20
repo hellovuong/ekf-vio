@@ -83,17 +83,6 @@ class StereoTracker {
   // right match as left-only observations.  Call before each track() with the current estimate;
   // P_S is the covariance of [θ_S, p_S] (null: gate at its minimum).
   void setRig(const StereoRig& rig, const Eigen::Matrix<double, 6, 6>* P_S);
-  // EXPERIMENT: left camera motion prior, current ← previous frame
-  void setMotionPrior(const Sophus::SE3d& T_curr_prev) { prior_ = T_curr_prev; }
-  ~StereoTracker();
-  std::optional<Sophus::SE3d> prior_;
-  std::vector<cv::Mat> cur_pyramid_;
-  cv::Mat prev_img_;
-  std::unordered_map<int, double> pred_lambda_;
-  void detectGrid(const cv::Mat& img, const std::vector<cv::Point2f>& have,
-                  std::vector<cv::Point2f>& pts);
-  void gateWithPrior(const std::vector<cv::Point2f>& prev, const std::vector<cv::Point2f>& curr,
-                     const std::vector<double>& lambdas, std::vector<uchar>& status) const;
 
   // What happened to one point in the last track() call
   enum class PointOutcome : std::uint8_t {

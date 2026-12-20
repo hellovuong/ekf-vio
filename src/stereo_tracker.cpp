@@ -13,204 +13,11 @@
 #include <opencv2/video/tracking.hpp>
 
 #include <algorithm>
-#include <chrono>
-#include <cstdio>
-#include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <utility>
 
 namespace ekf_vio {
-
-// ===================== EXPERIMENT switches (scratch only) =====================
-namespace {
-double envD(const char* k, double d) {
-  const char* v = std::getenv(k);
-  return v != nullptr ? std::atof(v) : d;
-}
-struct Exp {
-  int pred = static_cast<int>(envD("EXP_PRED", 0));        // 0 none, 1 rotation, 2 rot+trans
-  int lk_levels = static_cast<int>(envD("EXP_LK_LEVELS", -1));
-  int lk_win = static_cast<int>(envD("EXP_LK_WIN", -1));
-  double fb = envD("EXP_FB", 0.0);                          // forward-backward threshold [px]
-  int gate = static_cast<int>(envD("EXP_GATE", 0));         // 0 RANSAC, 1 prior gate, 2 both
-  double gate_px = envD("EXP_GATE_PX", 1.0);
-  double gate_sig_t = envD("EXP_GATE_SIGT", 0.003);         // m, translation error of the prior
-  int grid = static_cast<int>(envD("EXP_GRID", 0));         // cell [px], 0 = shipped detector
-  int score = static_cast<int>(envD("EXP_SCORE", 0));       // 0 FAST response, 1 Shi-Tomasi
-  double min_dist = envD("EXP_MIN_DIST", 8.0);
-  int temp = static_cast<int>(envD("EXP_TEMP", 0));  // 0 LK, 1 ECC, 2 NCC grid, 3 NCC + ECC
-  int temp_radius = static_cast<int>(envD("EXP_TEMP_RADIUS", 3));
-  double temp_min = envD("EXP_TEMP_MIN", 0.8);
-  int cell_cap = static_cast<int>(envD("EXP_CELL_CAP", 2));
-  int retry = static_cast<int>(envD("EXP_RETRY", 1));  // left-only tracks: full scan every n-th frame
-  int fast_low = static_cast<int>(envD("EXP_FAST_LOW", 0));
-  int stereo_pred = static_cast<int>(envD("EXP_STEREO_PRED", 0));  // 1 seed moved, 2 + direct LK
-  int neigh = static_cast<int>(envD("EXP_NEIGH", 0));       // depth of new corners from neighbours
-  double neigh_win = envD("EXP_NEIGH_WIN", 0.5);
-  const char* log = std::getenv("EXP_TRACK_LOG");
-  FILE* f_track = nullptr;
-  FILE* f_frame = nullptr;
-  Exp() {
-    if (log != nullptr) {
-      f_track = std::fopen((std::string(log) + "/track.csv").c_str(), "w");
-      f_frame = std::fopen((std::string(log) + "/frame.csv").c_str(), "w");
-      std::fprintf(f_track, "frame,id,px,py,rx,ry,fx,fy,cx,cy,lk,inl,lam,fb\n");
-      std::fprintf(f_frame, "frame,prev,lk_ok,inl,detected,out,mono,cells\n");
-    }
-  }
-};
-Exp& X() {
-  static Exp e;
-  return e;
-}
-// timers [s]: 0 pyramid, 1 temporal LK, 2 fb, 3 outlier, 4 detect, 5 stereo, 6 rest
-double g_t[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-long g_frames = 0;
-double nowS() {
-  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-}  // namespace
-
-StereoTracker::~StereoTracker() {
-  if (g_frames == 0) return;
-  const double k = 1e3 / static_cast<double>(g_frames);
-  std::fprintf(stderr,
-               "EXPTIME frames=%ld pyramid=%.3f lk=%.3f fb=%.3f outlier=%.3f detect=%.3f "
-               "stereo=%.3f (scan=%.3f lk=%.3f gate=%.3f samples=%.0f) ms/frame\n",
-               g_frames, g_t[0] * k, g_t[1] * k, g_t[2] * k, g_t[3] * k, g_t[4] * k, g_t[5] * k,
-               g_match_t[0] * k, g_match_t[1] * k, g_match_t[2] * k,
-               g_match_t[3] / static_cast<double>(g_frames));
-}
-
-// Reject by the distance of the current ray from the arc that the prior predicts:
-//   a(λ) = R b + λ t,  λ ∈ [0, 1/r_min]
-void StereoTracker::gateWithPrior(const std::vector<cv::Point2f>& prev,
-                                  const std::vector<cv::Point2f>& curr,
-                                  const std::vector<double>& lambdas,
-                                  std::vector<uchar>& status) const {
-  if (!rig_ || !prior_) return;
-  const StereoRig& rig = *rig_;
-  const Eigen::Matrix3d R = prior_->rotationMatrix();
-  const Eigen::Vector3d t = prior_->translation();
-  const double f = rig.cam0.intrinsics()(0);
-  const double lam_max = 1.0 / params_.guided.min_range;
-  for (std::size_t i = 0; i < status.size(); ++i) {
-    if (!status[i]) continue;
-    Eigen::Vector3d bp;
-    Eigen::Vector3d bc;
-    if (!rig.cam0.unproject(Eigen::Vector2d(prev[i].x, prev[i].y), bp) ||
-        !rig.cam0.unproject(Eigen::Vector2d(curr[i].x, curr[i].y), bc)) {
-      status[i] = 0;
-      continue;
-    }
-    bp.normalize();
-    bc.normalize();
-    const Eigen::Vector3d a0 = R * bp;
-    const Eigen::Vector3d a1 = (a0 + lam_max * t).normalized();
-    const Eigen::Vector3d n = a0.cross(a1);
-    const auto ang = [](const Eigen::Vector3d& u, const Eigen::Vector3d& v) {
-      return std::atan2(u.cross(v).norm(), u.dot(v));
-    };
-    double d = 0.0;
-    if (n.norm() < 1e-9) {
-      d = ang(bc, a0);
-    } else {
-      const Eigen::Vector3d nh = n.normalized();
-      const Eigen::Vector3d q = bc - (bc.dot(nh) * nh);
-      if (a0.cross(q).dot(nh) >= 0.0 && q.cross(a1).dot(nh) >= 0.0) {
-        d = std::abs(std::asin(std::clamp(bc.dot(nh), -1.0, 1.0)));
-      } else {
-        d = std::min(ang(bc, a0), ang(bc, a1));
-      }
-    }
-    const double lam = lambdas[i] > 0.0 ? lambdas[i] : 1.0;
-    const double thr = X().gate_px + (f * lam * X().gate_sig_t);
-    if (d * f > thr) status[i] = 0;
-  }
-}
-
-// One corner per empty cell, best score first, at least min_dist from every other point
-void StereoTracker::detectGrid(const cv::Mat& img, const std::vector<cv::Point2f>& have,
-                               std::vector<cv::Point2f>& pts) {
-  const int g = X().grid;
-  const int gw = (img.cols + g - 1) / g;
-  const int gh = (img.rows + g - 1) / g;
-  std::vector<int> occ(static_cast<std::size_t>(gw * gh), 0);
-  cv::Mat mask = circle_mask_.empty() || circle_mask_.size() != img.size()
-                     ? cv::Mat(cv::Mat::ones(img.size(), CV_8U) * 255)
-                     : circle_mask_.clone();
-  const int md = static_cast<int>(X().min_dist);
-  for (const auto& p : have) {
-    const int cx = std::clamp(static_cast<int>(p.x) / g, 0, gw - 1);
-    const int cy = std::clamp(static_cast<int>(p.y) / g, 0, gh - 1);
-    ++occ[static_cast<std::size_t>((cy * gw) + cx)];
-    cv::circle(mask, p, md, 0, -1);
-  }
-  const int need = params_.max_features - static_cast<int>(have.size());
-  if (need <= 0) return;
-  std::vector<cv::KeyPoint> kps;
-  if (X().fast_low > 0) {
-    static cv::Ptr<cv::FastFeatureDetector> low = cv::FastFeatureDetector::create(X().fast_low);
-    low->detect(img, kps, mask);
-  } else {
-    fast_detector_->detect(img, kps, mask);
-  }
-  if (X().score == 1) {
-    // Shi-Tomasi: smaller eigenvalue of the 2×2 gradient matrix over a 7×7 window
-    for (auto& k : kps) {
-      const int x = static_cast<int>(k.pt.x);
-      const int y = static_cast<int>(k.pt.y);
-      if (x < 5 || y < 5 || x >= img.cols - 5 || y >= img.rows - 5) {
-        k.response = 0;
-        continue;
-      }
-      double a = 0;
-      double b = 0;
-      double c = 0;
-      for (int v = y - 3; v <= y + 3; ++v) {
-        const uchar* r0 = img.ptr<uchar>(v - 1);
-        const uchar* r1 = img.ptr<uchar>(v);
-        const uchar* r2 = img.ptr<uchar>(v + 1);
-        for (int u = x - 3; u <= x + 3; ++u) {
-          const double ix = 0.5 * (r1[u + 1] - r1[u - 1]);
-          const double iy = 0.5 * (r2[u] - r0[u]);
-          a += ix * ix;
-          b += ix * iy;
-          c += iy * iy;
-        }
-      }
-      k.response = static_cast<float>(0.5 * ((a + c) - std::sqrt(((a - c) * (a - c)) + (4 * b * b))));
-    }
-  }
-  std::ranges::sort(kps, [](auto& a, auto& b) { return a.response > b.response; });
-  // Pass 1: the best corner of every empty cell.  Pass 2: fill up, best first.
-  std::vector<cv::Point2f> chosen;
-  const auto far = [&](const cv::Point2f& p) {
-    for (const auto& q : chosen) {
-      const cv::Point2f d = p - q;
-      if ((d.x * d.x) + (d.y * d.y) < X().min_dist * X().min_dist) return false;
-    }
-    return true;
-  };
-  std::vector<uchar> used(kps.size(), 0);
-  for (int pass = 0; pass < 2 && static_cast<int>(chosen.size()) < need; ++pass) {
-    for (std::size_t i = 0; i < kps.size() && static_cast<int>(chosen.size()) < need; ++i) {
-      if (used[i]) continue;
-      const int cx = std::clamp(static_cast<int>(kps[i].pt.x) / g, 0, gw - 1);
-      const int cy = std::clamp(static_cast<int>(kps[i].pt.y) / g, 0, gh - 1);
-      int& o = occ[static_cast<std::size_t>((cy * gw) + cx)];
-      if (pass == 0 && o > 0) continue;
-      if (pass == 1 && (o >= X().cell_cap || kps[i].response < static_cast<float>(params_.fast_threshold) * (X().score == 1 ? 0.0f : 1.0f))) continue;
-      if (!far(kps[i].pt)) continue;
-      used[i] = 1;
-      ++o;
-      chosen.push_back(kps[i].pt);
-    }
-  }
-  pts = chosen;
-}
-// =============================================================================
 
 // ---------------------------------------------------------------------------
 StereoTracker::StereoTracker(StereoCamera cam, const Params& p)
@@ -238,132 +45,38 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
 
   const int n_prev = static_cast<int>(prev_pts_.size());
 
-  const int lk_levels = X().lk_levels >= 0 ? X().lk_levels : params_.lk_max_level;
-  const int lk_win = X().lk_win > 0 ? X().lk_win : params_.lk_win_size;
-  const double t_p0 = nowS();
-  cv::buildOpticalFlowPyramid(img_left, cur_pyramid_, cv::Size(lk_win, lk_win), lk_levels);
-  g_t[0] += nowS() - t_p0;
-  ++g_frames;
-  std::vector<cv::Point2f> g_rot = prev_pts_;
-  std::vector<cv::Point2f> g_full = prev_pts_;
-  std::vector<double> lam_prev(prev_pts_.size(), -1.0);
-  std::vector<float> fb_err(prev_pts_.size(), -1.0f);
-  pred_lambda_.clear();
-  if (rig_ && prior_ && !prev_pts_.empty()) {
-    const Eigen::Matrix3d R = prior_->rotationMatrix();
-    const Eigen::Vector3d t = prior_->translation();
-    std::vector<double> known;
-    for (std::size_t i = 0; i < prev_pts_.size(); ++i) {
-      const auto it = inv_range_.find(prev_ids_[i]);
-      if (it != inv_range_.end() && it->second > 0.0) {
-        lam_prev[i] = it->second;
-        known.push_back(it->second);
-      }
-    }
-    double lam_med = 0.0;
-    if (!known.empty()) {
-      std::nth_element(known.begin(), known.begin() + static_cast<long>(known.size() / 2),
-                       known.end());
-      lam_med = known[known.size() / 2];
-    }
-    for (std::size_t i = 0; i < prev_pts_.size(); ++i) {
-      Eigen::Vector3d b;
-      if (!rig_->cam0.unproject(Eigen::Vector2d(prev_pts_[i].x, prev_pts_[i].y), b)) continue;
-      b.normalize();
-      Eigen::Vector2d uv;
-      if (rig_->cam0.project(R * b, uv) && rig_->cam0.inImage(uv, 1.0))
-        g_rot[i] = cv::Point2f(static_cast<float>(uv.x()), static_cast<float>(uv.y()));
-      const double lam = lam_prev[i] > 0.0 ? lam_prev[i] : lam_med;
-      const Eigen::Vector3d a = (R * b) + (lam * t);
-      if (rig_->cam0.project(a, uv) && rig_->cam0.inImage(uv, 1.0)) {
-        g_full[i] = cv::Point2f(static_cast<float>(uv.x()), static_cast<float>(uv.y()));
-      } else {
-        g_full[i] = g_rot[i];
-      }
-      if (lam_prev[i] > 0.0) pred_lambda_[prev_ids_[i]] = lam_prev[i] / a.norm();
-    }
-  }
-
   if (!prev_pyramid_.empty() && !prev_pts_.empty()) {
     std::vector<float> err;
     const cv::TermCriteria criteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 30, 0.01);
-    const bool use_pred = X().pred > 0 && rig_ && prior_;
-    curr_pts = X().pred == 1 ? g_rot : (X().pred >= 2 ? g_full : prev_pts_);
-    const double t_l0 = nowS();
-    g_match_ecc = static_cast<int>(envD("EXP_STEREO_ECC", 0));
-    if (X().temp > 0 && !prev_img_.empty()) {
-      status_temporal.assign(prev_pts_.size(), 0);
-      for (std::size_t i = 0; i < prev_pts_.size(); ++i) {
-        double sc = 0.0;
-        cv::Point2f q = curr_pts[i];
-        if (alignPatch(prev_img_, img_left, prev_pts_[i], q, lk_win, X().temp, X().temp_radius,
-                       sc) &&
-            sc >= X().temp_min) {
-          curr_pts[i] = q;
-          status_temporal[i] = 1;
-        }
-      }
-    } else {
-    cv::calcOpticalFlowPyrLK(prev_pyramid_, cur_pyramid_, prev_pts_, curr_pts, status_temporal, err,
-                               cv::Size(lk_win, lk_win), lk_levels, criteria,
-                               use_pred ? cv::OPTFLOW_USE_INITIAL_FLOW : 0);
-    }
-    if (X().temp == 0 && envD("EXP_LK_SCORE", 0.0) > 0.0 && !prev_img_.empty()) {
-      const double thr = envD("EXP_LK_SCORE", 0.0);
-      for (std::size_t i = 0; i < prev_pts_.size(); ++i) {
-        if (!status_temporal[i]) continue;
-        double sc = 0.0;
-        cv::Point2f q = curr_pts[i];
-        if (!alignPatch(prev_img_, img_left, prev_pts_[i], q, lk_win, 4, 0, sc) || sc < thr)
-          status_temporal[i] = 0;
-      }
-    }
-    const double t_l1 = nowS();
-    g_t[1] += t_l1 - t_l0;
-    for (std::size_t i = 0; i < curr_pts.size(); ++i) {
-      if (status_temporal[i] && (curr_pts[i].x < 1 || curr_pts[i].y < 1 ||
-                                 curr_pts[i].x > img_left.cols - 2 || curr_pts[i].y > img_left.rows - 2))
-        status_temporal[i] = 0;
-    }
-    if (X().fb > 0.0 || X().f_track != nullptr) {
-      std::vector<cv::Point2f> back = prev_pts_;
-      std::vector<uchar> st_b;
-      cv::calcOpticalFlowPyrLK(cur_pyramid_, prev_pyramid_, curr_pts, back, st_b, err,
-                               cv::Size(lk_win, lk_win), lk_levels, criteria,
-                               cv::OPTFLOW_USE_INITIAL_FLOW);
-      for (std::size_t i = 0; i < back.size(); ++i) {
-        if (!status_temporal[i]) continue;
-        const cv::Point2f d = back[i] - prev_pts_[i];
-        fb_err[i] = st_b[i] ? std::sqrt((d.x * d.x) + (d.y * d.y)) : 99.0f;
-        if (X().fb > 0.0 && fb_err[i] > X().fb) status_temporal[i] = 0;
-      }
-      g_t[2] += nowS() - t_l1;
-    }
+    // Pass the pre-built pyramid so OpenCV skips rebuilding it for prevImg.
+    // clang-format off
+    cv::calcOpticalFlowPyrLK(prev_pyramid_, img_left, prev_pts_, curr_pts, status_temporal, err,
+                             cv::Size(params_.lk_win_size, params_.lk_win_size),
+                             params_.lk_max_level, criteria);
+    // TODO:
+    // if not suffienct match increase win_size
+    // clang-format on
 
     auto n_lk_ok = std::ranges::count_if(status_temporal, [](auto s) { return s > 0; });
+    get_logger()->debug("[Tracker] temporal LK: {}/{} tracked", n_lk_ok, n_prev);
     status_lk = status_temporal;
 
-    const double t_o0 = nowS();
+    // Reject outliers via E matrix RANSAC
     if (curr_pts.size() >= 5) {
       if (rig_) {
-        if (X().gate == 0 || X().gate == 2 || !prior_)
-          rejectOutliersOnRays(prev_pts_, curr_pts, status_temporal);
-        if (X().gate >= 1) gateWithPrior(prev_pts_, curr_pts, lam_prev, status_temporal);
+        rejectOutliersOnRays(prev_pts_, curr_pts, status_temporal);
       } else {
         rejectOutliers(prev_pts_, curr_pts, status_temporal);
       }
-    }
-    g_t[3] += nowS() - t_o0;
-    if (X().f_track != nullptr) {
-      for (std::size_t i = 0; i < prev_pts_.size(); ++i) {
-        std::fprintf(X().f_track, "%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%d,%.4f,%.3f\n",
-                     frame_count_, prev_ids_[i], prev_pts_[i].x, prev_pts_[i].y, g_rot[i].x,
-                     g_rot[i].y, g_full[i].x, g_full[i].y, curr_pts[i].x, curr_pts[i].y,
-                     static_cast<int>(status_lk[i]), static_cast<int>(status_temporal[i]),
-                     lam_prev[i], fb_err[i]);
+
+      int n_after_ransac = 0;
+      if (get_logger()->should_log(spdlog::level::debug)) {
+        for (auto s : status_temporal)
+          n_after_ransac += static_cast<int>(s > 0);
+        get_logger()->debug("[Tracker] E-RANSAC: {}/{} inliers ({} rejected)", n_after_ransac,
+                            n_lk_ok, n_lk_ok - n_after_ransac);
       }
     }
-    (void)n_lk_ok;
   }
 
   // -----------------------------------------------------------------------
@@ -372,19 +85,12 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
   auto valid_count = std::ranges::count_if(status_temporal, [](auto s) { return s > 0; });
 
   std::vector<cv::Point2f> new_pts;
-  const double t_d0 = nowS();
-  if (X().grid > 0) {
-    std::vector<cv::Point2f> have;
-    for (std::size_t i = 0; i < status_temporal.size(); ++i)
-      if (status_temporal[i]) have.push_back(curr_pts[i]);
-    detectGrid(img_left, have, new_pts);
-  } else if (valid_count < params_.max_features / 2) {
+  if (valid_count < params_.max_features / 2) {
     detectNew(img_left, new_pts);
     get_logger()->debug("[Tracker] detect new: {} new features (tracked={} < threshold={})",
                         new_pts.size(), valid_count, params_.max_features / 2);
   }
 
-  g_t[4] += nowS() - t_d0;
   // ── Debug: save temporal flow image ──────────────────────────────────────
   if (!params_.debug_save_dir.empty()) {
     const int rel = frame_count_ - params_.debug_save_start_frame;
@@ -425,23 +131,16 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
   if (rig_) {
     // Fisheye mode: guided matching, left-only features kept
     std::vector<cv::Point2f> kept;
-    const double t_s0 = nowS();
     features = buildGuidedFeatures(img_left, img_right, left_pts_all, ids_all, kept);
-    g_t[5] += nowS() - t_s0;
-    if (X().f_frame != nullptr) {
-      std::fprintf(X().f_frame, "%d,%d,%d,%d,%d,%d,%d,0\n", frame_count_, n_prev,
-                   static_cast<int>(std::ranges::count_if(status_lk, [](auto q) { return q > 0; })),
-                   static_cast<int>(valid_count), static_cast<int>(new_pts.size()),
-                   static_cast<int>(features.size()), stats_.mono);
-    }
     for (const auto& f : features) {
       record(f.id, cv::Point2f(static_cast<float>(f.u_l), static_cast<float>(f.v_l)),
              cv::Point2f(static_cast<float>(f.u_l), static_cast<float>(f.v_l)),
              PointOutcome::kTracked);
     }
     stats_.output = static_cast<int>(features.size());
-    std::swap(prev_pyramid_, cur_pyramid_);
-    prev_img_ = img_left.clone();
+    cv::buildOpticalFlowPyramid(img_left, prev_pyramid_,
+                                cv::Size(params_.lk_win_size, params_.lk_win_size),
+                                params_.lk_max_level);
     prev_pts_ = kept;
     prev_ids_.clear();
     for (const auto& f : features)
@@ -816,84 +515,9 @@ std::vector<Feature> StereoTracker::buildGuidedFeatures(const cv::Mat& left, con
     if (ids[i] >= 0) {
       const auto it = inv_range_.find(ids[i]);
       if (it != inv_range_.end()) seeds[i] = it->second;
-      if (X().stereo_pred >= 1) {
-        const auto ip = pred_lambda_.find(ids[i]);
-        if (ip != pred_lambda_.end()) seeds[i] = ip->second;
-      }
     }
   }
-  std::vector<GuidedMatch> matches;
-  if (X().stereo_pred >= 2 || X().neigh > 0) {
-    // Pass 1: seeded features (direct LK from the predicted pixel if stereo_pred = 2)
-    GuidedMatchParams gp = params_.guided;
-    gp.direct = X().stereo_pred >= 2;
-    std::vector<Eigen::Vector2d> px1;
-    std::vector<double> s1;
-    std::vector<std::size_t> i1;
-    for (std::size_t i = 0; i < px.size(); ++i) {
-      if (seeds[i] > 0.0) {
-        px1.push_back(px[i]);
-        s1.push_back(seeds[i]);
-        i1.push_back(i);
-      }
-    }
-    matches.assign(px.size(), GuidedMatch{});
-    const auto m1 = matchLeftToRight(left, right, rig, px1, s1, P_S, gp);
-    for (std::size_t k = 0; k < i1.size(); ++k)
-      matches[i1[k]] = m1[k];
-    // Pass 2: the rest.  Seeded failures get the shipped seeded search; corners without a
-    // seed get the median inverse range of their 5 nearest matched neighbours (neigh = 1).
-    std::vector<Eigen::Vector2d> px2;
-    std::vector<double> s2;
-    std::vector<std::size_t> i2;
-    for (std::size_t i = 0; i < px.size(); ++i) {
-      if (matches[i].ok) continue;
-      double seed = seeds[i];
-      if (seed <= 0.0 && X().neigh > 0) {
-        std::vector<std::pair<double, double>> nb;
-        for (std::size_t k = 0; k < i1.size(); ++k) {
-          if (!m1[k].ok || m1[k].lambda <= 0.0) continue;
-          nb.emplace_back((px1[k] - px[i]).squaredNorm(), m1[k].lambda);
-        }
-        if (nb.size() >= 3) {
-          const std::size_t kk = std::min<std::size_t>(5, nb.size());
-          std::partial_sort(nb.begin(), nb.begin() + static_cast<long>(kk), nb.end());
-          std::vector<double> l;
-          for (std::size_t q = 0; q < kk; ++q)
-            l.push_back(nb[q].second);
-          std::ranges::sort(l);
-          seed = l[kk / 2];
-        }
-      }
-      if (seeds[i] <= 0.0 && ids[i] >= 0 && X().retry > 1 &&
-          (ids[i] + frame_count_) % X().retry != 0)
-        continue;
-      px2.push_back(px[i]);
-      s2.push_back(seed);
-      i2.push_back(i);
-    }
-    GuidedMatchParams gp2 = params_.guided;
-    if (X().neigh > 0) gp2.seed_window = X().neigh_win;
-    const auto m2 = matchLeftToRight(left, right, rig, px2, s2, P_S, gp2);
-    std::vector<Eigen::Vector2d> px3;
-    std::vector<double> s3;
-    std::vector<std::size_t> i3;
-    for (std::size_t k = 0; k < i2.size(); ++k) {
-      matches[i2[k]] = m2[k];
-      if (!m2[k].ok && s2[k] > 0.0 && seeds[i2[k]] <= 0.0) {  // neighbour seed failed: full scan
-        px3.push_back(px2[k]);
-        s3.push_back(-1.0);
-        i3.push_back(i2[k]);
-      }
-    }
-    if (!px3.empty()) {
-      const auto m3 = matchLeftToRight(left, right, rig, px3, s3, P_S, params_.guided);
-      for (std::size_t k = 0; k < i3.size(); ++k)
-        matches[i3[k]] = m3[k];
-    }
-  } else {
-    matches = matchLeftToRight(left, right, rig, px, seeds, P_S, params_.guided);
-  }
+  const auto matches = matchLeftToRight(left, right, rig, px, seeds, P_S, params_.guided);
   std::vector<Feature> out;
   std::unordered_map<int, double> next_range;
   constexpr double kDefaultRange = 3.0;  // m, triangulation seed of a left-only feature

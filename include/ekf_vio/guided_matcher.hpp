@@ -46,7 +46,6 @@ struct GuidedMatchParams {
   double min_gate_px = 1.0;
   double gate_sigmas = 3.0;
   double seed_window = 0.3;  // with a seed: search λ within ±30 % of it (and at least ±2 px)
-  bool direct = false;       // EXPERIMENT: seeded features go to LK from c(seed), no ZNCC scan
 };
 
 struct GuidedMatch {
@@ -67,12 +66,6 @@ std::vector<std::pair<double, Eigen::Vector2d>> sampleEpipolarCurve(const Stereo
 
 // Match every left pixel.  seeds[i] < 0: no seed.  P_S (6×6, [θ_S, p_S]) may be null (gate =
 // min_gate_px).  left and right are 8-bit grayscale.
-extern int g_match_ecc;  // EXPERIMENT: 1 = ECC instead of LK in the left-right refinement
-// EXPERIMENT patch aligners, translation only, single level.  p: in the start, out the result.
-// score: zero-mean NCC at the result.  mode 1 ECC, 2 NCC grid ±radius with parabola, 3 NCC then ECC
-bool alignPatch(const cv::Mat& ref, const cv::Mat& img, const cv::Point2f& p_ref, cv::Point2f& p,
-                int win, int mode, int radius, double& score);
-extern double g_match_t[4];  // EXPERIMENT timers [s]: seed scan, LK, gate, samples
 std::vector<GuidedMatch> matchLeftToRight(const cv::Mat& left, const cv::Mat& right,
                                           const StereoRig& rig,
                                           const std::vector<Eigen::Vector2d>& left_px,
