@@ -32,8 +32,10 @@ struct Log {
 
   Seq make() {
     return Seq({.time_offset = [this] { return td; },
-                .predict = [this](const ImuData& m,
-                                  double dt) { steps.push_back({.t = m.timestamp, .dt = dt, .gyro = m.gyro}); },
+                .predict =
+                    [this](const ImuData& m, double dt) {
+                      steps.push_back({.t = m.timestamp, .dt = dt, .gyro = m.gyro});
+                    },
                 .update = [this](int&& f, double te) { frames.emplace_back(f, te); }});
   }
   // Time integrated by the steps
