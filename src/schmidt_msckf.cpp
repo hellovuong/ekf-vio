@@ -228,8 +228,9 @@ void SchmidtMsckf::predict(const ImuData& imu, double dt) {
       // set the θ column from the true end points
       const ImuState x0 = truth_.imu(time_);
       ImuState x = x0;
-      const ImuPropagator::Transition tt =
-          truth_propagator_.propagate(x, imu, dt, ImuPropagator::LinPoint::of(x0));
+      // The bias, scale and intrinsics columns keep imu_lin_, as in the other modes: they are
+      // outside the yaw/position contract, and the propagator needs one point for the run.
+      const ImuPropagator::Transition tt = truth_propagator_.propagate(x, imu, dt, imu_lin_);
       tr.Phi = tt.Phi;
       tr.Gamma = tt.Gamma;
       ImuPropagator::applyFirstEstimates(tr.Phi, x0, truth_.imu(time_ + dt), dt, propagator_.g());
@@ -785,11 +786,13 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
   Eigen::VectorXd r(m);
   Eigen::Index row = 0;
   Eigen::Index last_row = 0;
-  // ΔH = Ĥ − H on the local columns (FEJ diagnostics only)
+  // ΔH = Ĥ − H on the local columns and on the feature (FEJ diagnostics only)
   Eigen::MatrixXd dH_loc;
+  Eigen::MatrixXd dH_f;
   std::optional<Eigen::Vector3d> p_true;
   if (fej_enabled_) {
     dH_loc.setZero(m, cd + (kCloneDim * k));
+    dH_f.setZero(m, 3);
     if (truth_.point) p_true = truth_.point(diag.feature_id);
   }
   for (Eigen::Index i = 0; i < k; ++i) {
@@ -816,6 +819,7 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
                          d)) {
         dH_loc.block(row, cd + (kCloneDim * i), n_i, kCloneDim) = d.dH_pose;
         if (cd > 0) dH_loc.block(row, 0, n_i, cd) = d.dH_calib;
+        dH_f.middleRows(row, n_i) = d.dH_f;
         if (d.has_eps) {
           res.fej.eps_sq += d.eps.squaredNorm();
           res.fej.eps_rows += static_cast<int>(n_i);
@@ -828,6 +832,17 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
   }
   diag.residual = r.segment<2>(last_row);  // newest observation, before the projection
   if (obs.back().stereo) diag.residual_right = r.segment<2>(last_row + 2);
+
+  // The unmodelled part of the projected rows is Q₂ᵀ(ΔH_x x̃ + ΔH_f p̃).  The track's point is
+  // not in the state: it is triangulated, so to first order p̃ = −A (H_x x̃ + n) with
+  // A = (H_fᵀ H_f)⁻¹ H_fᵀ.  Hence Q₂ᵀ(G x̃ + B n) with G = ΔH_x − ΔH_f A H_x, B = −ΔH_f A.
+  Eigen::MatrixXd fej_G;
+  Eigen::MatrixXd fej_B;
+  if (fej_enabled_) {
+    const Eigen::HouseholderQR<Eigen::MatrixXd> qr_f(H_f);
+    fej_G = dH_loc - (dH_f * qr_f.solve(H_loc));
+    fej_B = -dH_f * qr_f.solve(Eigen::MatrixXd::Identity(m, m));
+  }
 
   const msckf::FeatureSplit top = msckf::splitFeature(H_loc, H_f, r);
 
@@ -865,10 +880,13 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
   stats_.nis_sum += gamma;
   stats_.nis_dof += dof;
   if (fej_enabled_) {
-    // The rows the update uses are Q₂ᵀ H: project ΔH the same way (H_f is still the one used)
+    // The rows the update uses are Q₂ᵀ H: project G and B the same way (H_f is still the one
+    // used).  tr(Q₂ᵀ G P Gᵀ Q₂) + σ² ‖Q₂ᵀ B‖²_F is the variance of the unmodelled part.
     Eigen::VectorXd unused = Eigen::VectorXd::Zero(m);
-    msckf::nullspaceProject(dH_loc, H_f, unused);
-    res.fej.dhpdh = (dH_loc * P_loc * dH_loc.transpose()).trace();
+    msckf::nullspaceProject(fej_G, H_f, unused);
+    unused.setZero(m);
+    msckf::nullspaceProject(fej_B, H_f, unused);
+    res.fej.dhpdh = (fej_G * P_loc * fej_G.transpose()).trace() + (sig2 * fej_B.squaredNorm());
     res.fej.s = S.trace();
   }
 

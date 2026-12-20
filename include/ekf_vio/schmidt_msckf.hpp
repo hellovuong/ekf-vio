@@ -335,8 +335,10 @@ class SchmidtMsckf {
     double jump_p = 0.0;                 // ‖δp‖ of the IMU correction of this update [m]
     double jump_theta = 0.0;             // ‖δθ‖ [rad]
     std::vector<double> promotion_gaps;  // ‖p_new − p̄_f‖ per promoted landmark [m]
-    double track_dhpdh = 0.0;            // Σ tr(ΔH P ΔHᵀ) over accepted track rows [px²]
-    double track_s = 0.0;                // Σ tr(S) over the same rows [px²]
+    // Σ variance of the unmodelled part ΔH_x x̃ + ΔH_f p̃ of the accepted track rows, p̃ the
+    // triangulation error (docs/ekf_vio_math.md §10.7) [px²]
+    double track_dhpdh = 0.0;
+    double track_s = 0.0;  // Σ tr(S) over the same rows [px²]
     double landmark_dhpdh = 0.0;
     double landmark_s = 0.0;
     int track_rows = 0;

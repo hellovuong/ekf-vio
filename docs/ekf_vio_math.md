@@ -917,16 +917,31 @@ the error of the current estimate. Two measures of its size are logged per updat
 `fej.csv` and `fej_clones.csv`):
 
 ```
-ρ = tr(ΔH P ΔHᵀ) / tr(S)          split into track rows (after projection) and landmark rows
+ρ = var(unmodelled part) / tr(S)   split into track rows (after projection) and landmark rows
 ε = ΔH x̃                          simulator only, where x̃ is known: RMS and mean per clone, in px
 ```
 
+For a landmark the point is in the state, and the unmodelled part is `ΔH x̃` over the calibration,
+pose and point columns, with variance `tr(ΔH P ΔHᵀ)`. The point of a track is not in the state: it is
+triangulated, so to first order `p̃ = −A(H_x x̃ + n)`, `A = (H_fᵀ H_f)⁻¹ H_fᵀ`, and the projected
+rows carry
+
+```
+Q₂ᵀ(ΔH_x x̃ + ΔH_f p̃) = Q₂ᵀ(G x̃ + B n),     G = ΔH_x − ΔH_f A H_x,   B = −ΔH_f A
+var = tr(Q₂ᵀ G P Gᵀ Q₂) + σ² ‖Q₂ᵀ B‖²_F
+```
+
+The `ΔH_f` term matters: `H_x x̃` is several pixels (f σ_θ ≈ 4.6 px), and moving the point by it
+changes `H_f` by the same relative gap as the pose term. Leaving it out understates ρ by a factor
+of 5 in the simulator and 6 on EuRoC V1_01.
+
 Also logged: the gap of each clone by age (position, angle), the jump of the IMU state in the
-update, the promotion gap `p_fej − p_new` and `‖ΔH_θ‖` per landmark update. ρ does not depend on
-the basis of the left nullspace, since `tr(Q₂ᵀ ΔH P ΔHᵀ Q₂)` is the trace of a projection of the
-same matrix. Two switches, for diagnostics only, break the contract on purpose:
+update, the promotion gap `Landmark::point.first − p_new` and `‖ΔH_θ‖` per landmark update. ρ
+does not depend on the basis of the left nullspace, since `tr(Q₂ᵀ G P Gᵀ Q₂)` is the trace of a
+projection of the same matrix. Two switches, for diagnostics only, break the contract on purpose:
 `setDiagnosticJacobians(kLatest)` evaluates every Jacobian at the current estimate, and
-`kTruth` (simulator) evaluates them at the true state. `FejCostTest` checks that the diagnostics
+`kTruth` (simulator) evaluates them at the true state. In both, the bias, scale and intrinsics
+columns of Φ keep the one linearisation point of the run (above). `FejCostTest` checks that the diagnostics
 leave the estimate unchanged, that ρ and ε are zero without a gap, and that both switches violate
 `H N = 0` by more than 10⁻⁶.
 
@@ -936,14 +951,18 @@ Jacobians change the magistrale 2 yaw error by more than 5°. None of these hold
 
 | | threshold | simulator, 50 × 300 s | TUM-VI |
 |---|---|---|---|
-| median ρ, track rows | 0.05 | 1.5·10⁻⁶ (p95 1.2·10⁻⁵) | rooms 1–3: 1·10⁻⁶ to 8·10⁻⁶; magistrale 2: 3.2·10⁻⁵ |
+| median ρ, track rows | 0.05 | 7.0·10⁻⁶ (p95 9.4·10⁻⁵, max 3·10⁻³) | pose term only: rooms 1–3 1·10⁻⁶ to 8·10⁻⁶, magistrale 2 3.2·10⁻⁵ (×5–6 for the full ρ, see below) |
 | median ρ, landmark rows | 0.05 | 1.6·10⁻⁷ (p95 2.3·10⁻⁵) | |
 | mean ε per clone | 0.05 px | median 0.0015 px, p99 0.021 px; 0.06 % of clones above | |
-| RMSE, true-state / first | 1.10 | position 1.006 (95 % CI 0.96–1.05), orientation 1.08 (1.01–1.16) | |
+| RMSE, true-state / first | 1.10 | position 1.01 (95 % CI 0.98–1.05), orientation 1.08 (1.00–1.16) | |
 | yaw change, latest vs first | 5° | | magistrale 2: 0.06° |
 
-The ratios are paired per run, so a ratio above 1 means the filter with true-state Jacobians is
-*worse*. That can happen: it is first order too, and its Jacobians do not match the current
+The ratios are geometric means over the 50 runs of the ratio of the time-RMS errors, paired per
+run, with a bootstrap interval; a ratio above 1 means the filter with true-state Jacobians is
+*worse*. The TUM-VI ρ was measured on the Mac before the `ΔH_f` term was added, so it holds the pose
+term only. The full ρ is 5 times that in the simulator (7.0·10⁻⁶ against 1.5·10⁻⁶) and 6 times on
+EuRoC V1_01 (median 3.4·10⁻⁶ against 5.5·10⁻⁷, p95 6.9·10⁻⁵); the same factor puts magistrale 2 near
+2·10⁻⁴, 250 times below the threshold. That can happen: it is first order too, and its Jacobians do not match the current
 estimate around which the update is linearised.
 
 The reason is the size of the gap. The plan assumed about 0.5° between the first and the current
@@ -956,7 +975,7 @@ room 3 it grows to 6 mrad for clones older than 5 s. With focal length f, angula
 ρ ≈ (f δ σ_θ / σ)² ≈ (458 · 6·10⁻⁴ · 0.01 / 1)² ≈ 7.5·10⁻⁶,      ε ≈ f δ θ̃ ≈ 0.003 px
 ```
 
-in line with the measured values. The update jump is 1.4 mm / 0.15 mrad (median), and the promotion
+in line with the measured median 7.0·10⁻⁶ (pose and point terms together). The update jump is 1.4 mm / 0.15 mrad (median), and the promotion
 gap 0.6 mm (p95 8.7 mm).
 
 With the latest-estimate Jacobians, mean NEES over the last 100 s of the simulator runs rises from

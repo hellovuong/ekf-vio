@@ -3,14 +3,15 @@
 ## Unreleased: cost of first estimates (FEJ++ phase 2, diagnostics only)
 
 - **FEJ cost diagnostics.** `SchmidtMsckf::setFejDiagnostics(true)` logs per update the clone gaps
-  by age, the update jump, the promotion gap, `ρ = tr(ΔH P ΔHᵀ)/tr(S)` for track and landmark rows,
+  by age, the update jump, the promotion gap, `ρ` (variance of the residual part due to the first
+  estimates over `tr(S)`, for track rows with the triangulated point's term and for landmark rows),
   `‖ΔH_θ‖` per landmark update and, given a simulator truth, `ε = ΔH x̃`. `euroc_main --log-dir`
   writes `fej.csv` and `fej_clones.csv`; `sim_nees` takes a `fej.csv` path.
 - **Diagnostic Jacobian switches.** `setDiagnosticJacobians(kLatest | kTruth)` (also
   `EKF_VIO_DIAG_JACOBIANS=latest` for `euroc_main`, and the `first|latest|truth` argument of `sim_nees`).
   They break the contract on purpose and are not for use. With the defaults nothing changes: EuRoC
   V1_01 output is byte-identical.
-- **Result** (`docs/ekf_vio_math.md` §10.7): median ρ ≈ 10⁻⁶, per-clone ε median 0.0015 px, simulator
+- **Result** (`docs/ekf_vio_math.md` §10.7): median ρ ≈ 10⁻⁵, per-clone ε median 0.0015 px, simulator
   RMSE equal to the true-state filter, magistrale 2 yaw 0.06° apart from the latest-estimate filter.
   No threshold of the plan is met.
 
