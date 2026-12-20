@@ -32,11 +32,11 @@
 
 #include <algorithm>
 #include <array>
-#include <sstream>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <sstream>
 #include <string>
 
 #ifdef EKF_VIO_WITH_RERUN
@@ -229,8 +229,8 @@ int main(int argc, char** argv) {
 
   // ── Initialise VIO subsystems ────────────────────────────────────────────
   const auto est_params = toEstimatorParams(cfg.imu, cfg.estimator, cfg.calibration);
-  SchmidtMsckf estimator = fisheye ? SchmidtMsckf(*fisheye_rig, est_params)
-                                   : SchmidtMsckf(cam, est_params);
+  SchmidtMsckf estimator =
+      fisheye ? SchmidtMsckf(*fisheye_rig, est_params) : SchmidtMsckf(cam, est_params);
 
   auto tracker_params = toTrackerParams(cfg.tracker);
   if (debug_mode) {
@@ -241,7 +241,7 @@ int main(int argc, char** argv) {
   }
   StereoTracker tracker(cam, tracker_params);
 
-  long tracked_frames = 0;    // front-end summary: features per frame and stereo share
+  long tracked_frames = 0;  // front-end summary: features per frame and stereo share
   long tracked_features = 0;
   long stereo_features = 0;
   bool initialized = false;
@@ -307,8 +307,8 @@ int main(int argc, char** argv) {
     const auto& p = s.T_wb.translation();
     const auto& q = s.T_wb.unit_quaternion();
     state_log << std::fixed << std::setprecision(9) << t << std::setprecision(6) << "," << p.x()
-              << "," << p.y() << "," << p.z() << "," << q.w() << "," << q.x() << "," << q.y()
-              << "," << q.z() << std::scientific << std::setprecision(6);
+              << "," << p.y() << "," << p.z() << "," << q.w() << "," << q.x() << "," << q.y() << ","
+              << q.z() << std::scientific << std::setprecision(6);
     for (const auto* vec : {&s.v, &s.b_g, &s.b_a, &s.s_g}) {
       for (int k = 0; k < 3; ++k)
         state_log << "," << (*vec)(k);
@@ -341,8 +341,8 @@ int main(int argc, char** argv) {
       track_log << std::setprecision(4) << t << "," << d.feature_id << "," << d.observations << ","
                 << static_cast<int>(d.outcome) << "," << static_cast<int>(d.rms_rejected) << ","
                 << std::setprecision(2) << d.pixel.x() << "," << d.pixel.y() << ","
-                << std::setprecision(3) << d.depth << "," << d.rms << "," << d.gamma << ","
-                << d.dof << "," << static_cast<int>(d.promoted) << "," << d.residual.x() << ","
+                << std::setprecision(3) << d.depth << "," << d.rms << "," << d.gamma << "," << d.dof
+                << "," << static_cast<int>(d.promoted) << "," << d.residual.x() << ","
                 << d.residual.y() << "," << d.residual_right.x() << "," << d.residual_right.y()
                 << "\n";
     }
@@ -514,9 +514,8 @@ int main(int argc, char** argv) {
           frame.right = stereo.right;
           // The matcher uses the current rig estimate and its left-right covariance
           if (estimator.calibrationDim() > 0) {
-            const Eigen::Matrix<double, 6, 6> P_S =
-                estimator.calibrationCovariance().block<6, 6>(msckf::kCalibThetaS,
-                                                              msckf::kCalibThetaS);
+            const Eigen::Matrix<double, 6, 6> P_S = estimator.calibrationCovariance().block<6, 6>(
+                msckf::kCalibThetaS, msckf::kCalibThetaS);
             tracker.setRig(estimator.rig(), &P_S);
           } else {
             tracker.setRig(estimator.rig(), nullptr);

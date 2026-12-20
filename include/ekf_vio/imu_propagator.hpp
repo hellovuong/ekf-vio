@@ -48,8 +48,8 @@ class ImuPropagator {
   };
 
   struct Transition {
-    ImuMat Phi;  // error-state transition over the step
-    ImuMat Q_d;  // discrete process noise accumulated over the step
+    ImuMat Phi;                         // error-state transition over the step
+    ImuMat Q_d;                         // discrete process noise accumulated over the step
     ImuGamma Gamma = ImuGamma::Zero();  // columns of the IMU intrinsics (m_g, d_a)
   };
 
@@ -87,16 +87,17 @@ class ImuPropagator {
   // readings omega_c = (I + D_g)(ω_meas − b_g) and a_c = (I + D_a)(a_meas − b_a).
   // omega_lin = ω_meas − b_lin and s_lin are used in the gyro bias and scale columns;
   // m_g and d_a (default zero) are the off-diagonal gyro and the accelerometer entries.
-  static ImuMat computeF(const Eigen::Vector3d& omega_c, const Eigen::Vector3d& a_c,
-                         const Eigen::Matrix3d& R, const Eigen::Vector3d& omega_lin,
-                         const Eigen::Vector3d& s_lin,
-                         const Eigen::Matrix<double, 6, 1>& m_g = Eigen::Matrix<double, 6, 1>::Zero(),
-                         const Eigen::Matrix<double, 6, 1>& d_a = Eigen::Matrix<double, 6, 1>::Zero());
+  static ImuMat computeF(
+      const Eigen::Vector3d& omega_c, const Eigen::Vector3d& a_c, const Eigen::Matrix3d& R,
+      const Eigen::Vector3d& omega_lin, const Eigen::Vector3d& s_lin,
+      const Eigen::Matrix<double, 6, 1>& m_g = Eigen::Matrix<double, 6, 1>::Zero(),
+      const Eigen::Matrix<double, 6, 1>& d_a = Eigen::Matrix<double, 6, 1>::Zero());
   // Input matrix of the intrinsics: rows θ get O(u_g), rows v get R L(u_a).
   static ImuGamma computeB(const Eigen::Matrix3d& R, const Eigen::Vector3d& u_g,
                            const Eigen::Vector3d& u_a);
   // D_g and D_a from their parameters
-  static Eigen::Matrix3d gyroMatrix(const Eigen::Vector3d& s_g, const Eigen::Matrix<double, 6, 1>& m_g);
+  static Eigen::Matrix3d gyroMatrix(const Eigen::Vector3d& s_g,
+                                    const Eigen::Matrix<double, 6, 1>& m_g);
   static Eigen::Matrix3d accelMatrix(const Eigen::Matrix<double, 6, 1>& d_a);
   // O(u): ∂(offdiag(m) u)/∂m, L(u): ∂(lower(d) u)/∂d
   static Eigen::Matrix<double, 3, 6> offDiagJacobian(const Eigen::Vector3d& u);

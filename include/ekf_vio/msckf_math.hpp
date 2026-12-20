@@ -162,7 +162,9 @@ constexpr int kCalibXi0 = 13;
 constexpr int kCalibXi1 = 21;
 
 // Rows of an observation: 4 for stereo, 2 for left only.
-inline int observationRows(bool stereo) { return stereo ? 4 : 2; }
+inline int observationRows(bool stereo) {
+  return stereo ? 4 : 2;
+}
 
 // Predicted measurement of a world point from body pose T_wb; false if a camera cannot project.
 bool projectRig(const StereoRig& rig, const Sophus::SE3d& T_wb, const Eigen::Vector3d& p_f,
@@ -171,9 +173,9 @@ bool projectRig(const StereoRig& rig, const Sophus::SE3d& T_wb, const Eigen::Vec
 // Linearise one observation (see above).  r, H_pose (rows×6), H_f (rows×3) and, if not null,
 // H_calib (rows × kCalibDim) are resized to rows = observationRows(stereo).
 bool linearizeRig(const StereoRig& rig, const Sophus::SE3d& T_wb, const Eigen::Vector3d& p_f,
-                  const Sophus::SE3d& T_fej, const Eigen::Vector3d& p_fej,
-                  const Eigen::Vector4d& z, bool stereo, Eigen::VectorXd& r,
-                  Eigen::MatrixXd& H_pose, Eigen::MatrixXd& H_f, Eigen::MatrixXd* H_calib);
+                  const Sophus::SE3d& T_fej, const Eigen::Vector3d& p_fej, const Eigen::Vector4d& z,
+                  bool stereo, Eigen::VectorXd& r, Eigen::MatrixXd& H_pose, Eigen::MatrixXd& H_f,
+                  Eigen::MatrixXd* H_calib);
 
 struct RigObservation {
   Sophus::SE3d T_wb;  // pose of the clone that observed the feature

@@ -279,9 +279,9 @@ TEST(ImuPropagatorTest, IntrinsicsTransitionMatchesFiniteDifference) {
       xp.d_a(j - 6) += eps;
       xm.d_a(j - 6) -= eps;
     }
-    G_fd.col(j) = (boxminus(run(xp, nullptr, nullptr), x_nom) -
-                   boxminus(run(xm, nullptr, nullptr), x_nom)) /
-                  (2.0 * eps);
+    G_fd.col(j) =
+        (boxminus(run(xp, nullptr, nullptr), x_nom) - boxminus(run(xm, nullptr, nullptr), x_nom)) /
+        (2.0 * eps);
   }
   const double err_phi = (Phi - Phi_fd).cwiseAbs().maxCoeff();
   const double err_gamma = (G - G_fd).cwiseAbs().maxCoeff();

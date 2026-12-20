@@ -12,8 +12,8 @@
 #include <cstdint>
 #include <map>
 #include <optional>
-#include <unordered_map>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace ekf_vio {
@@ -175,7 +175,7 @@ class StereoTracker {
   std::optional<StereoRig> rig_;
   std::optional<Eigen::Matrix<double, 6, 6>> P_S_;
   std::unordered_map<int, double> inv_range_;  // feature id → inverse range of its last match
-  cv::Mat circle_mask_;                         // pixels within max_detect_theta
+  cv::Mat circle_mask_;                        // pixels within max_detect_theta
   void rejectOutliersOnRays(const std::vector<cv::Point2f>& prev,
                             const std::vector<cv::Point2f>& curr, std::vector<uchar>& status) const;
   std::vector<Feature> buildGuidedFeatures(const cv::Mat& left, const cv::Mat& right,

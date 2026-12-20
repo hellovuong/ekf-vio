@@ -41,13 +41,13 @@ struct CameraConfig {
 };
 
 struct ImuConfig {
-  double noise_gyro;       // rad/s/√Hz
-  double noise_accel;      // m/s²/√Hz
-  double gyro_walk;        // rad/s²/√Hz
-  double accel_walk;       // m/s³/√Hz
-  double gyro_scale_walk;  // 1/s/√Hz
+  double noise_gyro;         // rad/s/√Hz
+  double noise_accel;        // m/s²/√Hz
+  double gyro_walk;          // rad/s²/√Hz
+  double accel_walk;         // m/s³/√Hz
+  double gyro_scale_walk;    // 1/s/√Hz
   double gravity = GRAVITY;  // m/s², optional imu.gravity
-  double frequency;        // Hz
+  double frequency;          // Hz
 };
 
 struct EstimatorConfig {
@@ -86,7 +86,8 @@ struct InitialCovarianceConfig {
 };
 
 struct Config {
-  SchmidtMsckf::CalibrationParams calibration;  // optional block `calibration:`; all fixed if absent
+  SchmidtMsckf::CalibrationParams
+      calibration;  // optional block `calibration:`; all fixed if absent
   CameraConfig camera;
   ImuConfig imu;
   EstimatorConfig estimator;
@@ -128,8 +129,8 @@ inline SchmidtMsckf::CalibMode parseCalibMode(const YAML::Node& n, const std::st
   if (v == "fixed") return SchmidtMsckf::CalibMode::kFixed;
   if (v == "consider") return SchmidtMsckf::CalibMode::kConsider;
   if (v == "estimate") return SchmidtMsckf::CalibMode::kEstimate;
-  throw std::invalid_argument("calibration." + key + ": expected fixed, consider or estimate, got " +
-                              v);
+  throw std::invalid_argument("calibration." + key +
+                              ": expected fixed, consider or estimate, got " + v);
 }
 
 inline SchmidtMsckf::CalibrationParams loadCalibration(const YAML::Node& n) {

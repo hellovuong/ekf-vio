@@ -277,9 +277,9 @@ bool projectRig(const StereoRig& rig, const Sophus::SE3d& T_wb, const Eigen::Vec
 }
 
 bool linearizeRig(const StereoRig& rig, const Sophus::SE3d& T_wb, const Eigen::Vector3d& p_f,
-                  const Sophus::SE3d& T_fej, const Eigen::Vector3d& p_fej,
-                  const Eigen::Vector4d& z, bool stereo, Eigen::VectorXd& r,
-                  Eigen::MatrixXd& H_pose, Eigen::MatrixXd& H_f, Eigen::MatrixXd* H_calib) {
+                  const Sophus::SE3d& T_fej, const Eigen::Vector3d& p_fej, const Eigen::Vector4d& z,
+                  bool stereo, Eigen::VectorXd& r, Eigen::MatrixXd& H_pose, Eigen::MatrixXd& H_f,
+                  Eigen::MatrixXd* H_calib) {
   const int rows = observationRows(stereo);
   const Eigen::Matrix3d R_CI = rig.T_c0_i.rotationMatrix();
   const Eigen::Matrix3d R_S = rig.T_c1_c0.rotationMatrix();

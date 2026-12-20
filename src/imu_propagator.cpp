@@ -34,13 +34,13 @@ struct StageIn {
 };
 
 Deriv evalDeriv(const StageIn& in, const PVQ& pvq, const ImuState& x, const Eigen::Vector3d& s_lin,
-                const Eigen::Vector3d& g, const ImuMat& Phi, const ImuMat& Q,
-                const ImuGamma& Gamma, const ImuMat& gqgt) {
+                const Eigen::Vector3d& g, const ImuMat& Phi, const ImuMat& Q, const ImuGamma& Gamma,
+                const ImuMat& gqgt) {
   Deriv d;
   d.dp = pvq.v;
   d.dv = pvq.R.matrix() * in.a_c + g;
-  const ImuMat F = ImuPropagator::computeF(in.omega_c, in.a_c, pvq.R.matrix(), in.omega_lin,
-                                           s_lin, x.m_g, x.d_a);
+  const ImuMat F = ImuPropagator::computeF(in.omega_c, in.a_c, pvq.R.matrix(), in.omega_lin, s_lin,
+                                           x.m_g, x.d_a);
   d.dPhi = F * Phi;
   d.dQ = F * Q + Q * F.transpose() + gqgt;
   d.dGamma = F * Gamma + ImuPropagator::computeB(pvq.R.matrix(), in.u_g, in.u_a);
@@ -215,8 +215,8 @@ Eigen::Matrix3d ImuPropagator::gyroMatrix(const Eigen::Vector3d& s_g,
 
 Eigen::Matrix3d ImuPropagator::accelMatrix(const Eigen::Matrix<double, 6, 1>& d_a) {
   Eigen::Matrix3d D;
-  D << d_a(0), 0.0, 0.0,      //
-      d_a(1), d_a(2), 0.0,    //
+  D << d_a(0), 0.0, 0.0,    //
+      d_a(1), d_a(2), 0.0,  //
       d_a(3), d_a(4), d_a(5);
   return D;
 }

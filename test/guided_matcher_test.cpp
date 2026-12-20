@@ -23,8 +23,7 @@ using ekf_vio::StereoRig;
 StereoRig tumviRig() {
   CameraModel::Intrinsics x0;
   x0 << 190.97847715128717, 190.9733070521226, 254.93170605935475, 256.8974428996504,
-      0.0034823894022493434, 0.0007150348452162257, -0.0020532361418706202,
-      0.00020293673591811182;
+      0.0034823894022493434, 0.0007150348452162257, -0.0020532361418706202, 0.00020293673591811182;
   CameraModel::Intrinsics x1;
   x1 << 190.44236969414825, 190.4344384721956, 252.59949716835982, 254.91723064636983,
       0.0034003170790442797, 0.001766278153469831, -0.00266312569781606, 0.0003299517423931039;
@@ -32,13 +31,13 @@ StereoRig tumviRig() {
   rig.cam0 = CameraModel(CameraModel::Type::kEquidistant, x0, 512, 512);
   rig.cam1 = CameraModel(CameraModel::Type::kEquidistant, x1, 512, 512);
   Eigen::Matrix3d R;
-  R << 0.9999994457734953, -0.0008233639921576076, -0.0006561436136444361,
-      0.0007916877528168117, 0.9988994619156757, -0.04689603624058988, 0.0006940340102242531,
-      0.04689549078870055, 0.9988995601463054;
+  R << 0.9999994457734953, -0.0008233639921576076, -0.0006561436136444361, 0.0007916877528168117,
+      0.9988994619156757, -0.04689603624058988, 0.0006940340102242531, 0.04689549078870055,
+      0.9988995601463054;
   Eigen::Quaterniond q(R);
   q.normalize();
-  rig.T_c1_c0 = Sophus::SE3d(q, Eigen::Vector3d(-0.10106110275180535, -0.0019764575873431013,
-                                                 -0.0011756424802046581));
+  rig.T_c1_c0 = Sophus::SE3d(
+      q, Eigen::Vector3d(-0.10106110275180535, -0.0019764575873431013, -0.0011756424802046581));
   return rig;
 }
 
@@ -151,8 +150,8 @@ TEST(GuidedMatcherTest, MatchesTexturedPlaneThroughFisheyeModels) {
   ASSERT_GT(left_px.size(), 150U);
   const Eigen::Matrix<double, 6, 6> P_S = Eigen::Matrix<double, 6, 6>::Identity() * 1e-8;
   for (const bool seeded : {false, true}) {
-    const auto matches = ekf_vio::matchLeftToRight(
-        scene.left, scene.right, rig, left_px, seeded ? seeds : std::vector<double>{}, &P_S);
+    const auto matches = ekf_vio::matchLeftToRight(scene.left, scene.right, rig, left_px,
+                                                   seeded ? seeds : std::vector<double>{}, &P_S);
     double sum2 = 0.0;
     int ok = 0;
     for (std::size_t i = 0; i < matches.size(); ++i) {

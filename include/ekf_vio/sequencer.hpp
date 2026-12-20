@@ -34,7 +34,7 @@ template <typename Frame>
 class Sequencer {
  public:
   struct Callbacks {
-    std::function<double()> time_offset;                   // current t̂_d [s]
+    std::function<double()> time_offset;                  // current t̂_d [s]
     std::function<void(const ImuData&, double)> predict;  // reading at the step end, dt
     // Called at the exposure time, after propagating to it
     std::function<void(Frame&&, double exposure_time)> update;

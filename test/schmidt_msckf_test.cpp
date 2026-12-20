@@ -804,8 +804,8 @@ TEST(SchmidtMsckfTest, RmsGateRejectsTracksThatTheChi2GatePasses) {
     filter.update(features);
     int rms_rejected = 0;
     for (const auto& d : filter.lastDiagnostics()) {
-      const bool passed_chi2 = d.outcome == ekf_vio::SchmidtMsckf::TrackOutcome::kAccepted ||
-                               d.rms_rejected;
+      const bool passed_chi2 =
+          d.outcome == ekf_vio::SchmidtMsckf::TrackOutcome::kAccepted || d.rms_rejected;
       if (!passed_chi2) continue;
       rms_rejected += static_cast<int>(d.rms_rejected);
       if (d.rms_rejected) {

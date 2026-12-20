@@ -47,8 +47,8 @@ struct CalibRun {
   StereoRig truth;
   double td;
 
-  CalibRun(const sim::SimConfig& cfg, const StereoRig& nominal, StereoRig truth_rig,
-           double td_true, const SchmidtMsckf::Params& params, unsigned seed)
+  CalibRun(const sim::SimConfig& cfg, const StereoRig& nominal, StereoRig truth_rig, double td_true,
+           const SchmidtMsckf::Params& params, unsigned seed)
       : simu(cfg, sim::defaultCamera(), seed),
         filter(nominal, params),
         truth(std::move(truth_rig)),
@@ -79,8 +79,7 @@ struct CalibRun {
     Eigen::VectorXd e(msckf::kCalibDim);
     e.segment<3>(msckf::kCalibThetaCI) = (truth.T_c0_i.so3().inverse() * est.T_c0_i.so3()).log();
     e.segment<3>(msckf::kCalibPCI) = est.T_c0_i.translation() - truth.T_c0_i.translation();
-    e.segment<3>(msckf::kCalibThetaS) =
-        (truth.T_c1_c0.so3().inverse() * est.T_c1_c0.so3()).log();
+    e.segment<3>(msckf::kCalibThetaS) = (truth.T_c1_c0.so3().inverse() * est.T_c1_c0.so3()).log();
     e.segment<3>(msckf::kCalibPS) = est.T_c1_c0.translation() - truth.T_c1_c0.translation();
     e(msckf::kCalibTd) = filter.timeOffset() - td;
     e.segment<8>(msckf::kCalibXi0) = est.cam0.intrinsics() - truth.cam0.intrinsics();
@@ -160,10 +159,14 @@ TEST(CalibrationTest, RecoversInjectedCalibrationErrors) {
 
   // The injected quantities
   const std::vector<std::pair<int, const char*>> checked = {
-      {msckf::kCalibPCI + 2, "p_CI z"},       {msckf::kCalibThetaCI + 0, "theta_CI x"},
-      {msckf::kCalibThetaCI + 1, "theta_CI y"}, {msckf::kCalibThetaCI + 2, "theta_CI z"},
-      {msckf::kCalibTd, "t_d"},                 {msckf::kCalibXi0 + 0, "fx0"},
-      {msckf::kCalibXi0 + 1, "fy0"},            {msckf::kCalibThetaS + 0, "theta_S x"}};
+      {msckf::kCalibPCI + 2, "p_CI z"},
+      {msckf::kCalibThetaCI + 0, "theta_CI x"},
+      {msckf::kCalibThetaCI + 1, "theta_CI y"},
+      {msckf::kCalibThetaCI + 2, "theta_CI z"},
+      {msckf::kCalibTd, "t_d"},
+      {msckf::kCalibXi0 + 0, "fx0"},
+      {msckf::kCalibXi0 + 1, "fy0"},
+      {msckf::kCalibThetaS + 0, "theta_S x"}};
   for (const auto& [i, name] : checked) {
     RecordProperty(std::string(name) + "_err0", std::to_string(e0(i)));
     RecordProperty(std::string(name) + "_err", std::to_string(e(i)));

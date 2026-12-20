@@ -72,15 +72,15 @@ class SchmidtMsckf {
     // Their 12 states sit between the IMU block and the camera calibration block.
     CalibMode imu_intrinsics = CalibMode::kFixed;
     // Prior standard deviations
-    double sigma_theta_ci = 5e-3;  // rad
-    double sigma_p_ci = 3e-3;      // m
-    double sigma_theta_s = 2e-3;   // rad
-    double sigma_p_s = 5e-4;       // m
+    double sigma_theta_ci = 5e-3;     // rad
+    double sigma_p_ci = 3e-3;         // m
+    double sigma_theta_s = 2e-3;      // rad
+    double sigma_p_s = 5e-4;          // m
     double sigma_time_offset = 2e-3;  // s
     double sigma_focal_rel = 3e-3;    // relative to f
     double sigma_center = 1.0;        // px
     double sigma_distortion = 2e-3;
-    double initial_time_offset = 0.0;  // t_d at the start [s]
+    double initial_time_offset = 0.0;    // t_d at the start [s]
     double sigma_gyro_misalign = 3e-3;   // off-diagonal entries of D_g
     double sigma_accel_scale = 5e-3;     // diagonal of D_a
     double sigma_accel_misalign = 3e-3;  // off-diagonal entries of D_a
@@ -195,9 +195,9 @@ class SchmidtMsckf {
     int tracks_triangulated = 0;
     int tracks_accepted = 0;      // passed the χ² gate and the RMS gate
     int tracks_rms_rejected = 0;  // passed the χ² gate, failed the RMS gate
-    int rows = 0;             // residual rows before compression
-    double nis_sum = 0.0;     // Σ γ over accepted tracks (normalised innovation²)
-    int nis_dof = 0;          // Σ dof over accepted tracks; nis_sum/nis_dof ≈ 1 if consistent
+    int rows = 0;                 // residual rows before compression
+    double nis_sum = 0.0;         // Σ γ over accepted tracks (normalised innovation²)
+    int nis_dof = 0;  // Σ dof over accepted tracks; nis_sum/nis_dof ≈ 1 if consistent
     int landmarks_promoted = 0;
     // Largest ‖p_w − p_fej‖ [m] among them: how far the initial estimate is from
     // the point its Jacobians use.  Near 0 when the triangulation has converged.
@@ -225,9 +225,9 @@ class SchmidtMsckf {
     Eigen::Vector2d pixel = Eigen::Vector2d::Zero();     // last observation (left image)
     Eigen::Vector2d residual = Eigen::Vector2d::Zero();  // its reprojection error, z − h [px]
     Eigen::Vector2d residual_right = Eigen::Vector2d::Zero();  // the same in the right image
-    Eigen::Vector3d p_w = Eigen::Vector3d::Zero();       // triangulated point, if any
-    double depth = 0.0;     // depth of p_w in the newest observing camera [m], if triangulated
-    double rms = 0.0;       // RMS of the nullspace residual [px], 0 if not reached
+    Eigen::Vector3d p_w = Eigen::Vector3d::Zero();             // triangulated point, if any
+    double depth = 0.0;         // depth of p_w in the newest observing camera [m], if triangulated
+    double rms = 0.0;           // RMS of the nullspace residual [px], 0 if not reached
     bool rms_rejected = false;  // passed the χ² gate, failed the RMS gate
     bool promoted = false;      // became a Schmidt landmark
   };
@@ -299,7 +299,7 @@ class SchmidtMsckf {
   [[nodiscard]] Eigen::Index dim() const { return P_.rows(); }
   [[nodiscard]] int cloneIndex(int clone_id) const;  // −1 if not in the window
 
-  [[nodiscard]] Eigen::Index numActive() const;         // fixed_dim_ + 6N
+  [[nodiscard]] Eigen::Index numActive() const;  // fixed_dim_ + 6N
   [[nodiscard]] Eigen::Index cloneCol(int i) const { return fixed_dim_ + (6 * Eigen::Index{i}); }
   void applyCalibrationCorrection(const Eigen::VectorXd& dc);
   [[nodiscard]] Eigen::Index landmarkCol(int j) const;  // first column of landmark j
@@ -336,17 +336,17 @@ class SchmidtMsckf {
   void removeLandmark(int j);
 
   StereoRig rig_;
-  StereoRig rig0_;      // prior mean
-  double td_ = 0.0;     // camera-IMU time offset t_d [s]
-  Eigen::Index imu_intr_dim_ = 0;        // IMU intrinsics states in P: 0 or 12
-  Eigen::Index calib_start_ = ERR_DIM;   // first column of the camera calibration block
-  Eigen::Index calib_dim_ = 0;           // calibration states in P: 0 or kCalibDim
-  Eigen::Index fixed_dim_ = ERR_DIM;     // IMU block + IMU intrinsics + calibration block
-  bool imu_intr_active_ = false;         // IMU intrinsics corrected by updates (estimate mode)
-  std::vector<bool> calib_active_;       // per calibration state: corrected by updates
-  bool calib_consider_ = false;          // any calibration state in consider mode
+  StereoRig rig0_;                      // prior mean
+  double td_ = 0.0;                     // camera-IMU time offset t_d [s]
+  Eigen::Index imu_intr_dim_ = 0;       // IMU intrinsics states in P: 0 or 12
+  Eigen::Index calib_start_ = ERR_DIM;  // first column of the camera calibration block
+  Eigen::Index calib_dim_ = 0;          // calibration states in P: 0 or kCalibDim
+  Eigen::Index fixed_dim_ = ERR_DIM;    // IMU block + IMU intrinsics + calibration block
+  bool imu_intr_active_ = false;        // IMU intrinsics corrected by updates (estimate mode)
+  std::vector<bool> calib_active_;      // per calibration state: corrected by updates
+  bool calib_consider_ = false;         // any calibration state in consider mode
   Eigen::Vector3d omega_ = Eigen::Vector3d::Zero();  // mean corrected body rate, last kOmegaWindow
-  static constexpr double kOmegaWindow = 0.04;        // s
+  static constexpr double kOmegaWindow = 0.04;       // s
   std::deque<std::pair<double, Eigen::Vector3d>> omega_hist_;  // (dt, rate)
   Eigen::Vector3d omega_sum_ = Eigen::Vector3d::Zero();
   double omega_span_ = 0.0;

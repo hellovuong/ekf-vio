@@ -5,9 +5,10 @@
 
 #include "ekf_vio/camera_model.hpp"
 
+#include <Eigen/Dense>
+
 #include <opencv2/core.hpp>
 
-#include <Eigen/Dense>
 #include <vector>
 
 namespace ekf_vio {
@@ -37,11 +38,11 @@ namespace ekf_vio {
 //     transform cannot starve itself of the matches that would correct it.
 // ===========================================================================
 struct GuidedMatchParams {
-  double min_range = 0.3;   // m, largest λ = 1 / min_range
-  int patch = 11;           // ZNCC patch side [px]
+  double min_range = 0.3;  // m, largest λ = 1 / min_range
+  int patch = 11;          // ZNCC patch side [px]
   double min_zncc = 0.8;
-  int lk_win = 15;          // LK window side [px]
-  int lk_levels = 1;        // pyramid levels above the base for the refinement
+  int lk_win = 15;    // LK window side [px]
+  int lk_levels = 1;  // pyramid levels above the base for the refinement
   double min_gate_px = 1.0;
   double gate_sigmas = 3.0;
   double seed_window = 0.3;  // with a seed: search λ within ±30 % of it (and at least ±2 px)
@@ -50,7 +51,7 @@ struct GuidedMatchParams {
 struct GuidedMatch {
   bool ok = false;
   Eigen::Vector2d uv_r = Eigen::Vector2d::Zero();
-  double lambda = 0.0;     // inverse range of the nearest curve point [1/m]
+  double lambda = 0.0;  // inverse range of the nearest curve point [1/m]
   double zncc = -1.0;
   double curve_dist = 0.0;  // signed distance from the curve [px]
   double gate = 0.0;        // gate used [px]

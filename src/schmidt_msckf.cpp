@@ -34,8 +34,9 @@ double overlap(const PointMap& a, const PointMap& b) {
 
 // ---------------------------------------------------------------------------
 SchmidtMsckf::SchmidtMsckf(const StereoCamera& cam, const Params& params)
-    : SchmidtMsckf(StereoRig::rectified(cam.fx, cam.fy, cam.cx, cam.cy, cam.baseline, cam.T_cam_imu),
-                   params) {}
+    : SchmidtMsckf(
+          StereoRig::rectified(cam.fx, cam.fy, cam.cx, cam.cy, cam.baseline, cam.T_cam_imu),
+          params) {}
 
 SchmidtMsckf::SchmidtMsckf(StereoRig rig, const Params& params)
     : rig_(std::move(rig)), params_(params), propagator_(params.imu) {
@@ -173,8 +174,7 @@ Eigen::VectorXd SchmidtMsckf::calibrationOffset() const {
   Eigen::VectorXd e(msckf::kCalibDim);
   e.segment<3>(msckf::kCalibThetaCI) = (rig0_.T_c0_i.so3().inverse() * rig_.T_c0_i.so3()).log();
   e.segment<3>(msckf::kCalibPCI) = rig_.T_c0_i.translation() - rig0_.T_c0_i.translation();
-  e.segment<3>(msckf::kCalibThetaS) =
-      (rig0_.T_c1_c0.so3().inverse() * rig_.T_c1_c0.so3()).log();
+  e.segment<3>(msckf::kCalibThetaS) = (rig0_.T_c1_c0.so3().inverse() * rig_.T_c1_c0.so3()).log();
   e.segment<3>(msckf::kCalibPS) = rig_.T_c1_c0.translation() - rig0_.T_c1_c0.translation();
   e(msckf::kCalibTd) = td_ - params_.calibration.initial_time_offset;
   e.segment<8>(msckf::kCalibXi0) = rig_.cam0.intrinsics() - rig0_.cam0.intrinsics();
@@ -609,9 +609,9 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
       "nis_dof={}",
       numClones(), numKeyframes(), windowSpan(), numLandmarks(), tracks_.size(),
       stats_.tracks_processed, stats_.tracks_triangulated, stats_.tracks_accepted,
-      stats_.tracks_rms_rejected, stats_.landmarks_promoted, stats_.max_promotion_gap, stats_.landmark_obs,
-      stats_.landmark_obs_accepted, stats_.landmarks_removed, stats_.rows, stats_.nis_sum,
-      stats_.nis_dof);
+      stats_.tracks_rms_rejected, stats_.landmarks_promoted, stats_.max_promotion_gap,
+      stats_.landmark_obs, stats_.landmark_obs_accepted, stats_.landmarks_removed, stats_.rows,
+      stats_.nis_sum, stats_.nis_dof);
 }
 
 // ---------------------------------------------------------------------------
@@ -638,7 +638,8 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
   for (const auto& o : track) {
     const int k = cloneIndex(o.clone_id);
     if (k < 0) continue;
-    obs.push_back({.T_wb = clones_[static_cast<std::size_t>(k)].T_wb, .z = o.z, .stereo = o.stereo});
+    obs.push_back(
+        {.T_wb = clones_[static_cast<std::size_t>(k)].T_wb, .z = o.z, .stereo = o.stereo});
     idx.push_back(k);
   }
   if (std::cmp_less(obs.size(), min_observations)) return false;
@@ -678,8 +679,8 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
     Eigen::MatrixXd Hf;
     Eigen::MatrixXd Hc;
     const Clone& c = clones_[static_cast<std::size_t>(idx[ui])];
-    if (!msckf::linearizeRig(rig_, c.T_wb, p_f, c.T_fej, p_f, obs[ui].z, obs[ui].stereo, ri, Hp,
-                             Hf, cd > 0 ? &Hc : nullptr)) {
+    if (!msckf::linearizeRig(rig_, c.T_wb, p_f, c.T_fej, p_f, obs[ui].z, obs[ui].stereo, ri, Hp, Hf,
+                             cd > 0 ? &Hc : nullptr)) {
       return false;
     }
     const Eigen::Index n_i = ri.size();

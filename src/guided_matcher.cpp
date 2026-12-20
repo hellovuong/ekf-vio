@@ -14,7 +14,8 @@ namespace ekf_vio {
 
 namespace {
 
-bool curvePoint(const StereoRig& rig, const Eigen::Vector3d& b, double lambda, Eigen::Vector2d& uv) {
+bool curvePoint(const StereoRig& rig, const Eigen::Vector3d& b, double lambda,
+                Eigen::Vector2d& uv) {
   const Eigen::Vector3d p = (rig.T_c1_c0.so3() * b) + (lambda * rig.T_c1_c0.translation());
   return rig.cam1.project(p, uv);
 }
@@ -35,9 +36,9 @@ double zncc(const cv::Mat& a, const cv::Mat& b) {
 
 cv::Mat patchAt(const cv::Mat& img, const Eigen::Vector2d& uv, int size) {
   cv::Mat out;
-  cv::getRectSubPix(img, cv::Size(size, size), cv::Point2f(static_cast<float>(uv.x()),
-                                                           static_cast<float>(uv.y())),
-                    out, CV_32F);
+  cv::getRectSubPix(img, cv::Size(size, size),
+                    cv::Point2f(static_cast<float>(uv.x()), static_cast<float>(uv.y())), out,
+                    CV_32F);
   return out;
 }
 
@@ -62,8 +63,7 @@ std::vector<std::pair<double, Eigen::Vector2d>> sampleEpipolarCurve(const Stereo
     Eigen::Vector2d uv_next;
     bool ok = curvePoint(rig, b, next, uv_next);
     // Halve the step until the pixel moves at most max_step
-    while (ok && !out.empty() && (uv_next - out.back().second).norm() > max_step &&
-           step > floor) {
+    while (ok && !out.empty() && (uv_next - out.back().second).norm() > max_step && step > floor) {
       step *= 0.5;
       next = std::min(hi, lambda + step);
       ok = curvePoint(rig, b, next, uv_next);

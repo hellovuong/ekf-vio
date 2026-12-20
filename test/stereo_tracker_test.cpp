@@ -189,7 +189,8 @@ TEST(StereoTrackerZncc, KeepsLeftSubPixelPart) {
     cv::Mat acc = cv::Mat::zeros(480, 640, CV_64F);
     for (const auto& b : blobs) {
       const int r = static_cast<int>(std::ceil(3.0 * b.s));
-      for (int v = std::max(0, static_cast<int>(b.v) - r); v <= std::min(479, static_cast<int>(b.v) + r); ++v) {
+      for (int v = std::max(0, static_cast<int>(b.v) - r);
+           v <= std::min(479, static_cast<int>(b.v) + r); ++v) {
         for (int u = std::max(0, static_cast<int>(b.u - s) - r);
              u <= std::min(639, static_cast<int>(b.u - s) + r); ++u) {
           const double du = u + s - b.u;
@@ -247,7 +248,8 @@ TEST(StereoTrackerZncc, MeasuresVerticalOffsetOfTheRightImage) {
     cv::Mat acc = cv::Mat::zeros(480, 640, CV_64F);
     for (const auto& b : blobs) {
       const int r = static_cast<int>(std::ceil(3.0 * b.s));
-      for (int v = std::max(0, static_cast<int>(b.v) - r); v <= std::min(479, static_cast<int>(b.v) + r); ++v) {
+      for (int v = std::max(0, static_cast<int>(b.v) - r);
+           v <= std::min(479, static_cast<int>(b.v) + r); ++v) {
         for (int u = std::max(0, static_cast<int>(b.u - s) - r);
              u <= std::min(639, static_cast<int>(b.u - s) + r); ++u) {
           const double du = u + s - b.u;

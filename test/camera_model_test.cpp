@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "ekf_vio/camera_model.hpp"
+
 #include "ekf_vio/math_utils.hpp"
 #include "ekf_vio/msckf_math.hpp"
 
@@ -20,12 +21,13 @@ namespace msckf = ekf_vio::msckf;
 CameraModel tumviFisheye() {
   CameraModel::Intrinsics xi;
   xi << 190.97847715128717, 190.9733070521226, 254.93170605935475, 256.8974428996504,
-      0.0034823894022493434, 0.0007150348452162257, -0.0020532361418706202,
-      0.00020293673591811182;
+      0.0034823894022493434, 0.0007150348452162257, -0.0020532361418706202, 0.00020293673591811182;
   return {CameraModel::Type::kEquidistant, xi, 512, 512};
 }
 
-CameraModel pinhole() { return CameraModel::pinhole(200.0, 201.0, 255.5, 254.0, 512, 512); }
+CameraModel pinhole() {
+  return CameraModel::pinhole(200.0, 201.0, 255.5, 254.0, 512, 512);
+}
 
 // Relative error of an analytic Jacobian against central differences
 double relError(const Eigen::MatrixXd& A, const Eigen::MatrixXd& N) {
@@ -51,8 +53,9 @@ StereoRig fisheyeRig() {
   R << -1, 0, 0,  //
       0, 0, -1,   //
       0, -1, 0;
-  rig.T_c0_i = Sophus::SE3d(Sophus::SO3d(R) * Sophus::SO3d::exp(Eigen::Vector3d(0.01, -0.02, 0.015)),
-                            Eigen::Vector3d(0.045, -0.07, -0.045));
+  rig.T_c0_i =
+      Sophus::SE3d(Sophus::SO3d(R) * Sophus::SO3d::exp(Eigen::Vector3d(0.01, -0.02, 0.015)),
+                   Eigen::Vector3d(0.045, -0.07, -0.045));
   rig.T_c1_c0 = Sophus::SE3d(Sophus::SO3d::exp(Eigen::Vector3d(0.002, 0.004, -0.001)),
                              Eigen::Vector3d(-0.101, 0.0005, 0.001));
   return rig;
@@ -164,19 +167,38 @@ TEST(RigMeasurementTest, JacobiansMatchFiniteDifferences) {
     StereoRig rig = rig0;
     Sophus::SE3d T = T_wb;
     Eigen::Vector3d pf = p_f;
-    const Eigen::Vector3d e3 = (k < 3) ? Eigen::Vector3d(h * Eigen::Vector3d::Unit(k % 3))
-                                       : Eigen::Vector3d::Zero();
+    const Eigen::Vector3d e3 =
+        (k < 3) ? Eigen::Vector3d(h * Eigen::Vector3d::Unit(k % 3)) : Eigen::Vector3d::Zero();
     switch (block) {
-      case 0: T.translation() += e3; break;
-      case 1: T.so3() = T.so3() * Sophus::SO3d::exp(e3); break;
-      case 2: pf += e3; break;
-      case 3: rig.T_c0_i.so3() = rig.T_c0_i.so3() * Sophus::SO3d::exp(e3); break;
-      case 4: rig.T_c0_i.translation() += e3; break;
-      case 5: rig.T_c1_c0.so3() = rig.T_c1_c0.so3() * Sophus::SO3d::exp(e3); break;
-      case 6: rig.T_c1_c0.translation() += e3; break;
-      case 7: rig.cam0.setIntrinsics(rig.cam0.intrinsics() + (h * CameraModel::Intrinsics::Unit(k))); break;
-      case 8: rig.cam1.setIntrinsics(rig.cam1.intrinsics() + (h * CameraModel::Intrinsics::Unit(k))); break;
-      default: break;
+      case 0:
+        T.translation() += e3;
+        break;
+      case 1:
+        T.so3() = T.so3() * Sophus::SO3d::exp(e3);
+        break;
+      case 2:
+        pf += e3;
+        break;
+      case 3:
+        rig.T_c0_i.so3() = rig.T_c0_i.so3() * Sophus::SO3d::exp(e3);
+        break;
+      case 4:
+        rig.T_c0_i.translation() += e3;
+        break;
+      case 5:
+        rig.T_c1_c0.so3() = rig.T_c1_c0.so3() * Sophus::SO3d::exp(e3);
+        break;
+      case 6:
+        rig.T_c1_c0.translation() += e3;
+        break;
+      case 7:
+        rig.cam0.setIntrinsics(rig.cam0.intrinsics() + (h * CameraModel::Intrinsics::Unit(k)));
+        break;
+      case 8:
+        rig.cam1.setIntrinsics(rig.cam1.intrinsics() + (h * CameraModel::Intrinsics::Unit(k)));
+        break;
+      default:
+        break;
     }
     Eigen::Vector4d zz;
     EXPECT_TRUE(msckf::projectRig(rig, T, pf, true, zz));
@@ -263,8 +285,8 @@ TEST(RigMeasurementTest, TriangulationRecoversPointFromFisheyeStereoTrack) {
     obs.push_back({.T_wb = T, .z = z, .stereo = i % 2 == 0});
   }
   // Poor seed: 3× too far along the wrong ray
-  const Eigen::Vector3d seed = 3.0 * (rig.T_c0_i * (obs[0].T_wb.inverse() * p_w)) +
-                               Eigen::Vector3d(0.3, -0.2, 0.0);
+  const Eigen::Vector3d seed =
+      3.0 * (rig.T_c0_i * (obs[0].T_wb.inverse() * p_w)) + Eigen::Vector3d(0.3, -0.2, 0.0);
   Eigen::Vector3d p_est;
   ASSERT_TRUE(msckf::triangulateRig(rig, obs, seed, {}, p_est));
   EXPECT_LT((p_est - p_w).norm(), 0.05);
@@ -281,8 +303,8 @@ TEST(RigMeasurementTest, RectifiedRigMatchesStereoModel) {
   cam.baseline = 0.101;
   cam.T_cam_imu = Sophus::SE3d(Sophus::SO3d::exp(Eigen::Vector3d(1.5, 0.1, -0.2)),
                                Eigen::Vector3d(0.04, -0.07, -0.04));
-  const StereoRig rig = StereoRig::rectified(cam.fx, cam.fy, cam.cx, cam.cy, cam.baseline,
-                                             cam.T_cam_imu);
+  const StereoRig rig =
+      StereoRig::rectified(cam.fx, cam.fy, cam.cx, cam.cy, cam.baseline, cam.T_cam_imu);
   const Sophus::SE3d T_wb(Sophus::SO3d::exp(Eigen::Vector3d(0.1, 0.2, 0.3)),
                           Eigen::Vector3d(1, 2, 3));
   const Eigen::Vector3d p_f = T_wb * (cam.T_cam_imu.inverse() * Eigen::Vector3d(0.3, -0.2, 3.0));
