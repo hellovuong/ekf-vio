@@ -34,7 +34,17 @@ struct ImuState {
   Eigen::Vector3d b_g = Eigen::Vector3d::Zero();  // gyro bias
   Eigen::Vector3d b_a = Eigen::Vector3d::Zero();  // accel bias
   Eigen::Vector3d s_g = Eigen::Vector3d::Zero();  // gyro scale correction
+  // IMU intrinsics (sensor model stage 4), zero = the model above.  With
+  //   D_g = diag(s_g) + offdiag(m_g),  m_g = (d12, d13, d21, d23, d31, d32)
+  //   D_a lower triangular,             d_a = (d11, d21, d22, d31, d32, d33)
+  // the corrected readings are ω = (I + D_g)(ω_meas − b_g), a = (I + D_a)(a_meas − b_a).
+  // Their error states live in the estimator (SchmidtMsckf), not in the 18-dim IMU block.
+  Eigen::Matrix<double, 6, 1> m_g = Eigen::Matrix<double, 6, 1>::Zero();
+  Eigen::Matrix<double, 6, 1> d_a = Eigen::Matrix<double, 6, 1>::Zero();
 };
+
+constexpr int IMU_INTRINSICS_DIM = 12;  // [δm_g (6), δd_a (6)]
+using ImuGamma = Eigen::Matrix<double, ERR_DIM, IMU_INTRINSICS_DIM>;
 
 // IMU measurement bundle
 struct ImuData {
@@ -49,6 +59,7 @@ struct Feature {
   double u_l, v_l;      // left  pixel
   double u_r, v_r;      // right pixel
   Eigen::Vector3d p_c;  // 3-D point in left-camera frame (after triangulation)
+  bool stereo = true;   // false: seen by the left camera only, u_r and v_r unused
 };
 
 // Camera intrinsics & stereo extrinsics
@@ -58,7 +69,7 @@ struct StereoCamera {
   Sophus::SE3d T_cam_imu;  // T_{cam←imu}
 };
 
-// Gravity constant (change if not at sea level or different planet ;)
+// Default gravity magnitude; a config can set its own (imu.gravity, TUM-VI 9.8077)
 constexpr double GRAVITY = 9.81;
 
 }  // namespace ekf_vio

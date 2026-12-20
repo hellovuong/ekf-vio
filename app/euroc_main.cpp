@@ -15,6 +15,8 @@
 //  --layout file.rbl  : viewer layout (default config/ekf_vio.rbl, see scripts/rerun_layout.py).
 //  --debug            : sets logger to debug level; with a Rerun flag, also logs the right image
 //                       and what happened to every point and feature track.
+//  --log-dir <dir>    : write state.csv (filter state and IMU covariance per frame) and
+//                       tracks.csv (one line per processed feature track) to <dir>, for analysis.
 //  Rerun support is built by default; a -DWITH_RERUN=OFF build rejects the Rerun flags.
 // ============================================================================
 
@@ -22,26 +24,92 @@
 #include "ekf_vio/euroc_reader.hpp"
 #include "ekf_vio/logging.hpp"
 #include "ekf_vio/schmidt_msckf.hpp"
+#include "ekf_vio/sequencer.hpp"
 #include "ekf_vio/stereo_rectifier.hpp"
 #include "ekf_vio/stereo_tracker.hpp"
 
 #include "thread_name.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <sstream>
 #include <string>
 
 #ifdef EKF_VIO_WITH_RERUN
 #include "rerun_logger.hpp"
 
 #include <optional>
-#include <sstream>
 #include <utility>
 #endif  // EKF_VIO_WITH_RERUN
 
 using namespace ekf_vio;
+
+namespace {
+// Names of the calibration states in the order of msckf::kCalib*
+constexpr std::array<const char*, msckf::kCalibDim> kCalibNames = {
+    "th_ci_x", "th_ci_y", "th_ci_z", "p_ci_x", "p_ci_y", "p_ci_z", "th_s_x", "th_s_y",
+    "th_s_z",  "p_s_x",   "p_s_y",   "p_s_z",  "t_d",    "fx0",    "fy0",    "cx0",
+    "cy0",     "k10",     "k20",     "k30",    "k40",    "fx1",    "fy1",    "cx1",
+    "cy1",     "k11",     "k21",     "k31",    "k41"};
+// IMU intrinsics: off-diagonal gyro (row, column) then lower-triangular accelerometer
+constexpr std::array<const char*, IMU_INTRINSICS_DIM> kImuIntrinsicsNames = {
+    "mg12", "mg13", "mg21", "mg23", "mg31", "mg32", "da11", "da21", "da22", "da31", "da32", "da33"};
+
+// Calibration estimate with its standard deviations, for comparing sequences and as a start
+// for a later run.  Rotations as rotation vectors of the full rotation (not of the offset).
+void writeCalibration(const std::string& path, const SchmidtMsckf& est) {
+  std::ofstream f(path);
+  const StereoRig& rig = est.rig();
+  const Eigen::VectorXd sd = est.calibrationCovariance().diagonal().cwiseSqrt();
+  const Eigen::VectorXd off = est.calibrationOffset();
+  const auto vec = [&](const Eigen::VectorXd& v) {
+    std::ostringstream o;
+    o << std::setprecision(10) << "[";
+    for (Eigen::Index i = 0; i < v.size(); ++i)
+      o << (i > 0 ? ", " : "") << v(i);
+    o << "]";
+    return o.str();
+  };
+  const auto mat = [&](const Sophus::SE3d& T) {
+    const Eigen::Matrix4d M = T.matrix();
+    Eigen::VectorXd v(16);
+    for (int i = 0; i < 16; ++i)
+      v(i) = M(i / 4, i % 4);
+    return vec(v);
+  };
+  f << "# Online calibration at the end of the run (ekf_vio euroc_runner)\n";
+  f << "T_c0_imu: " << mat(rig.T_c0_i) << "\n";
+  f << "T_c1_c0: " << mat(rig.T_c1_c0) << "\n";
+  f << "time_offset: " << std::setprecision(10) << est.timeOffset() << "\n";
+  f << "intrinsics0: " << vec(rig.cam0.intrinsics()) << "\n";
+  f << "intrinsics1: " << vec(rig.cam1.intrinsics()) << "\n";
+  f << "# Estimate minus prior mean and standard deviation, in the filter's error-state order\n";
+  f << "names: [";
+  for (std::size_t i = 0; i < kCalibNames.size(); ++i)
+    f << (i > 0 ? ", " : "") << kCalibNames[i];
+  f << "]\n";
+  f << "offset: " << vec(off) << "\n";
+  f << "sigma: " << vec(sd) << "\n";
+  if (est.imuIntrinsicsDim() > 0) {
+    Eigen::VectorXd k(IMU_INTRINSICS_DIM);
+    k << est.state().m_g, est.state().d_a;
+    f << "# IMU intrinsics: gyro (I + D_g), D_g = diag(gyro scale) + these off-diagonal entries;\n"
+         "# accelerometer (I + D_a), D_a lower triangular\n";
+    f << "gyro_scale: " << vec(est.state().s_g) << "\n";
+    f << "imu_intrinsics_names: [";
+    for (std::size_t i = 0; i < kImuIntrinsicsNames.size(); ++i)
+      f << (i > 0 ? ", " : "") << kImuIntrinsicsNames[i];
+    f << "]\n";
+    f << "imu_intrinsics: " << vec(k) << "\n";
+    f << "imu_intrinsics_sigma: " << vec(est.imuIntrinsicsCovariance().diagonal().cwiseSqrt())
+      << "\n";
+  }
+}
+}  // namespace
 
 int main(int argc, char** argv) {
   setThreadName("vio_main");
@@ -63,6 +131,7 @@ int main(int argc, char** argv) {
   std::string rerun_url = "rerun+http://127.0.0.1:9876/proxy";
   std::string rerun_file = "ekf_vio.rrd";
   std::string rerun_layout = "config/ekf_vio.rbl";
+  std::string log_dir;
 
   for (int i = 3; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -81,6 +150,8 @@ int main(int argc, char** argv) {
       rerun_layout = argv[++i];
     } else if (arg == "--debug") {
       debug_mode = true;
+    } else if (arg == "--log-dir" && i + 1 < argc) {
+      log_dir = argv[++i];
     }
   }
 
@@ -117,12 +188,48 @@ int main(int argc, char** argv) {
   }
 
   // ── Stereo rectification + camera setup ─────────────────────────────────
+  // Raw fisheye input (camera model equidistant): no rectification, the rig is the calibrated
+  // pair and the tracker matches left to right along its epipolar curve.
+  const bool fisheye = cfg.camera.cam0.model == "equidistant";
   StereoRectifier rectifier;
-  rectifier.init(cfg.camera);
-  auto cam = makeStereoCamera(rectifier, cfg.camera);
+  StereoCamera cam;
+  std::optional<StereoRig> fisheye_rig;
+  if (fisheye) {
+    const auto model = [&](const CameraIntrinsics& c) {
+      CameraModel::Intrinsics xi;
+      xi << c.fx, c.fy, c.cx, c.cy, c.distortion[0], c.distortion[1], c.distortion[2],
+          c.distortion[3];
+      return CameraModel(CameraModel::Type::kEquidistant, xi, cfg.camera.image_width,
+                         cfg.camera.image_height);
+    };
+    const auto se3 = [](const Eigen::Matrix4d& M) {
+      Eigen::Quaterniond q(M.block<3, 3>(0, 0));
+      q.normalize();
+      return Sophus::SE3d(q, M.block<3, 1>(0, 3));
+    };
+    StereoRig rig;
+    rig.cam0 = model(cfg.camera.cam0);
+    rig.cam1 = model(cfg.camera.cam1);
+    rig.T_c0_i = se3(cfg.camera.T_BS0).inverse();
+    rig.T_c1_c0 = se3(cfg.camera.T_BS1).inverse() * se3(cfg.camera.T_BS0);
+    fisheye_rig = rig;
+    // Only the non-fisheye paths of the tracker read this
+    cam = {.fx = rig.cam0.intrinsics()(0),
+           .fy = rig.cam0.intrinsics()(1),
+           .cx = rig.cam0.intrinsics()(2),
+           .cy = rig.cam0.intrinsics()(3),
+           .baseline = rig.T_c1_c0.translation().norm(),
+           .T_cam_imu = rig.T_c0_i};
+    log->info("Raw fisheye input: equidistant pair, baseline {:.4f} m", cam.baseline);
+  } else {
+    rectifier.init(cfg.camera);
+    cam = makeStereoCamera(rectifier, cfg.camera);
+  }
 
   // ── Initialise VIO subsystems ────────────────────────────────────────────
-  SchmidtMsckf estimator(cam, toEstimatorParams(cfg.imu, cfg.estimator));
+  const auto est_params = toEstimatorParams(cfg.imu, cfg.estimator, cfg.calibration);
+  SchmidtMsckf estimator =
+      fisheye ? SchmidtMsckf(*fisheye_rig, est_params) : SchmidtMsckf(cam, est_params);
 
   auto tracker_params = toTrackerParams(cfg.tracker);
   if (debug_mode) {
@@ -133,8 +240,10 @@ int main(int argc, char** argv) {
   }
   StereoTracker tracker(cam, tracker_params);
 
+  long tracked_frames = 0;  // front-end summary: features per frame and stereo share
+  long tracked_features = 0;
+  long stereo_features = 0;
   bool initialized = false;
-  double last_imu_time = 0.0;
   ImuData last_imu{};
   int stereo_count = 0;
 
@@ -157,6 +266,86 @@ int main(int argc, char** argv) {
 
   std::ofstream traj_out("euroc_traj.csv");
   traj_out << "# timestamp,px,py,pz,qw,qx,qy,qz\n";
+
+  // ── Analysis log (--log-dir) ─────────────────────────────────────────────
+  std::ofstream state_log;
+  std::ofstream track_log;
+  if (!log_dir.empty()) {
+    std::filesystem::create_directories(log_dir);
+    state_log.open(log_dir + "/state.csv");
+    track_log.open(log_dir + "/tracks.csv");
+    if (!state_log || !track_log) {
+      log->error("Cannot write the analysis log to {}", log_dir);
+      return 1;
+    }
+    state_log << "# t,px,py,pz,qw,qx,qy,qz,vx,vy,vz,bgx,bgy,bgz,bax,bay,baz,sgx,sgy,sgz";
+    for (int k = 0; k < ERR_DIM; ++k)
+      state_log << ",P" << k;
+    // Off-diagonal entries of the position and attitude blocks, for the full-block NEES
+    state_log << ",P0_1,P0_2,P1_2,P6_7,P6_8,P7_8";
+    // Calibration states: estimate minus prior mean, then the standard deviation
+    if (estimator.calibrationDim() > 0) {
+      for (const char* pre : {"c_", "sd_"}) {
+        for (const char* name : kCalibNames)
+          state_log << "," << pre << name;
+      }
+    }
+    if (estimator.imuIntrinsicsDim() > 0) {
+      for (const char* pre : {"c_", "sd_"}) {
+        for (const char* name : kImuIntrinsicsNames)
+          state_log << "," << pre << name;
+      }
+    }
+    state_log << "\n";
+    track_log << "# t,id,observations,outcome,rms_rejected,u,v,depth,rms,gamma,dof,promoted,"
+                 "ru_l,rv_l,ru_r,rv_r\n";
+    estimator.setDiagnostics(true);
+  }
+  const auto write_logs = [&](double t, const ImuState& s) {
+    if (!state_log.is_open()) return;
+    const auto& p = s.T_wb.translation();
+    const auto& q = s.T_wb.unit_quaternion();
+    state_log << std::fixed << std::setprecision(9) << t << std::setprecision(6) << "," << p.x()
+              << "," << p.y() << "," << p.z() << "," << q.w() << "," << q.x() << "," << q.y() << ","
+              << q.z() << std::scientific << std::setprecision(6);
+    for (const auto* vec : {&s.v, &s.b_g, &s.b_a, &s.s_g}) {
+      for (int k = 0; k < 3; ++k)
+        state_log << "," << (*vec)(k);
+    }
+    const ImuMat P = estimator.imuCovariance();
+    for (int k = 0; k < ERR_DIM; ++k)
+      state_log << "," << P(k, k);
+    state_log << "," << P(0, 1) << "," << P(0, 2) << "," << P(1, 2) << "," << P(6, 7) << ","
+              << P(6, 8) << "," << P(7, 8);
+    if (estimator.calibrationDim() > 0) {
+      const Eigen::VectorXd c = estimator.calibrationOffset();
+      const Eigen::VectorXd sd = estimator.calibrationCovariance().diagonal().cwiseSqrt();
+      for (Eigen::Index k = 0; k < c.size(); ++k)
+        state_log << "," << c(k);
+      for (Eigen::Index k = 0; k < sd.size(); ++k)
+        state_log << "," << sd(k);
+    }
+    if (estimator.imuIntrinsicsDim() > 0) {
+      for (int k = 0; k < 6; ++k)
+        state_log << "," << s.m_g(k);
+      for (int k = 0; k < 6; ++k)
+        state_log << "," << s.d_a(k);
+      const Eigen::VectorXd sd = estimator.imuIntrinsicsCovariance().diagonal().cwiseSqrt();
+      for (Eigen::Index k = 0; k < sd.size(); ++k)
+        state_log << "," << sd(k);
+    }
+    state_log << "\n";
+    track_log << std::fixed;
+    for (const auto& d : estimator.lastDiagnostics()) {
+      track_log << std::setprecision(4) << t << "," << d.feature_id << "," << d.observations << ","
+                << static_cast<int>(d.outcome) << "," << static_cast<int>(d.rms_rejected) << ","
+                << std::setprecision(2) << d.pixel.x() << "," << d.pixel.y() << ","
+                << std::setprecision(3) << d.depth << "," << d.rms << "," << d.gamma << "," << d.dof
+                << "," << static_cast<int>(d.promoted) << "," << d.residual.x() << ","
+                << d.residual.y() << "," << d.residual_right.x() << "," << d.residual_right.y()
+                << "\n";
+    }
+  };
 
 #ifdef EKF_VIO_WITH_RERUN
   // ── Rerun logging (when requested) ───────────────────────────────────────
@@ -184,25 +373,98 @@ int main(int argc, char** argv) {
     rerun_logger.emplace(std::move(options));
     if (!rerun_logger->start()) return 1;
     tracker.setDiagnostics(debug_mode);
-    estimator.setDiagnostics(debug_mode);
+    estimator.setDiagnostics(debug_mode || !log_dir.empty());
   }
 #endif  // EKF_VIO_WITH_RERUN
 
   // ── Replay ───────────────────────────────────────────────────────────────
+  // Frames are tracked as they arrive and handed to the sequencer, which runs the filter
+  // update at the exposure time (image stamp + estimated time offset) between IMU samples.
+  struct PendingFrame {
+    double stamp = 0.0;
+    std::vector<Feature> features;
+    cv::Mat left;
+    cv::Mat right;
+    double rectify_us = 0.0;
+    double track_us = 0.0;
+#ifdef EKF_VIO_WITH_RERUN
+    StereoTracker::TrackStats track_stats;
+    std::vector<StereoTracker::PointDiagnostic> point_diagnostics;
+#endif  // EKF_VIO_WITH_RERUN
+  };
+  // The filter state, and so every pose written below, is at the exposure time (image stamp +
+  // estimated time offset), not at the image stamp.
+  const auto on_frame = [&](PendingFrame&& frame, double exposure_time) {
+    const auto t2 = Clock::now();
+#ifdef EKF_VIO_WITH_RERUN
+    const ImuState prior = estimator.state();
+#endif  // EKF_VIO_WITH_RERUN
+    estimator.update(frame.features);
+    const auto t3 = Clock::now();
+    const double update_us = std::chrono::duration<double, std::micro>(t3 - t2).count();
+    t_rectify_us += frame.rectify_us;
+    t_track_us += frame.track_us;
+    t_update_us += update_us;
+    t_total_us += frame.rectify_us + frame.track_us + update_us;
+
+    ++stereo_count;
+    const ImuState& s = estimator.state();
+    write_logs(exposure_time, s);
+    const auto& p = s.T_wb.translation();
+    const auto& q = s.T_wb.unit_quaternion();
+    traj_out << std::fixed << std::setprecision(9) << exposure_time << "," << p.x() << "," << p.y()
+             << "," << p.z() << "," << q.w() << "," << q.x() << "," << q.y() << "," << q.z()
+             << "\n";
+
+#ifdef EKF_VIO_WITH_RERUN
+    // ── Hand a copy of this frame to the Rerun thread ────────────────
+    if (rerun_logger) {
+      VioFrame vf;
+      vf.timestamp = exposure_time;
+      vf.index = stereo_count;
+      vf.prior = prior;
+      vf.posterior = s;
+      vf.covariance = estimator.imuCovariance();
+      vf.clones.reserve(static_cast<std::size_t>(estimator.numClones()));
+      for (int i = 0; i < estimator.numClones(); ++i)
+        vf.clones.push_back(estimator.clonePose(i));
+      vf.landmarks.reserve(static_cast<std::size_t>(estimator.numLandmarks()));
+      for (int j = 0; j < estimator.numLandmarks(); ++j) {
+        vf.landmarks.push_back({.position = estimator.landmarkPosition(j),
+                                .covariance = estimator.landmarkCovariance(j)});
+      }
+      vf.update_stats = estimator.lastStats();
+      vf.track_diagnostics = estimator.lastDiagnostics();
+      vf.landmark_diagnostics = estimator.lastLandmarkDiagnostics();
+      vf.features = frame.features;
+      vf.track_stats = frame.track_stats;
+      vf.point_diagnostics = frame.point_diagnostics;
+      vf.ground_truth = interpolateGroundTruth(reader.groundTruth(), exposure_time, kGtMaxGap);
+      vf.left = frame.left;
+      if (debug_mode) vf.right = frame.right;
+      vf.rectify_ms = frame.rectify_us / 1e3;
+      vf.track_ms = frame.track_us / 1e3;
+      vf.update_ms = update_us / 1e3;
+      rerun_logger->push(std::move(vf));
+    }
+#endif  // EKF_VIO_WITH_RERUN
+
+    if (stereo_count % 100 == 0) {
+      log->info("Frame {:4d}  t={:.3f}  feat={}  pos=({:.3f}, {:.3f}, {:.3f})  t_d={:.2f} ms",
+                stereo_count, frame.stamp, frame.features.size(), p.x(), p.y(), p.z(),
+                estimator.timeOffset() * 1e3);
+      print_timing();
+    }
+  };
+  Sequencer<PendingFrame> sequencer(
+      {.time_offset = [&] { return estimator.timeOffset(); },
+       .predict = [&](const ImuData& m, double dt) { estimator.predict(m, dt); },
+       .update = on_frame});
+
   reader.replay(
       [&](const ImuData& imu) {
         last_imu = imu;
-        if (!initialized) {
-          last_imu_time = imu.timestamp;
-          return;
-        }
-        const double dt = imu.timestamp - last_imu_time;
-        if (dt <= 0.0 || dt > 0.5) {
-          last_imu_time = imu.timestamp;
-          return;
-        }
-        estimator.predict(imu, dt);
-        last_imu_time = imu.timestamp;
+        sequencer.pushImu(imu);
       },
 
       [&](const StereoImages& stereo) {
@@ -239,99 +501,57 @@ int main(int argc, char** argv) {
           P0.block<3, 3>(15, 15) = Eigen::Matrix3d::Identity() * ic.gyro_scale;
           estimator.initialize(x0, P0);
           initialized = true;
-          last_imu_time = stereo.timestamp;
+          // The state is at the stamp of this frame (the time offset is assumed small here)
+          sequencer.start(stereo.timestamp, last_imu);
           return;
         }
 
-        // ── VIO step ─────────────────────────────────────────────────────
+        // ── Front end: rectify and track now, filter at the exposure time ─────
         const auto t0 = Clock::now();
-
-        cv::Mat rect_left;
-        cv::Mat rect_right;
-        rectifier.rectify(stereo.left, stereo.right, rect_left, rect_right);
-        const auto t1 = Clock::now();
-
-        const auto features = tracker.track(rect_left, rect_right);
-        const auto t2 = Clock::now();
-
-        // Propagate from the last IMU sample to the image timestamp, holding the
-        // last reading (ZOH).  Images fall between IMU samples, so without this the
-        // update compares pixels taken at t_img with a pose that is on average half
-        // an IMU period old: an attitude error of |ω|·(t_img − t_imu).
-        // last_imu.timestamp is 0 until the first IMU sample arrives.
-        const double dt_img = stereo.timestamp - last_imu_time;
-        if (last_imu.timestamp > 0.0 && dt_img > 0.0 && dt_img <= 0.5) {
-          ImuData imu_at_image = last_imu;
-          imu_at_image.timestamp = stereo.timestamp;
-          estimator.predict(imu_at_image, dt_img);
-          last_imu_time = stereo.timestamp;
-        }
-
-#ifdef EKF_VIO_WITH_RERUN
-        const ImuState prior = estimator.state();
-#endif  // EKF_VIO_WITH_RERUN
-        estimator.update(features);
-        const auto t3 = Clock::now();
-
-        t_rectify_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
-        t_track_us += std::chrono::duration<double, std::micro>(t2 - t1).count();
-        t_update_us += std::chrono::duration<double, std::micro>(t3 - t2).count();
-        t_total_us += std::chrono::duration<double, std::micro>(t3 - t0).count();
-
-        ++stereo_count;
-        const ImuState& s = estimator.state();
-        const auto& p = s.T_wb.translation();
-        const auto& q = s.T_wb.unit_quaternion();
-        traj_out << std::fixed << std::setprecision(9) << stereo.timestamp << "," << p.x() << ","
-                 << p.y() << "," << p.z() << "," << q.w() << "," << q.x() << "," << q.y() << ","
-                 << q.z() << "\n";
-
-#ifdef EKF_VIO_WITH_RERUN
-        // ── Hand a copy of this frame to the Rerun thread ────────────────
-        if (rerun_logger) {
-          const auto ms = [](auto d) {
-            return std::chrono::duration<double, std::milli>(d).count();
-          };
-          VioFrame frame;
-          frame.timestamp = stereo.timestamp;
-          frame.index = stereo_count;
-          frame.prior = prior;
-          frame.posterior = s;
-          frame.covariance = estimator.imuCovariance();
-          frame.clones.reserve(static_cast<std::size_t>(estimator.numClones()));
-          for (int i = 0; i < estimator.numClones(); ++i)
-            frame.clones.push_back(estimator.clonePose(i));
-          // Landmark blocks follow the IMU (18) and the clones (6 each) in P
-          const Eigen::Index landmark_start = ERR_DIM + (Eigen::Index{6} * estimator.numClones());
-          frame.landmarks.reserve(static_cast<std::size_t>(estimator.numLandmarks()));
-          for (int j = 0; j < estimator.numLandmarks(); ++j) {
-            const Eigen::Index c = landmark_start + (Eigen::Index{3} * j);
-            frame.landmarks.push_back({.position = estimator.landmarkPosition(j),
-                                       .covariance = estimator.covariance().block<3, 3>(c, c)});
+        PendingFrame frame;
+        frame.stamp = stereo.timestamp;
+        if (fisheye) {
+          frame.left = stereo.left;
+          frame.right = stereo.right;
+          // The matcher uses the current rig estimate and its left-right covariance
+          if (estimator.calibrationDim() > 0) {
+            const Eigen::Matrix<double, 6, 6> P_S = estimator.calibrationCovariance().block<6, 6>(
+                msckf::kCalibThetaS, msckf::kCalibThetaS);
+            tracker.setRig(estimator.rig(), &P_S);
+          } else {
+            tracker.setRig(estimator.rig(), nullptr);
           }
-          frame.update_stats = estimator.lastStats();
-          frame.track_diagnostics = estimator.lastDiagnostics();
-          frame.landmark_diagnostics = estimator.lastLandmarkDiagnostics();
-          frame.features = features;
-          frame.track_stats = tracker.lastStats();
-          frame.point_diagnostics = tracker.lastDiagnostics();
-          frame.ground_truth =
-              interpolateGroundTruth(reader.groundTruth(), stereo.timestamp, kGtMaxGap);
-          frame.left = rect_left;  // rectify() allocates new images every frame
-          if (debug_mode) frame.right = rect_right;
-          frame.rectify_ms = ms(t1 - t0);
-          frame.track_ms = ms(t2 - t1);
-          frame.update_ms = ms(t3 - t2);
-          rerun_logger->push(std::move(frame));
+        } else {
+          rectifier.rectify(stereo.left, stereo.right, frame.left, frame.right);
         }
+        const auto t1 = Clock::now();
+        frame.features = tracker.track(frame.left, frame.right);
+        ++tracked_frames;
+        tracked_features += static_cast<long>(frame.features.size());
+        for (const auto& f : frame.features)
+          stereo_features += static_cast<long>(f.stereo);
+        const auto t2 = Clock::now();
+        frame.rectify_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+        frame.track_us = std::chrono::duration<double, std::micro>(t2 - t1).count();
+#ifdef EKF_VIO_WITH_RERUN
+        frame.track_stats = tracker.lastStats();
+        frame.point_diagnostics = tracker.lastDiagnostics();
+        if (!rerun_logger) frame.left.release();
+#else
+        frame.left.release();
 #endif  // EKF_VIO_WITH_RERUN
-
-        if (stereo_count % 100 == 0) {
-          log->info("Frame {:4d}  t={:.3f}  feat={}  pos=({:.3f}, {:.3f}, {:.3f})", stereo_count,
-                    stereo.timestamp, features.size(), p.x(), p.y(), p.z());
-          print_timing();
-        }
+        if (!debug_mode) frame.right.release();
+        sequencer.pushFrame(stereo.timestamp, std::move(frame));
       });
+  sequencer.finish();
+  if (sequencer.lateFrames() > 0) {
+    log->warn("{} frames were processed after their exposure time (time offset below -{} ms)",
+              sequencer.lateFrames(), 30);
+  }
+  if (sequencer.skippedGaps() > 0) {
+    log->warn("{} IMU gaps over {} s were not integrated: the state jumped over them",
+              sequencer.skippedGaps(), Sequencer<PendingFrame>::kMaxImuGap);
+  }
 
 #ifdef EKF_VIO_WITH_RERUN
   if (rerun_logger) rerun_logger->stop();
@@ -346,8 +566,19 @@ int main(int argc, char** argv) {
     return 1;
   }
   log->info("=== Done ===");
+  if (tracked_frames > 0) {
+    log->info("Front end: {:.1f} features per frame, {:.1f} % with a right match",
+              static_cast<double>(tracked_features) / static_cast<double>(tracked_frames),
+              100.0 * static_cast<double>(stereo_features) /
+                  static_cast<double>(std::max(tracked_features, 1L)));
+  }
   log->info("Processed {} stereo frames, {} IMU samples", stereo_count, reader.numImu());
   log->info("Final pos: ({:.3f}, {:.3f}, {:.3f})", p_final.x(), p_final.y(), p_final.z());
   log->info("Trajectory saved to euroc_traj.csv");
+  if (estimator.calibrationDim() > 0 || estimator.imuIntrinsicsDim() > 0) {
+    const std::string path = log_dir.empty() ? "calibration.yaml" : log_dir + "/calibration.yaml";
+    writeCalibration(path, estimator);
+    log->info("Calibration saved to {}: t_d = {:.3f} ms", path, estimator.timeOffset() * 1e3);
+  }
   return 0;
 }

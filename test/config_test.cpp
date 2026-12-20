@@ -13,6 +13,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <utility>
 
 namespace {
 
@@ -33,15 +34,23 @@ std::string logOfLoading(const std::string& path) {
 }  // namespace
 
 TEST(ConfigTest, ShippedConfigsLoadWithoutWarning) {
-  for (const std::string name : {"euroc.yaml", "tumvi_room.yaml"}) {
+  // TUM-VI room uses 10 keyframes (sensor model stage 1: the only window that kept the yaw of
+  // magistrale 2 within the target)
+  for (const auto& [name, keyframes] :
+       {std::pair<std::string, int>{"euroc.yaml", 5}, {"tumvi_room.yaml", 10}}) {
     const std::string path = (std::filesystem::path(kConfigDir) / name).string();
     EXPECT_EQ(logOfLoading(path), "") << name;
     const ekf_vio::EstimatorConfig est = ekf_vio::loadConfig(path).estimator;
-    EXPECT_EQ(est.max_keyframes, 5) << name;
+    EXPECT_EQ(est.max_keyframes, keyframes) << name;
     EXPECT_DOUBLE_EQ(est.keyframe_min_overlap, 0.7) << name;
     EXPECT_DOUBLE_EQ(est.keyframe_min_parallax, 10.0) << name;
     EXPECT_DOUBLE_EQ(est.keyframe_max_interval, 1.0) << name;
   }
+  // TUM-VI runs on the raw fisheye images
+  const auto tumvi =
+      ekf_vio::loadConfig((std::filesystem::path(kConfigDir) / "tumvi_room.yaml").string());
+  EXPECT_EQ(tumvi.camera.cam0.model, "equidistant");
+  EXPECT_EQ(tumvi.camera.cam1.model, "equidistant");
 }
 
 // max_clones was replaced by the keyframe window: say so instead of silently

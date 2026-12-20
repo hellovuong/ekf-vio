@@ -16,6 +16,7 @@
 #include <Eigen/Dense>
 #include <yaml-cpp/yaml.h>
 
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -25,7 +26,9 @@ namespace ekf_vio {
 
 struct CameraIntrinsics {
   double fx, fy, cx, cy;
-  std::vector<double> distortion;  // radtan [k1, k2, p1, p2]
+  std::vector<double> distortion;  // radtan [k1, k2, p1, p2]; equidistant [k1, k2, k3, k4]
+  // pinhole (rectified by the runner) or equidistant (raw fisheye, used as is)
+  std::string model = "pinhole";
 };
 
 struct CameraConfig {
@@ -38,22 +41,24 @@ struct CameraConfig {
 };
 
 struct ImuConfig {
-  double noise_gyro;       // rad/s/√Hz
-  double noise_accel;      // m/s²/√Hz
-  double gyro_walk;        // rad/s²/√Hz
-  double accel_walk;       // m/s³/√Hz
-  double gyro_scale_walk;  // 1/s/√Hz
-  double frequency;        // Hz
+  double noise_gyro;         // rad/s/√Hz
+  double noise_accel;        // m/s²/√Hz
+  double gyro_walk;          // rad/s²/√Hz
+  double accel_walk;         // m/s³/√Hz
+  double gyro_scale_walk;    // 1/s/√Hz
+  double gravity = GRAVITY;  // m/s², optional imu.gravity
+  double frequency;          // Hz
 };
 
 struct EstimatorConfig {
-  double sigma_pixel = 1.5;             // px, per component of [u_l, v_l, u_r]
+  double sigma_pixel = 1.5;             // px, per component of [u_l, v_l, u_r, v_r]
   int max_keyframes = 5;                // keyframes in the window, besides the 2 newest frames
   double keyframe_min_overlap = 0.7;    // new keyframe: share of features still tracked below this
   double keyframe_min_parallax = 10.0;  // new keyframe: median parallax above this [px]
   double keyframe_max_interval = 1.0;   // new keyframe: last one older than this [s]
   int min_track_length = 3;             // observations needed to use a feature track
   int max_landmarks = 20;               // Schmidt landmark cap; 0 = window only
+  double gate_rms_px = 0.0;             // reject tracks with a larger residual RMS [px]; 0 = off
 };
 
 struct TrackerConfig {
@@ -67,6 +72,8 @@ struct TrackerConfig {
   bool use_lk_stereo = false;
   double ransac_thresh_px;
   double epipolar_thresh_px = 3.0;
+  double min_zncc = 0.8;           // fisheye left-to-right matcher (stage 5)
+  double max_detect_theta = 1.45;  // fisheye: detect within this angle of the axis [rad]
 };
 
 struct InitialCovarianceConfig {
@@ -79,6 +86,8 @@ struct InitialCovarianceConfig {
 };
 
 struct Config {
+  SchmidtMsckf::CalibrationParams
+      calibration;  // optional block `calibration:`; all fixed if absent
   CameraConfig camera;
   ImuConfig imu;
   EstimatorConfig estimator;
@@ -97,6 +106,11 @@ inline CameraIntrinsics loadIntrinsics(const YAML::Node& n) {
   ci.cx = n["cx"].as<double>();
   ci.cy = n["cy"].as<double>();
   ci.distortion = n["distortion"].as<std::vector<double>>();
+  if (n["model"]) ci.model = n["model"].as<std::string>();
+  if (ci.model != "pinhole" && ci.model != "equidistant")
+    throw std::invalid_argument("camera model: expected pinhole or equidistant, got " + ci.model);
+  if (ci.model == "equidistant" && ci.distortion.size() != 4)
+    throw std::invalid_argument("equidistant camera: distortion needs k1..k4");
   return ci;
 }
 
@@ -109,6 +123,45 @@ inline Eigen::Matrix4d loadMatrix4d(const YAML::Node& n) {
 }
 
 }  // namespace detail
+
+inline SchmidtMsckf::CalibMode parseCalibMode(const YAML::Node& n, const std::string& key) {
+  const auto v = n.as<std::string>();
+  if (v == "fixed") return SchmidtMsckf::CalibMode::kFixed;
+  if (v == "consider") return SchmidtMsckf::CalibMode::kConsider;
+  if (v == "estimate") return SchmidtMsckf::CalibMode::kEstimate;
+  throw std::invalid_argument("calibration." + key +
+                              ": expected fixed, consider or estimate, got " + v);
+}
+
+inline SchmidtMsckf::CalibrationParams loadCalibration(const YAML::Node& n) {
+  SchmidtMsckf::CalibrationParams c;
+  if (!n) return c;
+  const auto mode = [&](const char* key, SchmidtMsckf::CalibMode& m) {
+    if (n[key]) m = parseCalibMode(n[key], key);
+  };
+  const auto num = [&](const char* key, double& v) {
+    if (n[key]) v = n[key].as<double>();
+  };
+  mode("imu_extrinsics", c.imu_extrinsics);
+  mode("stereo_extrinsics", c.stereo_extrinsics);
+  mode("time_offset", c.time_offset);
+  mode("intrinsics", c.intrinsics);
+  mode("distortion", c.distortion);
+  mode("imu_intrinsics", c.imu_intrinsics);
+  num("sigma_gyro_misalign", c.sigma_gyro_misalign);
+  num("sigma_accel_scale", c.sigma_accel_scale);
+  num("sigma_accel_misalign", c.sigma_accel_misalign);
+  num("sigma_theta_ci", c.sigma_theta_ci);
+  num("sigma_p_ci", c.sigma_p_ci);
+  num("sigma_theta_s", c.sigma_theta_s);
+  num("sigma_p_s", c.sigma_p_s);
+  num("sigma_time_offset", c.sigma_time_offset);
+  num("sigma_focal_rel", c.sigma_focal_rel);
+  num("sigma_center", c.sigma_center);
+  num("sigma_distortion", c.sigma_distortion);
+  num("initial_time_offset", c.initial_time_offset);
+  return c;
+}
 
 // ── Main loader ──────────────────────────────────────────────
 
@@ -132,6 +185,7 @@ inline Config loadConfig(const std::string& path) {
   cfg.imu.gyro_walk = imu["gyro_walk"].as<double>();
   cfg.imu.accel_walk = imu["accel_walk"].as<double>();
   cfg.imu.gyro_scale_walk = imu["gyro_scale_walk"].as<double>();
+  if (imu["gravity"]) cfg.imu.gravity = imu["gravity"].as<double>();
   cfg.imu.frequency = imu["frequency"].as<double>();
 
   // Estimator (Schmidt-MSCKF)
@@ -152,6 +206,7 @@ inline Config loadConfig(const std::string& path) {
     cfg.estimator.keyframe_max_interval = est["keyframe_max_interval"].as<double>();
   if (est["min_track_length"]) cfg.estimator.min_track_length = est["min_track_length"].as<int>();
   if (est["max_landmarks"]) cfg.estimator.max_landmarks = est["max_landmarks"].as<int>();
+  if (est["gate_rms_px"]) cfg.estimator.gate_rms_px = est["gate_rms_px"].as<double>();
 
   // Tracker
   const auto& tr = root["tracker"];
@@ -167,6 +222,8 @@ inline Config loadConfig(const std::string& path) {
   if (tr["use_lk_stereo"]) cfg.tracker.use_lk_stereo = tr["use_lk_stereo"].as<bool>();
   if (tr["epipolar_thresh_px"])
     cfg.tracker.epipolar_thresh_px = tr["epipolar_thresh_px"].as<double>();
+  if (tr["min_zncc"]) cfg.tracker.min_zncc = tr["min_zncc"].as<double>();
+  if (tr["max_detect_theta"]) cfg.tracker.max_detect_theta = tr["max_detect_theta"].as<double>();
 
   // Initial covariance
   const auto& ic = root["initial_covariance"];
@@ -176,6 +233,8 @@ inline Config loadConfig(const std::string& path) {
   cfg.initial_covariance.gyro_bias = ic["gyro_bias"].as<double>();
   cfg.initial_covariance.accel_bias = ic["accel_bias"].as<double>();
   cfg.initial_covariance.gyro_scale = ic["gyro_scale"].as<double>();
+
+  cfg.calibration = loadCalibration(root["calibration"]);
 
   return cfg;
 }
@@ -194,16 +253,20 @@ inline StereoTracker::Params toTrackerParams(const TrackerConfig& tc) {
   p.use_lk_stereo = tc.use_lk_stereo;
   p.ransac_thresh_px = tc.ransac_thresh_px;
   p.epipolar_thresh_px = tc.epipolar_thresh_px;
+  p.guided.min_zncc = tc.min_zncc;
+  p.max_detect_theta = tc.max_detect_theta;
   return p;
 }
 
-inline SchmidtMsckf::Params toEstimatorParams(const ImuConfig& imu, const EstimatorConfig& est) {
+inline SchmidtMsckf::Params toEstimatorParams(const ImuConfig& imu, const EstimatorConfig& est,
+                                              const SchmidtMsckf::CalibrationParams& calib = {}) {
   SchmidtMsckf::Params p;
   p.imu = {.sigma_gyro = imu.noise_gyro,
            .sigma_accel = imu.noise_accel,
            .sigma_gyro_bias = imu.gyro_walk,
            .sigma_accel_bias = imu.accel_walk,
-           .sigma_gyro_scale = imu.gyro_scale_walk};
+           .sigma_gyro_scale = imu.gyro_scale_walk,
+           .gravity = imu.gravity};
   p.sigma_pixel = est.sigma_pixel;
   p.max_keyframes = est.max_keyframes;
   p.keyframe_min_overlap = est.keyframe_min_overlap;
@@ -211,6 +274,8 @@ inline SchmidtMsckf::Params toEstimatorParams(const ImuConfig& imu, const Estima
   p.keyframe_max_interval = est.keyframe_max_interval;
   p.min_track_length = est.min_track_length;
   p.max_landmarks = est.max_landmarks;
+  p.gate_rms_px = est.gate_rms_px;
+  p.calibration = calib;
   return p;
 }
 

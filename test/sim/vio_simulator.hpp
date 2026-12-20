@@ -19,15 +19,19 @@
 //
 //  Camera: rectified stereo, landmarks scattered on a cylinder wall around
 //  the trajectory.  Each visible landmark yields a Feature with noisy
-//  (u_l, v_l, u_r), v_r = v_l, and p_c triangulated from the noisy pixels —
+//  (u_l, v_l, u_r, v_r), each with its own noise, and p_c triangulated from the noisy pixels —
 //  the same contract as StereoTracker.  Feature ids are landmark indices, so
 //  tracks persist naturally while a landmark stays in view.
 // ===========================================================================
 
+#include "ekf_vio/camera_model.hpp"
+#include "ekf_vio/imu_propagator.hpp"
 #include "ekf_vio/math_utils.hpp"
+#include "ekf_vio/msckf_math.hpp"
 #include "ekf_vio/types.hpp"
 
 #include <cmath>
+#include <cstdint>
 #include <random>
 #include <utility>
 #include <vector>
@@ -39,7 +43,13 @@ struct TruthSample {
   ImuState x;  // true nominal state (biases included)
 };
 
+// Trajectory shape.  kDefault: the sinusoids above.  kRich: the same with larger pitch and roll
+// (0.35, 0.4 rad), which excites all rotation axes.  kYawOnly: no pitch or roll, so every rotation
+// is about the world z axis.  kConstantVelocity: constant linear velocity, constant attitude.
+enum class Motion : std::uint8_t { kDefault, kRich, kYawOnly, kConstantVelocity };
+
 struct SimConfig {
+  Motion motion = Motion::kDefault;
   double imu_rate = 200.0;  // Hz
   double cam_rate = 20.0;   // Hz
   double duration = 30.0;   // s
@@ -53,6 +63,9 @@ struct SimConfig {
   double sigma_pixel = 1.0;  // px, applied to u_l, v_l, u_r independently
 
   Eigen::Vector3d gyro_scale = Eigen::Vector3d::Zero();  // s_g, constant
+  // IMU intrinsics (see ImuState): off-diagonal gyro and lower-triangular accel entries
+  Eigen::Matrix<double, 6, 1> gyro_misalign = Eigen::Matrix<double, 6, 1>::Zero();
+  Eigen::Matrix<double, 6, 1> accel_matrix = Eigen::Matrix<double, 6, 1>::Zero();
 
   // Landmarks on a cylinder wall: radius, height range, count
   double wall_radius = 6.0;
@@ -112,25 +125,34 @@ class VioSimulator {
   double imuDt() const { return 1.0 / cfg_.imu_rate; }
 
   // ---- Analytic trajectory ------------------------------------------------
-  static Eigen::Vector3d position(double t) {
+  [[nodiscard]] Eigen::Vector3d position(double t) const {
+    if (cfg_.motion == Motion::kConstantVelocity) return kP0 + (t * kV0);
     return {kAx * std::cos(kWx * t), kAy * std::sin(kWy * t), kH + (kAz * std::sin(kWz * t))};
   }
-  static Eigen::Vector3d velocity(double t) {
+  [[nodiscard]] Eigen::Vector3d velocity(double t) const {
+    if (cfg_.motion == Motion::kConstantVelocity) return kV0;
     return {-kAx * kWx * std::sin(kWx * t), kAy * kWy * std::cos(kWy * t),
             kAz * kWz * std::cos(kWz * t)};
   }
-  static Eigen::Vector3d acceleration(double t) {
+  [[nodiscard]] Eigen::Vector3d acceleration(double t) const {
+    if (cfg_.motion == Motion::kConstantVelocity) return Eigen::Vector3d::Zero();
     return {-kAx * kWx * kWx * std::cos(kWx * t), -kAy * kWy * kWy * std::sin(kWy * t),
             -kAz * kWz * kWz * std::sin(kWz * t)};
   }
-  static Sophus::SO3d rotation(double t) {
+  [[nodiscard]] Sophus::SO3d rotation(double t) const {
+    if (cfg_.motion == Motion::kConstantVelocity) return Sophus::SO3d::rotZ(0.3);
     const double yaw = 0.8 * t + (0.3 * std::sin(0.7 * t));
-    const double pitch = 0.10 * std::sin(1.1 * t);
-    const double roll = 0.12 * std::sin(0.9 * t + 0.4);
+    double pitch = 0.10 * std::sin(1.1 * t);
+    double roll = 0.12 * std::sin(0.9 * t + 0.4);
+    if (cfg_.motion == Motion::kYawOnly) pitch = roll = 0.0;
+    if (cfg_.motion == Motion::kRich) {
+      pitch = 0.35 * std::sin(1.1 * t);
+      roll = 0.40 * std::sin(0.9 * t + 0.4);
+    }
     return Sophus::SO3d::rotZ(yaw) * Sophus::SO3d::rotY(pitch) * Sophus::SO3d::rotX(roll);
   }
   // Body-frame angular velocity: ω_b = Log(R(t−h)ᵀ R(t+h)) / 2h  (O(h²))
-  static Eigen::Vector3d omegaBody(double t) {
+  [[nodiscard]] Eigen::Vector3d omegaBody(double t) const {
     constexpr double h = 1e-5;
     return (rotation(t - h).inverse() * rotation(t + h)).log() / (2.0 * h);
   }
@@ -144,6 +166,8 @@ class VioSimulator {
     x.b_g = b_g_;
     x.b_a = b_a_;
     x.s_g = cfg_.gyro_scale;
+    x.m_g = cfg_.gyro_misalign;
+    x.d_a = cfg_.accel_matrix;
     return x;
   }
 
@@ -157,15 +181,47 @@ class VioSimulator {
     const Eigen::Vector3d na(n(rng_), n(rng_), n(rng_));
     ImuData m;
     m.timestamp = t;
-    m.gyro = omegaBody(t).cwiseQuotient(Eigen::Vector3d::Ones() + cfg_.gyro_scale) + b_g_ +
-             (ng * cfg_.sigma_gyro / std::sqrt(dt));
-    m.accel = (rotation(t).inverse() * (acceleration(t) - math::gravity())) + b_a_ +
+    // ω = (I + D_g)(ω_m − b_g),  a = (I + D_a)(a_m − b_a)  solved for the readings
+    const Eigen::Matrix3d Tg = Eigen::Matrix3d::Identity() +
+                               ImuPropagator::gyroMatrix(cfg_.gyro_scale, cfg_.gyro_misalign);
+    const Eigen::Matrix3d Ta =
+        Eigen::Matrix3d::Identity() + ImuPropagator::accelMatrix(cfg_.accel_matrix);
+    m.gyro = Tg.lu().solve(omegaBody(t)) + b_g_ + (ng * cfg_.sigma_gyro / std::sqrt(dt));
+    m.accel = Ta.lu().solve(rotation(t).inverse() * (acceleration(t) - math::gravity())) + b_a_ +
               (na * cfg_.sigma_accel / std::sqrt(dt));
     const Eigen::Vector3d wg(n(rng_), n(rng_), n(rng_));
     const Eigen::Vector3d wa(n(rng_), n(rng_), n(rng_));
     b_g_ += wg * cfg_.sigma_gyro_bias * std::sqrt(dt);
     b_a_ += wa * cfg_.sigma_accel_bias * std::sqrt(dt);
     return m;
+  }
+
+  // ---- Camera rig with calibration errors -----------------------------------
+  // Features of the image stamped t_stamp, exposed at t_stamp + time_offset, seen through the
+  // true rig `truth` (which may differ from the rig the filter is given).  Each pixel gets its
+  // own noise; p_c is the true point in the left camera (a triangulation seed only).
+  std::vector<Feature> rigFeatures(double t_stamp, const StereoRig& truth, double time_offset) {
+    std::normal_distribution<double> n(0.0, cfg_.sigma_pixel);
+    const double t = t_stamp + time_offset;
+    const Sophus::SE3d T_wb(rotation(t), position(t));
+    std::vector<Feature> out;
+    for (std::size_t i = 0; i < landmarks_.size(); ++i) {
+      const Eigen::Vector3d p_c = truth.T_c0_i * (T_wb.inverse() * landmarks_[i]);
+      if (p_c.z() < cfg_.min_depth || p_c.z() > cfg_.max_depth) continue;
+      Eigen::Vector4d z;
+      if (!msckf::projectRig(truth, T_wb, landmarks_[i], true, z)) continue;
+      if (z(0) < 0 || z(0) >= cfg_.width || z(1) < 0 || z(1) >= cfg_.height) continue;
+      if (z(2) < 0 || z(2) >= cfg_.width || z(3) < 0 || z(3) >= cfg_.height) continue;
+      Feature f;
+      f.id = static_cast<int>(i);
+      f.u_l = z(0) + n(rng_);
+      f.v_l = z(1) + n(rng_);
+      f.u_r = z(2) + n(rng_);
+      f.v_r = z(3) + n(rng_);
+      f.p_c = p_c;
+      out.push_back(f);
+    }
+    return out;
   }
 
   // ---- Camera -------------------------------------------------------------
@@ -187,7 +243,7 @@ class VioSimulator {
       f.u_l = u_l + n(rng_);
       f.v_l = v_l + n(rng_);
       f.u_r = u_r + n(rng_);
-      f.v_r = f.v_l;
+      f.v_r = v_l + n(rng_);  // rectified: same row, independent noise
       const double disp = f.u_l - f.u_r;
       if (disp < 0.5) continue;
       const double z = cam_.fx * cam_.baseline / disp;
@@ -200,6 +256,8 @@ class VioSimulator {
  private:
   static constexpr double kAx = 2.0, kAy = 1.5, kAz = 0.4, kH = 1.5;
   static constexpr double kWx = 0.5, kWy = 0.5, kWz = 0.9;
+  inline static const Eigen::Vector3d kP0{-1.5, -0.5, 1.5};
+  inline static const Eigen::Vector3d kV0{0.1, 0.04, 0.0};
 
   SimConfig cfg_;
   StereoCamera cam_;

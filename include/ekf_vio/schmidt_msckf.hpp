@@ -3,12 +3,15 @@
 
 #pragma once
 
+#include "ekf_vio/camera_model.hpp"
 #include "ekf_vio/imu_propagator.hpp"
 #include "ekf_vio/msckf_math.hpp"
 #include "ekf_vio/types.hpp"
 
 #include <cstdint>
 #include <deque>
+#include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -52,9 +55,48 @@ namespace ekf_vio {
 // ===========================================================================
 class SchmidtMsckf {
  public:
+  // Online calibration of the camera rig and the camera-IMU time offset.  Each block has a mode:
+  //   kFixed     the config value is a constant (no state; the default, today's behaviour);
+  //   kConsider  a state with its prior: its uncertainty enters every innovation covariance,
+  //              but the update never changes it (Schmidt, like the landmarks);
+  //   kEstimate  a state corrected by the updates.
+  // Calibration states have no process noise, so a direction the motion does not excite keeps
+  // its prior.  If any block is not fixed, P holds all 29 calibration states after the IMU
+  // block (fixed blocks then have zero variance); otherwise P keeps the layout without them.
+  enum class CalibMode : std::uint8_t { kFixed, kConsider, kEstimate };
+  struct CalibrationParams {
+    CalibMode imu_extrinsics = CalibMode::kFixed;     // left camera ← IMU: θ_CI, p_CI
+    CalibMode stereo_extrinsics = CalibMode::kFixed;  // right ← left: θ_S, p_S
+    CalibMode time_offset = CalibMode::kFixed;        // t_d: image stamp + t_d = IMU time
+    CalibMode intrinsics = CalibMode::kFixed;         // fx, fy, cx, cy of both cameras
+    CalibMode distortion = CalibMode::kFixed;         // k1..k4 of both (fisheye only)
+    // IMU intrinsics (stage 4): off-diagonal gyro m_g (6) and lower-triangular accel d_a (6).
+    // Their 12 states sit between the IMU block and the camera calibration block.
+    CalibMode imu_intrinsics = CalibMode::kFixed;
+    // Prior standard deviations
+    double sigma_theta_ci = 5e-3;     // rad
+    double sigma_p_ci = 3e-3;         // m
+    double sigma_theta_s = 2e-3;      // rad
+    double sigma_p_s = 5e-4;          // m
+    double sigma_time_offset = 2e-3;  // s
+    double sigma_focal_rel = 3e-3;    // relative to f
+    double sigma_center = 1.0;        // px
+    double sigma_distortion = 2e-3;
+    double initial_time_offset = 0.0;    // t_d at the start [s]
+    double sigma_gyro_misalign = 3e-3;   // off-diagonal entries of D_g
+    double sigma_accel_scale = 5e-3;     // diagonal of D_a
+    double sigma_accel_misalign = 3e-3;  // off-diagonal entries of D_a
+    // Any camera calibration block (the 29 measurement states) not fixed
+    [[nodiscard]] bool any() const {
+      return imu_extrinsics != CalibMode::kFixed || stereo_extrinsics != CalibMode::kFixed ||
+             time_offset != CalibMode::kFixed || intrinsics != CalibMode::kFixed ||
+             distortion != CalibMode::kFixed;
+    }
+  };
+
   struct Params {
     ImuPropagator::NoiseParams imu;
-    double sigma_pixel = 1.5;  // px, per component of [u_l, v_l, u_r]
+    double sigma_pixel = 1.5;  // px, per component of [u_l, v_l, u_r, v_r]
     int max_keyframes = 5;     // keyframes in the window, besides the newest frames
     // A frame becomes a keyframe if any of these holds against the last keyframe
     double keyframe_min_overlap = 0.7;    // share of its features still tracked is below this
@@ -62,6 +104,11 @@ class SchmidtMsckf {
     double keyframe_max_interval = 1.0;   // s, it is older than this
     int min_track_length = 3;             // observations (from distinct clones) to use a track
     int max_landmarks = 20;               // Schmidt landmark cap M; 0 = MSCKF window only
+    // A track that passes the χ² gate is still rejected if the RMS of its nullspace residual
+    // is above this [px]; 0 = off.  The χ² gate uses sigma_pixel, which is several times the
+    // tracker error, so it passes tracks that sit on occlusion edges (residual ~1 px).
+    double gate_rms_px = 0.0;
+    CalibrationParams calibration;
     msckf::TriangulationParams triangulation;
   };
 
@@ -69,9 +116,11 @@ class SchmidtMsckf {
   static constexpr int kRecentFrames = 2;
 
   // Throws std::invalid_argument if min_track_length < 2, max_keyframes < 1,
-  // max_landmarks < 0, sigma_pixel <= 0, keyframe_min_overlap outside [0, 1],
+  // max_landmarks < 0, sigma_pixel <= 0, gate_rms_px < 0, keyframe_min_overlap outside [0, 1],
   // keyframe_min_parallax <= 0 or keyframe_max_interval <= 0.
-  SchmidtMsckf(StereoCamera cam, const Params& params);
+  SchmidtMsckf(StereoRig rig, const Params& params);
+  // Rectified pinhole pair (see StereoRig::rectified)
+  SchmidtMsckf(const StereoCamera& cam, const Params& params);
 
   // Set the initial IMU state and its 18×18 covariance; clears the window.
   void initialize(const ImuState& x0, const ImuMat& P0);
@@ -106,6 +155,33 @@ class SchmidtMsckf {
   [[nodiscard]] Eigen::Vector3d landmarkPosition(int j) const {
     return landmarks_.at(static_cast<std::size_t>(j)).p_w;
   }
+  [[nodiscard]] Eigen::Matrix3d landmarkCovariance(int j) const {
+    if (j < 0 || j >= numLandmarks())
+      throw std::out_of_range("landmarkCovariance: no landmark " + std::to_string(j));
+    return P_.block<3, 3>(landmarkCol(j), landmarkCol(j));
+  }
+
+  // Current calibration: the rig and the time offset (the config values while fixed)
+  [[nodiscard]] const StereoRig& rig() const { return rig_; }
+  [[nodiscard]] double timeOffset() const { return td_; }
+  // The rig and time offset the filter started from (prior means)
+  [[nodiscard]] const StereoRig& priorRig() const { return rig0_; }
+  [[nodiscard]] double priorTimeOffset() const { return params_.calibration.initial_time_offset; }
+  // Number of calibration states in P (0 or msckf::kCalibDim) and their first column
+  [[nodiscard]] int calibrationDim() const { return static_cast<int>(calib_dim_); }
+  [[nodiscard]] Eigen::Index calibStart() const { return calib_start_; }
+  // IMU intrinsics: 0 or IMU_INTRINSICS_DIM states at columns ERR_DIM.., [m_g, d_a]
+  static constexpr Eigen::Index kImuIntrinsicsStart = ERR_DIM;
+  [[nodiscard]] int imuIntrinsicsDim() const { return static_cast<int>(imu_intr_dim_); }
+  [[nodiscard]] Eigen::MatrixXd imuIntrinsicsCovariance() const {
+    if (imu_intr_dim_ == 0) return Eigen::MatrixXd::Zero(IMU_INTRINSICS_DIM, IMU_INTRINSICS_DIM);
+    return P_.block(kImuIntrinsicsStart, kImuIntrinsicsStart, imu_intr_dim_, imu_intr_dim_);
+  }
+  // Covariance of the calibration states (kCalibDim², zero if none are in P), in the order
+  // [θ_CI, p_CI, θ_S, p_S, t_d, ξ₀, ξ₁]
+  [[nodiscard]] Eigen::MatrixXd calibrationCovariance() const;
+  // Calibration error state of the current estimate against the prior mean, same order
+  [[nodiscard]] Eigen::VectorXd calibrationOffset() const;
 
   // Why the frame judged in the last update() became a keyframe; none set = it did not
   struct KeyframeReason {
@@ -120,10 +196,11 @@ class SchmidtMsckf {
     KeyframeReason keyframe;
     int tracks_processed = 0;  // tracks considered for an update
     int tracks_triangulated = 0;
-    int tracks_accepted = 0;  // passed the χ² gate
-    int rows = 0;             // residual rows before compression
-    double nis_sum = 0.0;     // Σ γ over accepted tracks (normalised innovation²)
-    int nis_dof = 0;          // Σ dof over accepted tracks; nis_sum/nis_dof ≈ 1 if consistent
+    int tracks_accepted = 0;      // passed the χ² gate and the RMS gate
+    int tracks_rms_rejected = 0;  // passed the χ² gate, failed the RMS gate
+    int rows = 0;                 // residual rows before compression
+    double nis_sum = 0.0;         // Σ γ over accepted tracks (normalised innovation²)
+    int nis_dof = 0;              // Σ dof over accepted tracks; nis_sum/nis_dof ≈ 1 if consistent
     int landmarks_promoted = 0;
     // Largest ‖p_w − p_fej‖ [m] among them: how far the initial estimate is from
     // the point its Jacobians use.  Near 0 when the triangulation has converged.
@@ -140,7 +217,7 @@ class SchmidtMsckf {
     kTooShort,             // fewer than min_track_length observations
     kTriangulationFailed,  // badly conditioned or does not fit one point
     kBehindCamera,         // triangulated point behind an observing camera
-    kGateRejected,         // failed the χ² gate
+    kGateRejected,         // failed the χ² gate, or the RMS gate (see rms_rejected)
   };
   struct TrackDiagnostic {
     int feature_id = 0;
@@ -148,10 +225,14 @@ class SchmidtMsckf {
     TrackOutcome outcome = TrackOutcome::kTooShort;
     double gamma = 0.0;  // normalised innovation², 0 if the gate was not reached
     int dof = 0;
-    Eigen::Vector2d pixel = Eigen::Vector2d::Zero();     // last observation (left image)
-    Eigen::Vector2d residual = Eigen::Vector2d::Zero();  // its reprojection error, z − h [px]
-    Eigen::Vector3d p_w = Eigen::Vector3d::Zero();       // triangulated point, if any
-    bool promoted = false;                               // became a Schmidt landmark
+    Eigen::Vector2d pixel = Eigen::Vector2d::Zero();           // last observation (left image)
+    Eigen::Vector2d residual = Eigen::Vector2d::Zero();        // its reprojection error, z − h [px]
+    Eigen::Vector2d residual_right = Eigen::Vector2d::Zero();  // the same in the right image
+    Eigen::Vector3d p_w = Eigen::Vector3d::Zero();             // triangulated point, if any
+    double depth = 0.0;         // depth of p_w in the newest observing camera [m], if triangulated
+    double rms = 0.0;           // RMS of the nullspace residual [px], 0 if not reached
+    bool rms_rejected = false;  // passed the χ² gate, failed the RMS gate
+    bool promoted = false;      // became a Schmidt landmark
   };
   // What happened to one landmark observation in the last update()
   enum class LandmarkOutcome : std::uint8_t {
@@ -162,7 +243,7 @@ class SchmidtMsckf {
   struct LandmarkDiagnostic {
     int feature_id = 0;
     LandmarkOutcome outcome = LandmarkOutcome::kBehindCamera;
-    double gamma = 0.0;                                  // normalised innovation² (3 dof)
+    double gamma = 0.0;                                  // normalised innovation² (4 or 2 dof)
     Eigen::Vector2d pixel = Eigen::Vector2d::Zero();     // observation (left image)
     Eigen::Vector2d residual = Eigen::Vector2d::Zero();  // z − h before the update [px]
   };
@@ -184,7 +265,8 @@ class SchmidtMsckf {
   };
   struct TrackObs {
     int clone_id = 0;
-    Eigen::Vector3d z;    // [u_l, v_l, u_r]
+    Eigen::Vector4d z;    // [u_l, v_l, u_r, v_r]
+    bool stereo = true;   // false: left only, z.tail<2>() unused
     Eigen::Vector3d p_c;  // stereo-triangulated point (triangulation seed)
   };
   using Track = std::vector<TrackObs>;
@@ -202,23 +284,27 @@ class SchmidtMsckf {
     int feature_id = 0;
     bool live = false;  // still tracked, so it may become a landmark
   };
-  // Nullspace residual of one track, over the clone columns (rows × 6N)
+  // Nullspace residual of one track, over the calibration and clone columns
+  // (rows × (calib_dim_ + 6N), the columns calib_start_ .. numActive() of P)
   struct TrackResidual {
     Eigen::MatrixXd H_c;
     Eigen::VectorXd r;
   };
-  // 3-row residual of a landmark seen from the newest clone
+  // Residual of a landmark seen from the newest clone (4 rows, or 2 if left only)
   struct LandmarkResidual {
     int landmark = 0;
-    Eigen::Matrix<double, 3, 6> H_pose;  // on the newest clone
-    Eigen::Matrix3d H_f;                 // on the landmark
-    Eigen::Vector3d r;
+    Eigen::MatrixXd H_pose;   // on the newest clone (rows × 6)
+    Eigen::MatrixXd H_f;      // on the landmark (rows × 3)
+    Eigen::MatrixXd H_calib;  // on the calibration states (rows × calib_dim_)
+    Eigen::VectorXd r;
   };
 
   [[nodiscard]] Eigen::Index dim() const { return P_.rows(); }
   [[nodiscard]] int cloneIndex(int clone_id) const;  // −1 if not in the window
 
-  [[nodiscard]] Eigen::Index numActive() const;         // 18 + 6N
+  [[nodiscard]] Eigen::Index numActive() const;  // fixed_dim_ + 6N
+  [[nodiscard]] Eigen::Index cloneCol(int i) const { return fixed_dim_ + (6 * Eigen::Index{i}); }
+  void applyCalibrationCorrection(const Eigen::VectorXd& dc);
   [[nodiscard]] Eigen::Index landmarkCol(int j) const;  // first column of landmark j
 
   void augmentClone();
@@ -240,9 +326,9 @@ class SchmidtMsckf {
   // diag receives the outcome.
   bool trackResidual(const Track& track, int min_observations, bool promote, TrackResidual& res,
                      TrackDiagnostic& diag);
-  // 3-row residual of landmark j seen from the newest clone; false if rejected.
+  // Residual of landmark j seen from the newest clone; false if rejected.
   // diag receives the outcome.
-  bool landmarkResidual(int j, const Eigen::Vector3d& z, LandmarkResidual& res,
+  bool landmarkResidual(int j, const Eigen::Vector4d& z, bool stereo, LandmarkResidual& res,
                         LandmarkDiagnostic& diag);
   void applyUpdate(const std::vector<TrackResidual>& tracks,
                    const std::vector<LandmarkResidual>& landmarks);
@@ -252,15 +338,28 @@ class SchmidtMsckf {
   void removeBlock(Eigen::Index pos, Eigen::Index size);
   void removeLandmark(int j);
 
-  StereoCamera cam_;
+  StereoRig rig_;
+  StereoRig rig0_;                      // prior mean
+  double td_ = 0.0;                     // camera-IMU time offset t_d [s]
+  Eigen::Index imu_intr_dim_ = 0;       // IMU intrinsics states in P: 0 or 12
+  Eigen::Index calib_start_ = ERR_DIM;  // first column of the camera calibration block
+  Eigen::Index calib_dim_ = 0;          // calibration states in P: 0 or kCalibDim
+  Eigen::Index fixed_dim_ = ERR_DIM;    // IMU block + IMU intrinsics + calibration block
+  bool imu_intr_active_ = false;        // IMU intrinsics corrected by updates (estimate mode)
+  std::vector<bool> calib_active_;      // per calibration state: corrected by updates
+  bool calib_consider_ = false;         // any calibration state in consider mode
+  Eigen::Vector3d omega_ = Eigen::Vector3d::Zero();  // mean corrected body rate, last kOmegaWindow
+  static constexpr double kOmegaWindow = 0.04;       // s
+  std::deque<std::pair<double, Eigen::Vector3d>> omega_hist_;  // (dt, rate)
+  Eigen::Vector3d omega_sum_ = Eigen::Vector3d::Zero();
+  double omega_span_ = 0.0;
   Params params_;
   ImuPropagator propagator_;
 
   ImuState imu_;
   ImuState imu_fej_;  // IMU state as last predicted, before any update
-  // Initial gyro bias and scale, the fixed linearisation point of their columns in Φ
-  Eigen::Vector3d b_g_first_ = Eigen::Vector3d::Zero();
-  Eigen::Vector3d s_g_first_ = Eigen::Vector3d::Zero();
+  // First estimates of the bias and intrinsics columns of Φ and Γ (see ImuPropagator::LinPoint)
+  ImuPropagator::LinPoint imu_lin_;
   std::deque<Clone> clones_;
   Eigen::MatrixXd P_;
   std::unordered_map<int, Track> tracks_;

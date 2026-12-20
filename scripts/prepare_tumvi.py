@@ -9,13 +9,14 @@ Usage:
         --src /path/to/dataset-room1_512_16 \
         --dst ~/.cache/ekf-vio-data/tumvi_room1
 
-Two things stop euroc_runner from reading TUM-VI directly:
+The images stay the raw fisheye images: the runner models the equidistant
+(Kannala-Brandt) pair directly (config/tumvi_room.yaml).  Two things are
+converted:
 
-1. The lenses are equidistant fisheye, while StereoRectifier only models radtan.
-   The images are resampled here into a rectified pinhole pair (f = 200 px,
-   same image size), so the runner's own rectification is an identity map.
-   The matching camera block is in config/tumvi_room.yaml; this script
-   recomputes it from dso/camchain.yaml and refuses to run if they disagree.
+1. The 16-bit images are written as 8-bit PNGs, converted as the runner's own
+   image reader would, which halves the size of the converted sequence.
+   The script checks the camera block of the config against dso/camchain.yaml
+   and refuses to run if they disagree.
 
 2. Ground truth is raw 120 Hz mocap (position + orientation only), while the
    runner initialises from a 17-column EuRoC state. The mocap is interpolated
@@ -39,31 +40,15 @@ import numpy as np
 import yaml
 
 SIZE = (512, 512)
-FOCAL = 200.0
-CENTER = 255.5
 DEFAULT_CONFIG = Path(__file__).resolve().parent.parent / "config" / "tumvi_room.yaml"
 
 
 # ---------------------------------------------------------------------------
-# Camera model
+# Calibration
 # ---------------------------------------------------------------------------
 
-def rectifying_rotations(R, t):
-    """Split the relative rotation in half, then turn the x axis onto the baseline.
-
-    (R, t) maps cam0 points to cam1. cv2.fisheye.stereoRectify is avoided
-    because it picks its own focal length and is unreliable for wide lenses.
-    """
-    half = cv2.Rodrigues(-cv2.Rodrigues(R)[0] / 2)[0]
-    u = half @ t
-    u = u / np.linalg.norm(u)
-    axis = np.cross(u, [np.sign(u[0]), 0.0, 0.0])
-    s = np.linalg.norm(axis)
-    W = cv2.Rodrigues(axis / s * np.arcsin(s))[0] if s > 1e-12 else np.eye(3)
-    return W @ half.T, W @ half
-
-
 def load_calibration(path):
+    """Intrinsics, distortion and T_BS (sensor->body, as EuRoC) of both cameras."""
     with open(path) as f:
         chain = yaml.safe_load(f)
     cams = []
@@ -71,46 +56,31 @@ def load_calibration(path):
         c = chain[name]
         if c["distortion_model"] != "equidistant" or list(c["resolution"]) != list(SIZE):
             sys.exit(f"[ERROR] {path}: expected a 512x512 equidistant {name}")
-        fx, fy, cx, cy = c["intrinsics"]
-        K = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1.0]])
-        cams.append((K, np.array(c["distortion_coeffs"]), np.array(c["T_cam_imu"])))
-    (K0, D0, T0), (K1, D1, T1) = cams
-
-    T10 = T1 @ np.linalg.inv(T0)
-    R0r, R1r = rectifying_rotations(T10[:3, :3], T10[:3, 3])
-    t_rect = R1r @ T10[:3, 3]
-    if not (np.allclose(R0r, R1r @ T10[:3, :3], atol=1e-9)
-            and np.allclose(t_rect[1:], 0.0, atol=1e-9) and t_rect[0] < 0):
-        sys.exit("[ERROR] rectification failed: baseline is not along +x")
-
-    P = np.array([[FOCAL, 0, CENTER], [0, FOCAL, CENTER], [0, 0, 1.0]])
-    maps = [cv2.fisheye.initUndistortRectifyMap(K, D, R, P, SIZE, cv2.CV_32FC1)
-            for K, D, R in ((K0, D0, R0r), (K1, D1, R1r))]
-
-    # Extrinsics of the rectified pair, as sensor->body like EuRoC's T_BS.
-    T_rect = np.eye(4)
-    T_rect[:3, :3] = R0r
-    T_rect = T_rect @ T0
-    shift = np.eye(4)
-    shift[0, 3] = t_rect[0]
-    return maps, np.linalg.inv(T_rect), np.linalg.inv(shift @ T_rect)
+        cams.append({"intrinsics": list(c["intrinsics"]),
+                     "distortion": list(c["distortion_coeffs"]),
+                     "T_BS": np.linalg.inv(np.array(c["T_cam_imu"]))})
+    return cams
 
 
-def check_config(path, T_BS0, T_BS1):
+def check_config(path, cams):
     with open(path) as f:
         cam = yaml.safe_load(f)["camera"]
     same = (cam["image_width"], cam["image_height"]) == SIZE
-    for c in (cam["cam0"], cam["cam1"]):
-        same &= np.allclose([c["fx"], c["fy"], c["cx"], c["cy"]],
-                            [FOCAL, FOCAL, CENTER, CENTER])
-        same &= np.allclose(c["distortion"], 0.0)
-    for key, T in (("T_BS0", T_BS0), ("T_BS1", T_BS1)):
-        same &= np.allclose(np.reshape(cam[key], (4, 4)), T, atol=1e-7)
+    for key, c in (("cam0", cams[0]), ("cam1", cams[1])):
+        cfg = cam[key]
+        same &= cfg.get("model") == "equidistant"
+        same &= np.allclose([cfg["fx"], cfg["fy"], cfg["cx"], cfg["cy"]], c["intrinsics"])
+        same &= np.allclose(cfg["distortion"], c["distortion"])
+    for key, c in (("T_BS0", cams[0]), ("T_BS1", cams[1])):
+        same &= np.allclose(np.reshape(cam[key], (4, 4)), c["T_BS"], atol=1e-7)
     if not same:
-        print(f"[ERROR] {path} does not match this sequence's calibration. Expected:",
-              file=sys.stderr)
-        print(f"T_BS0: {T_BS0.ravel().tolist()}\nT_BS1: {T_BS1.ravel().tolist()}",
-              file=sys.stderr)
+        print(f"[ERROR] {path} does not match this sequence's calibration. Expected "
+              "model: equidistant and:", file=sys.stderr)
+        for key, c in (("cam0", cams[0]), ("cam1", cams[1])):
+            print(f"{key}: intrinsics {c['intrinsics']}, distortion {c['distortion']}",
+                  file=sys.stderr)
+        print(f"T_BS0: {cams[0]['T_BS'].ravel().tolist()}\n"
+              f"T_BS1: {cams[1]['T_BS'].ravel().tolist()}", file=sys.stderr)
         sys.exit(1)
 
 
@@ -119,20 +89,17 @@ def check_config(path, T_BS0, T_BS1):
 # ---------------------------------------------------------------------------
 
 def convert_image(job):
-    src, dst, cam = job
-    img = cv2.imread(src, cv2.IMREAD_UNCHANGED)
+    src, dst = job
+    # The same conversion the runner applies to a 16-bit image (scale by 1/256 with
+    # rounding), so the converted sequence gives it exactly the pixels of the original.
+    img = cv2.imread(src, cv2.IMREAD_GRAYSCALE)
     if img is None:
         raise RuntimeError(f"cannot read {src}")
-    if img.dtype == np.uint16:
-        img = (img >> 8).astype(np.uint8)
-    out = cv2.remap(img, *_maps[cam], cv2.INTER_LINEAR)
-    if not cv2.imwrite(dst, out, [cv2.IMWRITE_PNG_COMPRESSION, 1]):
+    if not cv2.imwrite(dst, img, [cv2.IMWRITE_PNG_COMPRESSION, 1]):
         raise RuntimeError(f"cannot write {dst}")
 
 
-def _init_worker(maps):
-    global _maps
-    _maps = maps
+def _init_worker():
     cv2.setNumThreads(1)
 
 
@@ -148,8 +115,17 @@ def read_csv(path):
     return np.array([int(r[0]) for r in rows], dtype=np.int64), [r[1:] for r in rows]
 
 
-def fit_velocity(t, p, half_window=3):
-    """Slope at each sample of a quadratic fitted to its neighbours."""
+VELOCITY_HALF_WINDOW = 3  # mocap samples on each side of the velocity fit (120 Hz: 25 ms)
+
+
+def fit_velocity(t, p, half_window=VELOCITY_HALF_WINDOW):
+    """Slope at each sample of a quadratic fitted to its neighbours.
+
+    Within half_window samples of either end the window is one-sided and the slope is an
+    extrapolation, which amplifies the mocap noise: the first sample of room 3 is about
+    1 mm off and gets 0.18 m/s instead of about 0.02 m/s.  ground_truth_at leaves out
+    those edges.
+    """
     v = np.zeros_like(p)
     for i in range(len(t)):
         lo, hi = max(0, i - half_window), min(len(t), i + half_window + 1)
@@ -183,7 +159,9 @@ def ground_truth_at(stamps, mocap_csv, max_gap):
     hi = np.clip(np.searchsorted(t, tc), 1, len(t) - 1)
     lo = hi - 1
     gap = t[hi] - t[lo]
-    ok = (tc >= t[0]) & (tc <= t[-1]) & (gap <= max_gap)
+    # Only where the velocity fit is centred (see fit_velocity)
+    k = VELOCITY_HALF_WINDOW
+    ok = (tc >= t[k]) & (tc <= t[-1 - k]) & (gap <= max_gap)
     w = ((tc - t[lo]) / gap)[:, None]
     state = np.hstack([(1 - w) * p[lo] + w * p[hi], slerp(q[lo], q[hi], w),
                        (1 - w) * v[lo] + w * v[hi]])
@@ -205,8 +183,7 @@ def main():
     ap.add_argument("--jobs", type=int, default=os.cpu_count())
     args = ap.parse_args()
 
-    maps, T_BS0, T_BS1 = load_calibration(args.src / "dso" / "camchain.yaml")
-    check_config(args.config, T_BS0, T_BS1)
+    check_config(args.config, load_calibration(args.src / "dso" / "camchain.yaml"))
 
     src, dst = args.src / "mav0", args.dst / "mav0"
     jobs = []
@@ -216,11 +193,10 @@ def main():
         (dst / name / "data.csv").write_text(text)
         stamps, cols = read_csv(src / name / "data.csv")
         files = [c[0].strip() for c in cols]
-        jobs += [(str(src / name / "data" / f), str(dst / name / "data" / f), cam)
-                 for f in files]
+        jobs += [(str(src / name / "data" / f), str(dst / name / "data" / f)) for f in files]
         if cam == 0:
             cam0_stamps = stamps
-    with Pool(args.jobs, initializer=_init_worker, initargs=(maps,)) as pool:
+    with Pool(args.jobs, initializer=_init_worker) as pool:
         pool.map(convert_image, jobs, chunksize=50)
 
     (dst / "imu0").mkdir(parents=True, exist_ok=True)
