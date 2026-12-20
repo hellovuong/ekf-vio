@@ -27,15 +27,17 @@ namespace ekf_vio {
 //  Z δθ = −(δb_a + n̄_a)/g, so the tilt error is a function of the accel-bias error,
 //
 //    δθ⊥  = Z (δb_a + n̄_a) / g
-//    P_θθ = Z (P_ba + C_a) Zᵀ / g²  + σ_yaw² I,     P_θ,ba = Z P_ba / g
+//    P_θθ = Z (P_ba + C_a) Zᵀ / g²  + σ_yaw² ẑẑᵀ,   P_θ,ba = Z P_ba / g
+//
+//  (with accel intrinsics, Z (I + D_a) in place of Z)
 //
 //  and P0 is not diagonal: tilt and horizontal accel bias are fully correlated until
 //  motion separates them.  The accel-bias prior dominates (0.1 m/s² → 0.58°).
 //
 //  C_a and C_g are the variances of the window means.  They are measured from the spread of
-//  the sub-window means, not taken from the noise densities: a platform at rest can vibrate
-//  (EuRoC with the rotors on: accel sample σ up to 1.1 m/s², 40 × the white noise), and the
-//  vibration is not white.  The densities give a lower bound.
+//  ten sub-window means (9 degrees of freedom), not taken from the noise densities: a platform at
+//  rest can vibrate (EuRoC with the rotors on: accel sample σ up to 1.1 m/s², 40 × the white
+//  noise), and the vibration is not white.  The densities give a lower bound.
 //
 //  Rest is detected by the camera and confirmed by the IMU:
 //    - median displacement of the tracked features below a threshold, first to last frame
@@ -48,9 +50,9 @@ class StaticInitializer {
  public:
   struct Params {
     double window = 1.0;              // s, length of the rest window
-    int sub_windows = 5;              // sub-windows for the spread of the means
-    double max_gyro_spread = 0.01;    // rad/s, σ of the sub-window gyro means, per axis
-    double max_accel_spread = 0.1;    // m/s², σ of the sub-window accel means, per axis
+    int sub_windows = 10;             // sub-windows for the spread of the means, at least 2
+    double max_gyro_spread = 0.02;    // rad/s, σ of the sub-window gyro means, per axis
+    double max_accel_spread = 0.15;   // m/s², σ of the sub-window accel means, per axis
     double max_gravity_error = 0.5;   // m/s², |‖ā‖ − g|
     double max_feature_motion = 1.0;  // px, median displacement of the tracked features
     int min_features = 10;            // features tracked through the window

@@ -96,8 +96,8 @@ struct InitializationConfig {
   Mode mode = Mode::kGroundTruth;
   // Rest window (mode static); see StaticInitializer::Params
   double window = 1.0;
-  double max_gyro_spread = 0.01;
-  double max_accel_spread = 0.1;
+  double max_gyro_spread = 0.02;
+  double max_accel_spread = 0.15;
   double max_gravity_error = 0.5;
   double max_feature_motion = 1.0;
   int min_features = 10;

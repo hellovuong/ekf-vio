@@ -3,6 +3,7 @@
 
 #include "ekf_vio/static_initializer.hpp"
 
+#include "ekf_vio/imu_propagator.hpp"
 #include "ekf_vio/math_utils.hpp"
 
 #include <Eigen/Eigenvalues>
@@ -11,6 +12,7 @@
 #include <gtest/gtest.h>
 #include <numbers>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -136,19 +138,59 @@ TEST(StaticInitializerTest, AccelBiasMovesTiltAsTheCrossCovarianceSays) {
   EXPECT_NEAR(r.tilt_sigma, 0.1 / GRAVITY, 1e-3);
 }
 
+// With accel intrinsics in the prior, ẑ is built from (I + D_a)(ā − b_a0) and the coupling is
+// Z (I + D_a) δb_a / g
+TEST(StaticInitializerTest, AccelIntrinsicsEnterTheCrossCovariance) {
+  ekf_vio::ImuState prior;
+  prior.d_a << 0.02, -0.01, -0.015, 0.008, 0.012, 0.01;
+  const StaticInitializer init(StaticInitializer::Params{}, prior);
+  const Eigen::Matrix3d Ta =
+      Eigen::Matrix3d::Identity() + ekf_vio::ImuPropagator::accelMatrix(prior.d_a);
+  const Sophus::SO3d R = Sophus::SO3d::exp(Eigen::Vector3d(-0.3, 0.5, 0.2));
+  const Eigen::Vector3d b_a(0.02, 0.04, -0.03);
+  // a = Ta (a_meas − b_a) = g Rᵀe_z
+  const Eigen::Vector3d a_mean =
+      Ta.inverse() * (R.inverse() * Eigen::Vector3d(0, 0, GRAVITY)) + b_a;
+  const auto r =
+      init.solve(a_mean, Eigen::Vector3d::Zero(), Eigen::Matrix3d::Zero(), Eigen::Matrix3d::Zero());
+  const Eigen::Vector3d z = r.x0.T_wb.so3().inverse() * Eigen::Vector3d::UnitZ();
+  const Eigen::Matrix3d J = ekf_vio::math::skew(z) * Ta / GRAVITY;
+  EXPECT_LT((tiltError(r.x0.T_wb.so3(), R) - J * b_a).norm(), 2e-5);
+  EXPECT_LT((r.P0.block<3, 3>(6, 12) - J * 0.01).norm(), 1e-12);
+}
+
 TEST(StaticInitializerTest, CovarianceIsSymmetricPositiveDefinite) {
-  StaticInitializer init(StaticInitializer::Params{});
+  StaticInitializer::Params p;
+  const StaticInitializer init(p);
   const auto r = init.solve(Eigen::Vector3d(1.0, -2.0, 9.5), Eigen::Vector3d::Zero(),
                             Eigen::Matrix3d::Identity() * 1e-6, Eigen::Matrix3d::Identity() * 1e-8);
   EXPECT_LT((r.P0 - r.P0.transpose()).norm(), 1e-15);
   const Eigen::SelfAdjointEigenSolver<ekf_vio::ImuMat> es(r.P0);
   EXPECT_GT(es.eigenvalues().minCoeff(), 0.0);
+
+  // The yaw variance is the variance about ẑ only: it adds nothing to the tilt
+  const Eigen::Vector3d z = r.x0.T_wb.so3().inverse() * Eigen::Vector3d::UnitZ();
+  const Eigen::Matrix3d P_tt = r.P0.block<3, 3>(6, 6);
+  EXPECT_NEAR(z.dot(P_tt * z), p.yaw_var, 1e-15);
+  p.yaw_var = 0.0;
+  const auto r0 = StaticInitializer(p).solve(
+      Eigen::Vector3d(1.0, -2.0, 9.5), Eigen::Vector3d::Zero(), Eigen::Matrix3d::Identity() * 1e-6,
+      Eigen::Matrix3d::Identity() * 1e-8);
+  const Eigen::Vector3d u = z.unitOrthogonal();
+  EXPECT_NEAR(u.dot(P_tt * u), u.dot(r0.P0.block<3, 3>(6, 6) * u), 1e-15);
+}
+
+TEST(StaticInitializerTest, NeedsTwoSubWindows) {
+  StaticInitializer::Params p;
+  p.sub_windows = 1;  // the variance of the means would divide by zero
+  EXPECT_THROW(StaticInitializer{p}, std::invalid_argument);
+  p.sub_windows = 2;
+  EXPECT_NO_THROW(StaticInitializer{p});
 }
 
 // Monte Carlo: the errors of (tilt, b_g, b_a) are distributed as P0 says
 TEST(StaticInitializerTest, ErrorsAreConsistentWithCovariance) {
-  StaticInitializer::Params p;
-  p.yaw_var = 1e-12;  // no floor on the tilt, so that P0 is the exact error covariance
+  const StaticInitializer::Params p;  // the production covariance
   std::mt19937 rng(42);
   std::normal_distribution<double> n(0.0, 1.0);
   const int trials = 1000;
@@ -191,10 +233,15 @@ TEST(StaticInitializerTest, ErrorsAreConsistentWithCovariance) {
   RecordProperty("nees", std::to_string(nees));
   std::cout << "mean NEES (8 dof) " << nees << ", tilt RMS per axis " << tilt_rms_deg << " deg, "
             << inside_3sigma << "/" << trials << " inside 3 sigma\n";
-  // 8 degrees of freedom.  The noise part of P0 is at least the measured spread, so P0 can be
-  // a little larger than the true covariance (NEES below 8), never much smaller.
-  EXPECT_GT(nees, 6.0);
-  EXPECT_LT(nees, 8.5);
+  // 8 degrees of freedom, expected mean 7.02:
+  //  - b_a (3): the prior, exact                                              3
+  //  - tilt given b_a (2): C_a = max(s², σ²/T) with s² ~ σ² χ²₉/9 (10 sub-windows);
+  //    E[σ² / max(s², σ²)] = 0.888                                            2 × 0.888
+  //  - b_g (3): the same, and P0 adds the Earth rate, absent here:
+  //    (7.29e-5)² / (1.70e-4)² = 18 %                                         3 × 0.888 / 1.18
+  // The standard deviation of the mean over 1000 trials is √(2·8/1000) = 0.13.
+  EXPECT_GT(nees, 6.6);
+  EXPECT_LT(nees, 7.5);
   EXPECT_GE(inside_3sigma, trials * 99 / 100);                    // gate of phase 1
   EXPECT_NEAR(tilt_rms_deg, 0.1 / GRAVITY * 180.0 / M_PI, 0.05);  // 0.58 deg: the bias prior
 }

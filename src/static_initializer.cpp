@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <ekf_vio/math_utils.hpp>
+#include <stdexcept>
 #include <utility>
 
 namespace ekf_vio {
@@ -17,7 +18,11 @@ constexpr double kEarthRate = 7.292e-5;  // rad/s, not modelled: part of the gyr
 }  // namespace
 
 StaticInitializer::StaticInitializer(const Params& params, ImuState prior)
-    : params_(params), prior_(std::move(prior)) {}
+    : params_(params), prior_(std::move(prior)) {
+  // The variance of the means needs at least two sub-window means (division by k − 1)
+  if (params_.sub_windows < 2)
+    throw std::invalid_argument("StaticInitializer: sub_windows must be at least 2");
+}
 
 void StaticInitializer::addImu(const ImuData& imu) {
   imu_.push_back(imu);
@@ -151,17 +156,21 @@ StaticInitializer::Result StaticInitializer::solve(const Eigen::Vector3d& accel_
   const Eigen::Matrix3d P_ba =
       Eigen::Matrix3d::Identity() * (params_.accel_bias_sigma * params_.accel_bias_sigma);
   const Eigen::Matrix3d I3 = Eigen::Matrix3d::Identity();
+  // ẑ is built from Ta (ā − b_a0), so the errors enter as Ta (δb_a + n̄_a):
+  //   δθ⊥ = Z Ta (δb_a + n̄_a) / g
+  const Eigen::Matrix3d J = Z * Ta / g;
   ImuMat P = ImuMat::Zero();
   P.block<3, 3>(0, 0) = I3 * params_.position_var;
   P.block<3, 3>(3, 3) = I3 * (params_.velocity_sigma * params_.velocity_sigma);
-  P.block<3, 3>(6, 6) = Z * (P_ba + C_a) * Z.transpose() / (g * g) + I3 * params_.yaw_var;
-  P.block<3, 3>(6, 12) = Z * P_ba / g;
+  // Yaw is the rotation about ẑ in the body frame: its variance does not touch the tilt
+  P.block<3, 3>(6, 6) = J * (P_ba + C_a) * J.transpose() + params_.yaw_var * z * z.transpose();
+  P.block<3, 3>(6, 12) = J * P_ba;
   P.block<3, 3>(12, 6) = P.block<3, 3>(6, 12).transpose();
   P.block<3, 3>(9, 9) = C_g + I3 * (kEarthRate * kEarthRate);
   P.block<3, 3>(12, 12) = P_ba;
   P.block<3, 3>(15, 15) = I3 * params_.gyro_scale_var;
   r.P0 = P;
-  r.tilt_sigma = std::sqrt(((P_ba(0, 0) + C_a.diagonal().maxCoeff()) / (g * g)) + params_.yaw_var);
+  r.tilt_sigma = std::sqrt((P_ba(0, 0) + C_a.diagonal().maxCoeff()) / (g * g));
   return r;
 }
 

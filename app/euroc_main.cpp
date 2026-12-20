@@ -601,8 +601,8 @@ int main(int argc, char** argv) {
         const auto t2 = Clock::now();
 
         // ── Initialisation from a window at rest ─────────────────────────
-        // The tracker runs from the first frame; the filter starts at the last frame of the
-        // first window in which neither the image nor the IMU means move.
+        // The tracker runs from the first frame and keeps its tracks; the filter starts at the
+        // last frame of the first window in which neither the image nor the IMU means move.
         if (!initialized) {
           const auto init = static_init->addFrame(stereo.timestamp, frame.features);
           if (!init) {
@@ -620,9 +620,6 @@ int main(int argc, char** argv) {
             }
             return;
           }
-          // Tracks start with the filter, as in a ground-truth start.  Features carried through
-          // the rest window made V2_01_easy twice as inaccurate (ATE 0.121 m against 0.062 m).
-          tracker = StereoTracker(cam, tracker_params);
           estimator.initialize(init->x0, init->P0);
           initialized = true;
           const Eigen::Vector3d z = init->x0.T_wb.so3().inverse() * Eigen::Vector3d::UnitZ();

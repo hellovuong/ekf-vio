@@ -1164,30 +1164,40 @@ v   = 0,   b_a = b_a0
 ```
 
 **Covariance.** With `R_true = R̂ Exp(δθ)` and `Z = [ẑ]×`, linearising the accelerometer equation
-gives `Z δθ = −(δb_a + n̄_a)/g`. The tilt error is therefore a function of the accel-bias error:
+gives `g Z δθ = −(I + D_a)(δb_a + n̄_a)`. The tilt error is therefore a function of the accel-bias
+error. With `J = Z (I + D_a) / g`:
 
 ```
-δθ⊥  = Z (δb_a + n̄_a) / g
-P_θθ = Z (P_ba + C_a) Zᵀ / g² + σ_yaw² I        P_θ,ba = Z P_ba / g
+δθ⊥  = J (δb_a + n̄_a)
+P_θθ = J (P_ba + C_a) Jᵀ + σ_yaw² ẑẑᵀ          P_θ,ba = J P_ba
 P_bg = C_g + ω_E² I                             P_vv = σ_v² I
 ```
 
 `P0` is not diagonal: tilt and horizontal accel bias are fully correlated until motion separates
-them, and the filter then corrects both at once. The accel-bias prior sets the tilt accuracy
-(0.1 m/s² → 0.58°); averaging noise adds 0.012° over 1 s. `ω_E` = 7.3×10⁻⁵ rad/s is the Earth
-rate, which the model ignores. Dropping the cross term on V2_01_easy doubles the ATE (0.24 m
-against 0.12 m, both with the tracker carried over, see below).
+them, and the filter then corrects both at once. The Schur complement of the `[θ, b_a]` block is
+`J C_a Jᵀ + σ_yaw² ẑẑᵀ`, so `P0` is positive definite for any `P_ba`, and a looser bias prior
+widens only the correlated direction. Yaw is the rotation about `ẑ`: its variance does not
+touch the tilt. `ω_E` = 7.3×10⁻⁵ rad/s is the Earth rate, which the model ignores.
 
-`C_a` and `C_g` are the variances of the window means. They are **measured**, from the spread of
-five sub-window means, with the white-noise value `σ²/T` as lower bound. A platform at rest can
+**Accel-bias prior.** It sets the tilt accuracy: `σ_tilt = σ_ba / g`. `accel_bias_sigma` is the
+turn-on bias spread of the sensor: 0.2 m/s² for the ADIS16448 of EuRoC (20 mg), which gives
+1.17°. The biases the filter converges to on V1_01, V1_02 and V2_01 are within 0.17 m/s² per
+axis. The ground-truth bias of V1_01 (0.55 m/s² on y) is not a reference: the filter settles at
+0.12–0.17 m/s² (σ 0.008) from a ground-truth start as well, and the difference, about 0.4 m/s²,
+is 2.4° of tilt, the size of the offset between the ground-truth attitude of V1_01 and the
+filter's (1.7–2.9° throughout the sequence).
+
+**Variance of the means.** `C_a` and `C_g` are **measured**, from the spread of ten sub-window
+means (9 degrees of freedom; with five, one start in five would underestimate the variance by
+more than 2.5×), with the white-noise value `σ²/T` as lower bound. A platform at rest can
 vibrate: EuRoC stands still for about 4 s with the rotors on, and the accelerometer sample σ is
-0.2–1.1 m/s² (white noise alone: 0.028), the gyro's 0.014–0.08 rad/s. The 0.2 s means are steady
+0.2–1.1 m/s² (white noise alone: 0.028), the gyro's 0.014–0.08 rad/s. The 0.1 s means are steady
 all the same:
 
-| | at rest (V1_01, V1_02, V2_01, first 4 s) | moving |
+| | at rest (V1_01, V1_02, V2_01, first 3–4 s) | moving |
 |---|---|---|
-| σ of the 0.2 s gyro means | ≤ 0.005 rad/s | ≥ 0.04 rad/s |
-| σ of the 0.2 s accel means | ≤ 0.05 m/s² | 0.12–1.0 m/s² |
+| σ of the 0.1 s gyro means | ≤ 0.013 rad/s | ≥ 0.030 rad/s |
+| σ of the 0.1 s accel means | ≤ 0.12 m/s² | 0.07–1.0 m/s² |
 | median feature displacement over 1 s | 0.1–1.3 px | > 2 px within 0.25 s |
 
 **Detection.** Rest is decided by the camera and confirmed by the IMU, over a sliding window
@@ -1197,27 +1207,26 @@ to frame, is below `max_feature_motion`; the spreads above are below `max_gyro_s
 constant velocity is invisible to the IMU. The IMU sample variance is not tested, because of
 the vibration.
 
-**Checks.** Simulation, 1000 starts with random attitude and biases: tilt RMS 0.585° per axis
-(predicted 0.584°), 99.4 % of tilt errors inside 3σ, mean NEES of (tilt, `b_g`, `b_a`) 6.98 for
-8 degrees of freedom (below 8 because the measured `C` is never below the true noise).
+**Checks.** Simulation, 1000 starts with random attitude and biases drawn from the prior: tilt
+RMS 0.585° per axis (predicted 0.584° for σ_ba = 0.1), 99.4 % of tilt errors inside 3σ. The mean
+NEES of (tilt, `b_g`, `b_a`) is 7.09 for 8 degrees of freedom, against 7.02 expected:
+`E[σ²/max(s², σ²)]` = 0.888 for the five components whose variance is measured, and the Earth
+rate, absent in the simulation, adds 18 % to the `b_g` variance (2·0.888 + 3·0.888/1.18 + 3).
 
-EuRoC, ATE / 10-frame rotation RPE:
+EuRoC, ATE over 11 start frames (every second frame over 1 s, the same frames for both columns),
+mean ± standard deviation:
 
-| Sequence | Ground-truth start | Ground-truth start, `P0` as loose as a rest start | Start from rest |
-|---|---|---|---|
-| V1_01_easy | 0.076 m / 0.24° | 0.079 m / 0.26° | 0.074 m / 0.29° |
-| V1_02_medium | 0.071 m / 0.20° | 0.075 m / 0.22° | 0.066 m / 0.22° |
-| V2_01_easy | 0.061 m / 0.12° | 0.051 m / 0.16° | 0.062 m / 0.20° |
+| Sequence | Ground-truth start | Start from rest |
+|---|---|---|
+| V1_01_easy | 0.078 ± 0.010 m | 0.082 ± 0.008 m |
+| V1_02_medium | 0.070 ± 0.004 m | 0.075 ± 0.006 m |
+| V2_01_easy | 0.079 ± 0.027 m | 0.079 ± 0.025 m |
 
-The middle column uses 0.6° tilt, 0.1 m/s² accel bias, 2×10⁻³ rad/s gyro bias and 2 cm/s. The
-tilt the rest window finds differs from the ground truth by 0.5–2.8° (V1_01: the ground-truth
-accel bias there is 0.55 m/s²), but the ground-truth attitude is not a reference at this level:
-on V2_01 a filter started on it moves 0.4–1.0° away from it with a tilt σ of 0.05°.
-
-The tracker is restarted when the filter starts. With the features of the rest window carried
-over, V2_01_easy gave 0.121 m, and still 0.118 m with attitude, biases and velocity replaced by
-the ground truth; with the restart 0.062 m. The start values are not the cause. The mechanism
-is not identified.
+A single run says little: on V2_01 a ground-truth start gives 0.043 to 0.123 m depending on the
+start frame alone. The start from rest costs 0 to 7 % of ATE. Whether the tracker keeps the
+features of the rest window or is restarted with the filter makes no difference (V2_01: 0.079 ±
+0.025 m against 0.084 ± 0.028 m), nor does restarting it 1 s after a ground-truth start (0.076 ±
+0.020 m).
 
 A start in motion (all TUM-VI sequences) needs the dynamic path, which is not implemented yet.
 

@@ -92,8 +92,9 @@ initialization:
     max_feature_motion: 1.0   # px, median feature displacement over the window. With the
                               # rotors on it is 0.1-1.3 px at rest and above 2 px once moving
     min_features:       10    # features tracked through the window (V1_02 has 12-14)
-    max_gyro_spread:    0.01  # rad/s, σ of the 0.2 s means (at rest ≤ 0.005, moving ≥ 0.04)
-    max_accel_spread:   0.1   # m/s², σ of the 0.2 s means (at rest ≤ 0.05)
+    max_gyro_spread:    0.02  # rad/s, σ of the 0.1 s means (at rest ≤ 0.013, moving ≥ 0.03)
+    max_accel_spread:   0.15  # m/s², σ of the 0.1 s means (at rest ≤ 0.12)
     max_gravity_error:  0.5   # m/s², |mean accel norm − g|
     velocity_sigma:     0.02  # m/s, velocity the image test leaves open
-    accel_bias_sigma:   0.1   # m/s², prior of the accel bias; sets the tilt σ (0.58°)
+    accel_bias_sigma:   0.2   # m/s², prior of the accel bias: the turn-on bias spread of the
+                              # ADIS16448 (20 mg). Sets the tilt σ (1.17°)
