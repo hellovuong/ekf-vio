@@ -20,27 +20,68 @@ bool curvePoint(const StereoRig& rig, const Eigen::Vector3d& b, double lambda,
   return rig.cam1.project(p, uv);
 }
 
-// Zero-mean normalised cross-correlation of two equally sized float patches
-double zncc(const cv::Mat& a, const cv::Mat& b) {
-  cv::Scalar ma;
-  cv::Scalar sa;
-  cv::Scalar mb;
-  cv::Scalar sb;
-  cv::meanStdDev(a, ma, sa);
-  cv::meanStdDev(b, mb, sb);
-  if (sa[0] < 1e-6 || sb[0] < 1e-6) return -1.0;
-  const auto n = static_cast<double>(a.total());
-  const double cov = (a - ma[0]).dot(b - mb[0]) / n;
-  return cov / (sa[0] * sb[0]);
-}
-
-cv::Mat patchAt(const cv::Mat& img, const Eigen::Vector2d& uv, int size) {
-  cv::Mat out;
+void patchAt(const cv::Mat& img, const Eigen::Vector2d& uv, int size, cv::Mat& out) {
   cv::getRectSubPix(img, cv::Size(size, size),
                     cv::Point2f(static_cast<float>(uv.x()), static_cast<float>(uv.y())), out,
                     CV_32F);
+}
+
+// A left patch normalised once: (a − mean) / (std · n), so that the ZNCC with a patch b is
+// Σ â·b / std(b) (the mean of b drops out because Σ â = 0).  Empty if the patch is flat.
+cv::Mat normalisedPatch(const cv::Mat& img, const Eigen::Vector2d& uv, int size) {
+  cv::Mat a;
+  patchAt(img, uv, size, a);
+  cv::Scalar m;
+  cv::Scalar sd;
+  cv::meanStdDev(a, m, sd);
+  if (sd[0] < 1e-6) return {};
+  return (a - m[0]) / (sd[0] * static_cast<double>(a.total()));
+}
+
+// ZNCC of a normalised left patch with the right patch at uv; `buf` is reused between calls
+double zncc(const cv::Mat& a_hat, const cv::Mat& img, const Eigen::Vector2d& uv, int size,
+            cv::Mat& buf) {
+  if (a_hat.empty()) return -1.0;
+  patchAt(img, uv, size, buf);
+  cv::Scalar m;
+  cv::Scalar sd;
+  cv::meanStdDev(buf, m, sd);
+  if (sd[0] < 1e-6) return -1.0;
+  return a_hat.dot(buf) / sd[0];
+}
+
+struct NearestPoint {
+  double dist = std::numeric_limits<double>::infinity();
+  double signed_dist = 0.0;  // along the normal
+  double lambda = 0.0;
+  std::size_t segment = 0;
+  Eigen::Vector2d normal = Eigen::Vector2d::UnitY();
+};
+
+// Nearest point of a sampled curve (polyline of (λ, pixel)) to uv
+NearestPoint nearestOnPolyline(const std::vector<std::pair<double, Eigen::Vector2d>>& curve,
+                               const Eigen::Vector2d& uv) {
+  NearestPoint out;
+  for (std::size_t j = 0; j + 1 < curve.size(); ++j) {
+    const Eigen::Vector2d a = curve[j].second;
+    const Eigen::Vector2d d = curve[j + 1].second - a;
+    const double len2 = d.squaredNorm();
+    const double t = len2 > 0.0 ? std::clamp((uv - a).dot(d) / len2, 0.0, 1.0) : 0.0;
+    const Eigen::Vector2d q = a + (t * d);
+    const double dist = (uv - q).norm();
+    if (dist < out.dist) {
+      out.dist = dist;
+      out.segment = j;
+      out.lambda = curve[j].first + (t * (curve[j + 1].first - curve[j].first));
+      if (len2 > 0.0) out.normal = Eigen::Vector2d(-d.y(), d.x()) / std::sqrt(len2);
+      out.signed_dist = (uv - q).dot(out.normal);
+    }
+  }
   return out;
 }
+
+constexpr double kCoarseStep = 4.0;  // px
+constexpr double kFineStep = 0.5;    // px
 
 }  // namespace
 
@@ -100,11 +141,13 @@ std::vector<GuidedMatch> matchLeftToRight(const cv::Mat& left, const cv::Mat& ri
   std::vector<cv::Point2f> lk_left;
   std::vector<cv::Point2f> lk_right;
   std::vector<std::size_t> lk_index;
+  cv::Mat rbuf;  // right patch, reused
 
   // 1. Seed along the curve
   for (std::size_t i = 0; i < n; ++i) {
     if (!rig.cam0.inImage(left_px[i], margin) || !rig.cam0.unproject(left_px[i], rays[i])) continue;
-    lpatch[i] = patchAt(left, left_px[i], params.patch);
+    lpatch[i] = normalisedPatch(left, left_px[i], params.patch);
+    if (lpatch[i].empty()) continue;  // flat patch: nothing to match
     double lo = 0.0;
     double hi = lambda_max;
     const bool seeded = i < seeds.size() && seeds[i] > 0.0;
@@ -117,7 +160,7 @@ std::vector<GuidedMatch> matchLeftToRight(const cv::Mat& left, const cv::Mat& ri
     Eigen::Vector2d best_uv;
     for (const auto& [lambda, uv] : curve) {
       if (!rig.cam1.inImage(uv, margin)) continue;
-      const double s = zncc(lpatch[i], patchAt(right, uv, params.patch));
+      const double s = zncc(lpatch[i], right, uv, params.patch, rbuf);
       if (s > best) {
         best = s;
         best_uv = uv;
@@ -145,26 +188,23 @@ std::vector<GuidedMatch> matchLeftToRight(const cv::Mat& left, const cv::Mat& ri
     GuidedMatch& m = out[i];
     m.uv_r = Eigen::Vector2d(lk_right[k].x, lk_right[k].y);
     if (!rig.cam1.inImage(m.uv_r, margin)) continue;
-    m.zncc = zncc(lpatch[i], patchAt(right, m.uv_r, params.patch));
-    // Nearest point of the curve: densest sampling over the full range, then the segment
-    const auto curve = sampleEpipolarCurve(rig, rays[i], 0.0, lambda_max, 0.5);
-    double best_d = std::numeric_limits<double>::infinity();
-    Eigen::Vector2d normal = Eigen::Vector2d::UnitY();
-    for (std::size_t j = 0; j + 1 < curve.size(); ++j) {
-      const Eigen::Vector2d a = curve[j].second;
-      const Eigen::Vector2d d = curve[j + 1].second - a;
-      const double len2 = d.squaredNorm();
-      const double t = len2 > 0.0 ? std::clamp((m.uv_r - a).dot(d) / len2, 0.0, 1.0) : 0.0;
-      const Eigen::Vector2d q = a + t * d;
-      const double dist = (m.uv_r - q).norm();
-      if (dist < best_d) {
-        best_d = dist;
-        m.lambda = curve[j].first + (t * (curve[j + 1].first - curve[j].first));
-        if (len2 > 0.0) normal = Eigen::Vector2d(-d.y(), d.x()) / std::sqrt(len2);
-        m.curve_dist = (m.uv_r - q).dot(normal);
-      }
-    }
-    if (!std::isfinite(best_d)) continue;
+    m.zncc = zncc(lpatch[i], right, m.uv_r, params.patch, rbuf);
+    // Nearest point of the curve: a coarse sampling of the full range finds the segment, a
+    // 0.5 px sampling of it and its neighbours gives the point.  A coarse segment is within its
+    // sagitta (well under a pixel at 4 px steps) of the curve, so the nearest point lies in it
+    // or next to it.
+    const auto coarse = sampleEpipolarCurve(rig, rays[i], 0.0, lambda_max, kCoarseStep);
+    const NearestPoint near = nearestOnPolyline(coarse, m.uv_r);
+    if (!std::isfinite(near.dist)) continue;
+    const std::size_t j0 = near.segment > 0 ? near.segment - 1 : 0;
+    const std::size_t j1 = std::min(near.segment + 2, coarse.size() - 1);
+    const auto fine =
+        sampleEpipolarCurve(rig, rays[i], coarse[j0].first, coarse[j1].first, kFineStep);
+    const NearestPoint best = nearestOnPolyline(fine, m.uv_r);
+    if (!std::isfinite(best.dist)) continue;
+    m.lambda = best.lambda;
+    m.curve_dist = best.signed_dist;
+    const Eigen::Vector2d normal = best.normal;
     // σ_e² = nᵀ J P_S Jᵀ n,  J = ∂c/∂(θ_S, p_S) by central differences
     double var = 0.0;
     if (P_S != nullptr) {
