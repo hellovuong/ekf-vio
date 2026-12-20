@@ -16,22 +16,25 @@
 - **IMU intrinsics**: gyro misalignment (6) and accelerometer scale and misalignment (6, lower
   triangular), with Γ integrated alongside Φ. Bias, scale and intrinsics columns use one
   first-estimate point (§2, §5.2, §10.7, §14).
-- **Raw fisheye input**: `config/tumvi_room_raw.yaml` and `prepare_tumvi.py --raw`. Left-to-right
-  matching runs along the epipolar curve of the filter's left-right transform, gated by its covariance (§15).
+- **TUM-VI runs on the raw fisheye images only.** `prepare_tumvi.py` no longer rectifies: it writes
+  the images as 8-bit PNGs and checks the equidistant camera block of `config/tumvi_room.yaml`
+  against `dso/camchain.yaml`. Left-to-right matching runs along the epipolar curve of the filter's
+  left-right transform, gated by its covariance (§15). EuRoC keeps the rectified pinhole path.
 - **Config changes** (all optional): `imu.gravity`, `estimator.gate_rms_px`, the `calibration:` block,
   `camera.camN.model` (`pinhole` or `equidistant`), `tracker.min_zncc`, `tracker.max_detect_theta`.
   `sigma_pixel` now applies to each of the 4 rows. `config/tumvi_room.yaml` sets gravity 9.8077, the
-  RMS gate, `sigma_pixel` 1.0, 10 keyframes, no landmarks and estimated IMU intrinsics.
+  RMS gate, `sigma_pixel` 1.0, 10 keyframes, no landmarks, and estimates the IMU intrinsics, both
+  camera extrinsics and the time offset.
 - The runner writes `calibration.yaml` when a calibration state is not fixed; `--log-dir` writes
   `state.csv`, `tracks.csv` and `calibration.yaml`.
 - `prepare_tumvi.py` writes ground truth only where the velocity fit window is complete (25 ms is
   lost at each end); room 3's first frame had a velocity error of about 0.2 m/s.
-- TUM-VI magistrale 2 (rectified): ATE 12.1 m → 1.17 m, end yaw error 36.7° → 0.4°. Rooms 1–6 ATE
-  0.152 0.118 0.061 0.070 0.136 0.077 → 0.079 0.070 0.075 0.037 0.082 0.056 m.
+- TUM-VI, ATE from the first frame, before (rectified) → now (fisheye, shipped config): rooms 1–6
+  0.152 0.118 0.061 0.070 0.136 0.077 → 0.079 0.054 0.093 0.032 0.110 0.037 m, magistrale 2
+  12.1 → 3.27 m (2.25 m with the camera calibration fixed).
 - **Known limitations:** calibration and IMU-intrinsics estimates are not repeatable between TUM-VI
-  sequences within their σ, so the camera blocks stay fixed in the configs (§16). The 4-row
-  measurement makes results depend more on the start frame. Raw fisheye input is worse than
-  rectified in rooms 3 and 5 and on magistrale 2.
+  sequences within their σ (§16). The 4-row measurement makes results depend more on the start
+  frame. Room 3 is worse than before the sensor-model work.
 
 ## Unreleased: keyframe window
 

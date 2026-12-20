@@ -39,7 +39,12 @@ The architecture is a **tightly-coupled Error-State EKF** (ES-EKF):
 The full pose is stored as `Sophus::SE3d T_wb` (world←body). `m_g` and `d_a` are constant
 (`calibration.imu_intrinsics`, default `fixed` at zero).
 
-**Calibration states** (section 13), all constant and each block `fixed`, `consider` or `estimate`:
+**Calibration states** (section 13). They have no process noise: prediction changes neither their
+value nor their variance, only camera updates do, because they describe the rig and not its
+motion. Each block is set in the config to one of three modes: `fixed` (the config value, taken as
+exact and never updated), `consider` (the config value is kept, but its prior uncertainty is
+accounted for in every update) or `estimate` (an ordinary filter state, corrected by every
+update).
 
 | Symbol | Size | Description |
 |--------|------|-------------|
@@ -489,11 +494,16 @@ World (w) ←── T_wb ── Body/IMU (I) ←── T_C0_I ── Left camera
 | `T_C0_I = (R_CI, p_CI)` | left camera ← IMU | `StereoRig`, calibration states `θ_CI, p_CI` |
 | `T_C1_C0 = (R_S, p_S)` | right camera ← left camera | `StereoRig`, calibration states `θ_S, p_S` |
 
-For raw fisheye input both rig transforms come from the config: `T_C0_I = T_BS0⁻¹` and
-`T_C1_C0 = T_BS1⁻¹ T_BS0`. For the rectified pair the runner builds the rig of the rectified
-cameras: `T_C0_I` from the rectification, `R_S = I` and `p_S = (−b, 0, 0)`. The filter updates
-either when its block is `estimate` (section 13); for the rectified pair that absorbs the
-residual rectification error.
+For fisheye input (TUM-VI) both rig transforms come from the config: `T_C0_I = T_BS0⁻¹` and
+`T_C1_C0 = T_BS1⁻¹ T_BS0`. For a rectified pinhole pair (EuRoC) the runner builds the rig of the
+rectified cameras: `T_C0_I` from the rectification, `R_S = I` and `p_S = (−b, 0, 0)`. The filter
+updates either when its block is `estimate` (section 13).
+
+**Rigid body.** The right camera ← IMU transform is not a state of its own: it is
+`T_C1_I = T_C1_C0 · T_C0_I`, so whatever the filter estimates, the three sensors stay one rigid
+body. Kalibr's `T_cam1_imu` in `dso/camchain.yaml` is the same composition of its `T_cn_cnm1` and
+`T_cam0_imu` (they agree to 10⁻¹⁵), so it is no independent prior that a separate constraint could
+add.
 
 **World → cameras:**
 ```
@@ -535,11 +545,11 @@ points beyond `max_theta` or where `d(θ)` stops increasing, so `unproject` has 
 z_l = π₀(p_C0),     z_r = π₁(p_C1)          (frames of section 7)
 ```
 
-each row with noise `σ = sigma_pixel`. A feature without a right match (raw fisheye input, section
+each row with noise `σ = sigma_pixel`. A feature without a right match (fisheye input, section
 15) is a left-only observation with the 2 rows `z_l`.
 
 The earlier model used 3 rows, `[u_l, v_l, u_r]`, and assumed `v_r = v_l`. That holds only for a
-perfect rectification. The rectified TUM-VI pair has a residual vertical offset of about 0.24 px
+perfect rectification. The former rectified TUM-VI pair had a residual vertical offset of about 0.24 px
 between the cameras (the 4-row filter splits it into mean `v` residuals of +0.12 px left and
 −0.12 px right). With `v_r` as a row and `T_C1_C0` estimated, the offset is absorbed and the mean
 `v_r` residual in the rooms drops from 0.10–0.16 px to 0.003–0.015 px. The cost is in section 10.8: the left and right vertical
@@ -1094,7 +1104,7 @@ Simulator, all camera blocks estimated: a 5 mm lever arm, 0.2°, 3 ms, 0.3 % foc
 third of the prior except for the lever arm along the optical axis (1.78 mm of 3 mm after 40 s,
 1.12 mm after 160 s).
 
-TUM-VI rectified rooms (ATE m / yaw NEES), before the IMU intrinsics:
+TUM-VI rooms on the former rectified images (ATE m / yaw NEES), before the IMU intrinsics:
 
 | | room1 | room2 | room3 | room4 | room5 | room6 | magistrale 2 ATE |
 |---|---|---|---|---|---|---|---|
@@ -1106,19 +1116,20 @@ The left-right block does what it should: it absorbs the vertical offset of sect
 camera-IMU block is not repeatable: between rooms `p_CI` z ranges from 4.1 to 7.7 mm with σ of
 0.4–0.7 mm, and `θ_CI` x from −0.4 to −5.1 mrad with σ of 0.1–0.2 mrad. The estimates also move
 with the scale states (focal +0.5 % and baseline +0.6–1.0 mm in every room), which is what an
-unmodelled accelerometer scale looks like. So the shipped configs keep every camera block `fixed`;
-section 16 has the reason.
+unmodelled accelerometer scale looks like. Section 16 has the likely reason. Section 15 has the
+results on the fisheye images, where `config/tumvi_room.yaml` now estimates both extrinsics and the
+time offset.
 
 ---
 
 ## 14. IMU Intrinsics: Results
 
-TUM-VI rectified rooms (ATE m / median position NEES / median yaw NEES):
+TUM-VI rooms on the former rectified images (ATE m / median position NEES / median yaw NEES):
 
 | | room1 | room2 | room3 | room4 | room5 | room6 |
 |---|---|---|---|---|---|---|
 | Gravity 9.8077 only | 0.108 / 130 / 9.6 | 0.054 / 30 / 3.4 | 0.067 / 32 / 7.3 | 0.040 / 11 / 0.6 | 0.099 / 82 / 2.2 | 0.079 / 144 / 5.5 |
-| IMU intrinsics estimated (`tumvi_room.yaml`) | 0.079 / 40 / 8.2 | 0.070 / 23 / 2.4 | 0.075 / 20 / 9.1 | 0.037 / 15 / 0.5 | 0.082 / 48 / 2.1 | 0.055 / 27 / 13.2 |
+| IMU intrinsics estimated | 0.079 / 40 / 8.2 | 0.070 / 23 / 2.4 | 0.075 / 20 / 9.1 | 0.037 / 15 / 0.5 | 0.082 / 48 / 2.1 | 0.055 / 27 / 13.2 |
 
 The intrinsics lower the position NEES in five of six rooms (the median over the rooms goes from
 57 to 25) and improve ATE in rooms 1, 4, 5 and 6, but rooms 2 and 3 get worse (0.054 → 0.070 m,
@@ -1139,13 +1150,14 @@ version of the filter, cause unknown).
 
 ---
 
-## 15. Raw Fisheye Front End
+## 15. Fisheye Front End
 
-With `model: equidistant` (`config/tumvi_room_raw.yaml`) the runner skips rectification and
-the tracker works on the raw images with the `StereoRig` of the filter.
+With `model: equidistant` (`config/tumvi_room.yaml`) the runner skips rectification and the
+tracker works on the raw images with the `StereoRig` of the filter. TUM-VI runs only this way;
+the rectified path remains for EuRoC, whose radtan pinhole cameras the runner rectifies itself.
 
 **Detection** keeps to the rays within `tracker.max_detect_theta` of the optical axis: 1.2 rad
-(69°) in the raw config, chosen on the rooms against 57° and 83°.
+(69°) in the TUM-VI config, chosen on the rooms against 57° and 83°.
 
 **Left-to-right matching on the epipolar curve** (`guided_matcher`). A left pixel has the unit ray
 `b = π₀⁻¹(u_l)`. The point at inverse range `λ` on it is `b/λ` in the left camera and
@@ -1175,7 +1187,7 @@ This is where the estimated left-right transform is used for matching.
 On a textured plane rendered through both fisheye models the matcher is accurate to 0.06 px RMS,
 and the curve passes within 8×10⁻⁵ px of the true match for 100 random depths. On TUM-VI 94–97 % of
 room features and 86.5 % on magistrale 2 get a right match. The others stay as left-only features
-(2 rows, section 8). The raw front end takes 5.7 ms per frame.
+(2 rows, section 8). The fisheye front end takes 5.7 ms per frame.
 
 **Outlier rejection** is an essential-matrix RANSAC on normalised coordinates `(x/z, y/z)` of the
 rays. A pixel error grows there by about `1/cos²θ`, so the 1 px threshold is stricter off-axis:
@@ -1185,21 +1197,32 @@ yaw error (2.3° → 4.5°) and raised ATE from 1.37 to 2.22 m. Edge tracks seem
 error, from the calibration or the noise model away from the centre, which the strict gate happens
 to filter. The strict gate stays until that is understood.
 
-**Results** (ATE m / median position NEES / median yaw NEES):
+**Results when the fisheye input was added** (ATE m / median position NEES / median yaw NEES),
+against the former rectified input, camera blocks fixed:
 
 | | room1 | room2 | room3 | room4 | room5 | room6 | magistrale 2 ATE |
 |---|---|---|---|---|---|---|---|
-| Rectified (`tumvi_room.yaml`) | 0.079 / 40 / 8.2 | 0.070 / 23 / 2.4 | 0.075 / 20 / 9.1 | 0.037 / 15 / 0.5 | 0.082 / 48 / 2.1 | 0.055 / 27 / 13.2 | 1.17 m |
-| Raw (`tumvi_room_raw.yaml`) | 0.059 / 12 / 0.9 | 0.071 / 45 / 3.9 | 0.080 / 32 / 3.6 | 0.031 / 7 / 16 | 0.115 / 210 / 1.5 | 0.039 / 6 / 0.6 | 1.37 m |
+| Rectified | 0.079 / 40 / 8.2 | 0.070 / 23 / 2.4 | 0.075 / 20 / 9.1 | 0.037 / 15 / 0.5 | 0.082 / 48 / 2.1 | 0.055 / 27 / 13.2 | 1.17 m |
+| Fisheye | 0.059 / 12 / 0.9 | 0.071 / 45 / 3.9 | 0.080 / 32 / 3.6 | 0.031 / 7 / 16 | 0.115 / 210 / 1.5 | 0.039 / 6 / 0.6 | 1.37 m |
 
-These were measured when the fisheye front end was added. After the later review changes (matcher
-speed-up, first-estimate fix, output at exposure time) the raw ATE is 0.059 / 0.071 / 0.080 / 0.031 /
-0.114 / 0.040 m and 1.42 m on magistrale 2, within the single-run spread.
+Fisheye input was better in rooms 1, 4 and 6 and worse in rooms 3 and 5 and on magistrale 2 (whose
+vertical end error was however −0.80 m against −2.19 m). Room 5 is worse on fisheye input in every
+variant tried, cause unknown. Fisheye input tracks 1.09–1.14 times the features of rectified input;
+the limit is the detection policy (new corners only below 150 tracked, at most 300), not the field
+of view.
 
-Raw input is better in rooms 1, 4 and 6 and worse in rooms 3 and 5 and on magistrale 2 (whose
-vertical end error is however −0.80 m against −2.19 m). Room 5 is worse on raw input in every
-variant tried, cause unknown. Raw input tracks 1.09–1.14 times the features of rectified input; the
-limit is the detection policy (new corners only below 150 tracked, at most 300), not the field of view.
+**Current results** (`config/tumvi_room.yaml`, ATE m, one run from the first frame). These use the
+corrected ground truth, which can start a frame later than the runs above:
+
+| Camera calibration | room1 | room2 | room3 | room4 | room5 | room6 | magistrale 2 |
+|---|---|---|---|---|---|---|---|
+| fixed | 0.077 | 0.059 | 0.094 | 0.034 | 0.114 | 0.034 | 2.25 |
+| camera-IMU, left-right and time offset estimated (shipped) | 0.079 | 0.054 | 0.093 | 0.032 | 0.110 | 0.037 | 3.27 |
+
+Means over six start frames, rooms 1–3: 0.071 / 0.068 / 0.098 m fixed and 0.074 / 0.061 / 0.096 m
+estimated; both pass the CI regression limits. The estimated time offset ends at 0.02–0.09 ms in
+rooms 4–6. Magistrale 2 moves from 1.37 to 2.25 m with fixed calibration only because its run starts
+one frame later, which shows how much single runs there vary.
 
 ---
 
@@ -1209,8 +1232,8 @@ limit is the detection policy (new corners only below 150 tracked, at most 300),
   differ between TUM-VI sequences by many times their σ (sections 13.3 and 14). With zero
   process noise and a filter that is still overconfident (median position NEES 25, yaw NEES 5 on
   rooms 1–6), every unmodelled error that resembles a calibration change is absorbed into a state
-  whose σ shrinks as if the information were real. Estimating them is therefore only safe where a
-  sequence is checked against ground truth.
+  whose σ shrinks as if the information were real. `config/tumvi_room.yaml` estimates both
+  extrinsics and the time offset anyway; check the result against ground truth on new data.
 - **Correlated left and right errors.** The right point is matched from the left one, so its error
   is correlated with the left error: on accepted tracks of rooms 1–4, `ρ` is 0.64–0.76 for `v` and
   0.29–0.53 for `u`. The filter treats the 4 rows as independent, which over-weights `v_r`. The 4-row
@@ -1218,7 +1241,7 @@ limit is the detection policy (new corners only below 150 tracked, at most 300),
   over room 3 starts 2–10, local runs: 0.0079° against 0.0010° with 3 rows). Modelling the correlation (`σ²[[I, C], [C, I]]`, `ρ` = 0.4 / 0.7)
   lowered the yaw NEES in 5 of 6 rooms but gave mixed ATE and a worse magistrale 2, so it is not
   used.
-- **Edge tracks on raw input** (section 15).
+- **Edge tracks on fisheye input** (section 15).
 - **Single runs on magistrale 2** vary by more than 1 m of ATE between nearly identical
   configurations, so ranking small changes there needs several runs.
 

@@ -62,7 +62,7 @@ IMU ─────┐
          ├──► [IMU PREDICT] @ ~200 Hz   (biases, gyro scale, IMU intrinsics)
          │
 stereo ──┴──► [StereoRectifier]* ──► [StereoTracker] ──► tracked features
-images        (*rectified input only)     │  fisheye: guided left-to-right
+images        (*EuRoC only)               │  fisheye: guided left-to-right
                                           │  matching on the epipolar curve
                                           ▼  of the estimated rig
                 [MSCKF UPDATE] ◄──────────┘
@@ -130,18 +130,20 @@ shares above are the comparable figure.
 
 ### TUM-VI — sensor model
 
-Rectified 512 px input, `config/tumvi_room.yaml`, one run per sequence, ATE in metres. "Before"
-is the filter before the sensor-model work (3-row stereo, no track RMS gate, no IMU intrinsics).
+512 px input, `config/tumvi_room.yaml`, one run per sequence from the first frame, ATE in metres.
+"Before" is the filter before the sensor-model work, on rectified images (3-row stereo, no track RMS
+gate, no IMU intrinsics). The other rows run on the raw fisheye images.
 
 | | room1 | room2 | room3 | room4 | room5 | room6 | magistrale 2 |
 |---|---|---|---|---|---|---|---|
-| Before | 0.152 | 0.118 | 0.061 | 0.070 | 0.136 | 0.077 | 12.06 |
-| Now, rectified | 0.079 | 0.070 | 0.075 | 0.037 | 0.082 | 0.056 | 1.17 |
-| Now, raw fisheye (`tumvi_room_raw.yaml`) | 0.059 | 0.071 | 0.080 | 0.031 | 0.114 | 0.040 | 1.42 |
+| Before (rectified) | 0.152 | 0.118 | 0.061 | 0.070 | 0.136 | 0.077 | 12.06 |
+| Fisheye, camera calibration fixed | 0.077 | 0.059 | 0.094 | 0.034 | 0.114 | 0.034 | 2.25 |
+| **Fisheye, camera-IMU, left-right and time offset estimated (shipped)** | 0.079 | 0.054 | 0.093 | 0.032 | 0.110 | 0.037 | 3.27 |
 
-On magistrale 2 (rectified) the yaw error at the end went from 36.7° to 0.4°. Room 3 got 23 % worse
-and the vertical drift on magistrale 2 is still −2.2 m. Single runs on magistrale 2 vary by more
-than 1 m between nearly identical settings. Details and the analysis are in the [Mathematical Reference](docs/ekf_vio_math.md), sections 13–16.
+Estimating the extrinsics and the time offset helps rooms 2, 3, 4 and 5 by up to 8 % and costs
+rooms 1 and 6, and magistrale 2 gets worse (2.25 → 3.27 m). Room 3 is worse than before the
+sensor-model work. Single runs on magistrale 2 vary by more than 1 m between nearly identical
+settings or start frames, so its numbers rank configurations only roughly. Details and the analysis are in the [Mathematical Reference](docs/ekf_vio_math.md), sections 13–16.
 
 ---
 
@@ -175,9 +177,12 @@ Optional states, each set in the `calibration:` block of the config as `fixed` (
 
 The covariance holds `[IMU 18 | IMU intrinsics 12 | camera calibration 29 | clones 6N | landmarks 3M]`,
 where the IMU-intrinsics block is left out when it is `fixed`, and the camera-calibration block when all
-five of its blocks are `fixed`. `config/tumvi_room.yaml` estimates the IMU
-intrinsics and keeps the camera blocks fixed, because on TUM-VI the camera calibration was not
-repeatable between sequences ([math](docs/ekf_vio_math.md), sections 13 and 16).
+five of its blocks are `fixed`. `config/tumvi_room.yaml` estimates the IMU intrinsics, both camera
+extrinsics and the time offset, and keeps the camera intrinsics and distortion at the dataset
+calibration. `config/euroc.yaml` keeps all of them fixed.
+
+The right camera ← IMU transform is not a separate state: it is the composition
+`T_C1_I = T_C1_C0 · T_C0_I`, so the three sensors stay one rigid body whatever the filter estimates.
 
 ---
 
@@ -275,9 +280,9 @@ The `StereoTracker` uses:
 1. **FAST** corner detection for new features (masked around existing tracks)
 2. **Lucas-Kanade** optical flow for temporal tracking (left_prev → left_curr)
 3. **Stereo matching** left_curr → right_curr:
-   - rectified input: ZNCC search along the same row with parabolic sub-pixel peak, then a 2-D
-     Lucas-Kanade refinement that also gives `v_r` (`use_lk_stereo: true` switches to LK flow);
-   - raw fisheye input: the **guided matcher** searches along the epipolar curve
+   - rectified pinhole input (EuRoC): ZNCC search along the same row with parabolic sub-pixel peak,
+     then a 2-D Lucas-Kanade refinement that also gives `v_r` (`use_lk_stereo: true` switches to LK flow);
+   - fisheye input (TUM-VI): the **guided matcher** searches along the epipolar curve
      `c(λ) = π₁(R_S b + λ p_S)` of the filter's current left-right transform, refines with 2-D LK,
      and gates the distance from the curve by `max(1 px, 3σ)` from the filter's covariance of that
      transform. Features without a right match are kept as left-only observations.
@@ -329,8 +334,7 @@ ekf-vio/
 │       └── baselines.json     # RPE regression thresholds per sequence
 ├── config/
 │   ├── euroc.yaml             # Parameters for EuRoC dataset
-│   ├── tumvi_room.yaml        # TUM-VI rooms, rectified pinhole pair
-│   └── tumvi_room_raw.yaml    # TUM-VI rooms, raw fisheye pair
+│   └── tumvi_room.yaml        # TUM-VI rooms, raw fisheye pair
 ├── conan/profiles/           # Conan profiles: macos (Apple clang), linux (GCC)
 ├── scripts/
 │   ├── evaluate_euroc.py      # ATE/RPE evaluation + trajectory plots
@@ -459,7 +463,7 @@ The runner writes `euroc_traj.csv` for evaluation.
 The 512x512 EuRoC exports (`dataset-room1_512_16` ...) from
 [TUM-VI](https://cvg.cit.tum.de/data/datasets/visual-inertial-dataset) have
 fisheye lenses and raw mocap ground truth, so convert them once first
-(about 550 MB per room):
+(about 650 MB per room):
 
 ```bash
 python3 scripts/prepare_tumvi.py --src /path/to/dataset-room1_512_16 \
@@ -470,21 +474,13 @@ python3 scripts/evaluate_euroc.py --est euroc_traj.csv \
   --out results/tumvi_room1 --max-dt 0.06
 ```
 
-`config/tumvi_room.yaml` describes the rectified pinhole pair the converter
-writes; the converter checks it against the dataset calibration and refuses to
-run if they disagree. The converted ground truth is sampled at the 20 Hz image
-times, hence `--max-dt 0.06`.
+The runner works on the raw fisheye images with the equidistant (Kannala-Brandt) camera model;
+nothing is rectified. The converter writes the 16-bit images as 8-bit PNGs and the mocap as
+EuRoC ground truth. It checks the camera block of `config/tumvi_room.yaml` against the dataset's
+`dso/camchain.yaml` and refuses to run if they disagree. The converted ground truth is sampled at the
+20 Hz image times, hence `--max-dt 0.06`.
 
 `bash scripts/download_testdata.sh tumvi_room1` downloads a room (1.7 GB) and converts it.
-
-**Raw fisheye input.** `--raw` keeps the original fisheye images (linked, not rectified) for
-`config/tumvi_room_raw.yaml`, which uses the equidistant camera model:
-
-```bash
-python3 scripts/prepare_tumvi.py --raw --src /path/to/dataset-room1_512_16 \
-  --dst ~/.cache/ekf-vio-data/tumvi_room1_raw
-./build/Release/euroc_runner ~/.cache/ekf-vio-data/tumvi_room1_raw config/tumvi_room_raw.yaml
-```
 
 **Outputs.** When any calibration or IMU-intrinsics state is not `fixed`, the runner writes the final
 estimates to `calibration.yaml`. `--log-dir <dir>` writes `state.csv` (filter state and IMU
@@ -606,9 +602,9 @@ ctest --preset conan-release --output-on-failure
 | `max_landmarks` | Schmidt landmarks kept (0 = window only) | 20 |
 | Initial `P` | Match the accuracy of the initial state (GT init → small) | see `initial_covariance` |
 | `imu.gravity` | Local gravity | 9.81 (TUM-VI 9.8077) |
-| `calibration.*` | `fixed` / `consider` / `estimate` per block, and the prior σ of each | all `fixed`; see the [math](docs/ekf_vio_math.md) §11 |
+| `calibration.*` | `fixed` / `consider` / `estimate` per block, and the prior σ of each | all `fixed` (TUM-VI: extrinsics, time offset and IMU intrinsics estimated); see the [math](docs/ekf_vio_math.md) §11 |
 | `tracker.min_zncc` | Fisheye: lowest ZNCC of an accepted left-right match | 0.8 |
-| `tracker.max_detect_theta` | Fisheye: detect corners within this angle of the axis | 1.45 rad (raw TUM-VI 1.2) |
+| `tracker.max_detect_theta` | Fisheye: detect corners within this angle of the axis | 1.45 rad (TUM-VI 1.2) |
 
 Estimate a calibration block only where you can check the result against ground truth: the states have
 no process noise, so on real data they become more certain than they are.
@@ -681,11 +677,11 @@ checkbox to pin new RPE values after an intentional improvement.
 - **Initialisation** — Currently sets identity attitude or uses ground truth.  Add a proper static initialiser that averages the first N IMU readings to estimate gravity direction.
 - **Online calibration is overconfident** — camera-IMU extrinsics, time offset, intrinsics and IMU intrinsics
   can be estimated online, but on TUM-VI the camera-IMU and IMU-intrinsics estimates differ between
-  sequences by many times their σ. Start from an offline calibration (e.g. `kalibr`) and keep the camera
-  blocks `fixed` or `consider` unless a run can be checked.
+  sequences by many times their σ, and estimating the camera blocks makes magistrale 2 worse. Start
+  from an offline calibration (e.g. `kalibr`) and check estimated blocks against ground truth.
 - **Correlated stereo errors** — the right point is matched from the left one, so their vertical
   errors are correlated (ρ ≈ 0.7), which the 4-row measurement treats as independent.
-- **Raw fisheye edges** — tracks far from the optical axis seem to carry a systematic error; the
+- **Fisheye edges** — tracks far from the optical axis seem to carry a systematic error; the
   outlier gate is kept strict there for now.
 - **Rolling shutter** — If your camera has a rolling shutter, add per-row time correction.
 
