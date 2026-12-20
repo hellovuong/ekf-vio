@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -456,14 +457,44 @@ int main(int argc, char** argv) {
       print_timing();
     }
   };
+  // EXPERIMENT: motion prior for the tracker
+  std::deque<ImuData> exp_imu;          // all readings, newest last
+  double exp_filter_time = -1.0;        // time of the filter state
+  ImuData exp_filter_reading{};
+  bool exp_have_prev = false;
+  Sophus::SE3d exp_T_wb_prev;           // body pose at the previous frame's exposure
+  Sophus::SE3d exp_T_c0_i_prev;
+  const bool exp_prior_pre = std::getenv("EXP_PRIOR_PRE") != nullptr;
+  const auto on_frame_exp = [&](PendingFrame&& frame, double exposure_time) {
+    if (exp_prior_pre) {
+      exp_T_wb_prev = estimator.state().T_wb;
+      exp_T_c0_i_prev = estimator.rig().T_c0_i;
+      exp_have_prev = true;
+    }
+    on_frame(std::move(frame), exposure_time);
+    if (!exp_prior_pre) {
+      exp_T_wb_prev = estimator.state().T_wb;
+      exp_T_c0_i_prev = estimator.rig().T_c0_i;
+      exp_have_prev = true;
+    }
+    exp_filter_time = exposure_time;
+  };
   Sequencer<PendingFrame> sequencer(
       {.time_offset = [&] { return estimator.timeOffset(); },
-       .predict = [&](const ImuData& m, double dt) { estimator.predict(m, dt); },
-       .update = on_frame});
+       .predict =
+           [&](const ImuData& m, double dt) {
+             estimator.predict(m, dt);
+             exp_filter_time = m.timestamp;
+             exp_filter_reading = m;
+           },
+       .update = on_frame_exp});
 
   reader.replay(
       [&](const ImuData& imu) {
         last_imu = imu;
+        exp_imu.push_back(imu);
+        while (exp_imu.size() > 400)
+          exp_imu.pop_front();
         sequencer.pushImu(imu);
       },
 
@@ -525,6 +556,39 @@ int main(int argc, char** argv) {
           rectifier.rectify(stereo.left, stereo.right, frame.left, frame.right);
         }
         const auto t1 = Clock::now();
+        if (exp_have_prev && exp_filter_time > 0.0) {
+          // Mean-only propagation of a copy of the filter state to this frame's exposure time
+          ImuState x = estimator.state();
+          ImuPropagator::NoiseParams np;
+          np.gravity = cfg.imu.gravity;
+          ImuPropagator prop(np);
+          const double te = stereo.timestamp + estimator.timeOffset();
+          double t = exp_filter_time;
+          ImuData last = exp_filter_reading;
+          for (const ImuData& m : exp_imu) {
+            if (m.timestamp <= t) continue;
+            if (m.timestamp >= te) {
+              ImuData at = m;
+              const double a = (te - t) / (m.timestamp - t);
+              at.gyro = last.gyro + (a * (m.gyro - last.gyro));
+              at.accel = last.accel + (a * (m.accel - last.accel));
+              at.timestamp = te;
+              prop.propagate(x, at, te - t);
+              t = te;
+              break;
+            }
+            prop.propagate(x, m, m.timestamp - t);
+            t = m.timestamp;
+            last = m;
+          }
+          if (t < te && te - t < 0.02) {  // exposure after the newest reading: hold it
+            ImuData at = last;
+            at.timestamp = te;
+            prop.propagate(x, at, te - t);
+          }
+          const Sophus::SE3d T_c_w = estimator.rig().T_c0_i * x.T_wb.inverse();
+          tracker.setMotionPrior(T_c_w * exp_T_wb_prev * exp_T_c0_i_prev.inverse());
+        }
         frame.features = tracker.track(frame.left, frame.right);
         ++tracked_frames;
         tracked_features += static_cast<long>(frame.features.size());

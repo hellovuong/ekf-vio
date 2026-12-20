@@ -9,10 +9,143 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <chrono>
 
 namespace ekf_vio {
+double g_match_t[4] = {0, 0, 0, 0};
+int g_match_ecc = 0;
 
 namespace {
+// zero-mean, unit-norm template; false if flat
+bool unitTemplate(const cv::Mat& ref, const cv::Point2f& p, int win, cv::Mat& t) {
+  cv::getRectSubPix(ref, cv::Size(win, win), p, t, CV_32F);
+  t -= cv::mean(t)[0];
+  const double n = cv::norm(t);
+  if (n < 1e-3 * win) return false;
+  t /= n;
+  return true;
+}
+bool eccStep(const cv::Mat& t, const cv::Mat& img, cv::Point2f& p, int win, int iters,
+             double& score) {
+  cv::Mat big;
+  const cv::Point2f p0 = p;
+  score = -1.0;
+  for (int it = 0; it < iters; ++it) {
+    if (p.x < win || p.y < win || p.x > img.cols - win - 1 || p.y > img.rows - win - 1) return false;
+    cv::getRectSubPix(img, cv::Size(win + 2, win + 2), p, big, CV_32F);
+    double mi = 0;
+    double mx = 0;
+    double my = 0;
+    const int n = win * win;
+    for (int y = 1; y <= win; ++y) {
+      const float* r0 = big.ptr<float>(y - 1);
+      const float* r1 = big.ptr<float>(y);
+      const float* r2 = big.ptr<float>(y + 1);
+      for (int x = 1; x <= win; ++x) {
+        mi += r1[x];
+        mx += 0.5 * (r1[x + 1] - r1[x - 1]);
+        my += 0.5 * (r2[x] - r0[x]);
+      }
+    }
+    mi /= n;
+    mx /= n;
+    my /= n;
+    double hxx = 0, hxy = 0, hyy = 0, gix = 0, giy = 0, gtx = 0, gty = 0, ii = 0, ti = 0;
+    for (int y = 1; y <= win; ++y) {
+      const float* r0 = big.ptr<float>(y - 1);
+      const float* r1 = big.ptr<float>(y);
+      const float* r2 = big.ptr<float>(y + 1);
+      const float* tr = t.ptr<float>(y - 1);
+      for (int x = 1; x <= win; ++x) {
+        const double i = r1[x] - mi;
+        const double gx = (0.5 * (r1[x + 1] - r1[x - 1])) - mx;
+        const double gy = (0.5 * (r2[x] - r0[x])) - my;
+        const double tv = tr[x - 1];
+        hxx += gx * gx;
+        hxy += gx * gy;
+        hyy += gy * gy;
+        gix += gx * i;
+        giy += gy * i;
+        gtx += gx * tv;
+        gty += gy * tv;
+        ii += i * i;
+        ti += tv * i;
+      }
+    }
+    if (ii < 1e-6) return false;
+    score = ti / std::sqrt(ii);
+    const double det = (hxx * hyy) - (hxy * hxy);
+    if (det < 1e-9 * hxx * hyy || det <= 0.0) return false;
+    // H⁻¹ Gᵀi and H⁻¹ Gᵀt
+    const double ax = ((hyy * gix) - (hxy * giy)) / det;
+    const double ay = ((hxx * giy) - (hxy * gix)) / det;
+    const double bx = ((hyy * gtx) - (hxy * gty)) / det;
+    const double by = ((hxx * gty) - (hxy * gtx)) / det;
+    const double num = ii - ((gix * ax) + (giy * ay));
+    const double den = ti - ((gtx * ax) + (gty * ay));
+    const double lambda = den > 1e-9 ? num / den : std::sqrt(ii);
+    const double dx = (lambda * bx) - ax;
+    const double dy = (lambda * by) - ay;
+    p.x += static_cast<float>(dx);
+    p.y += static_cast<float>(dy);
+    if (std::abs(p.x - p0.x) > 4.0f || std::abs(p.y - p0.y) > 4.0f) return false;
+    if ((dx * dx) + (dy * dy) < 1e-4) break;
+  }
+  return true;
+}
+bool nccGrid(const cv::Mat& t, const cv::Mat& img, cv::Point2f& p, int win, int radius,
+             double& score) {
+  const int side = win + (2 * radius);
+  if (p.x < side || p.y < side || p.x > img.cols - side - 1 || p.y > img.rows - side - 1)
+    return false;
+  cv::Mat big;
+  cv::getRectSubPix(img, cv::Size(side, side), p, big, CV_32F);
+  cv::Mat resp;
+  cv::matchTemplate(big, t, resp, cv::TM_CCOEFF_NORMED);  // (2r+1)², ZNCC
+  double mv = 0;
+  cv::Point ml;
+  cv::minMaxLoc(resp, nullptr, &mv, nullptr, &ml);
+  score = mv;
+  if (ml.x == 0 || ml.y == 0 || ml.x == resp.cols - 1 || ml.y == resp.rows - 1) return false;
+  const auto sub = [](float a, float b, float c) {
+    const float d = 2.0f * (a - (2.0f * b) + c);
+    return std::abs(d) > 1e-6f ? (a - c) / d : 0.0f;
+  };
+  const float sx = sub(resp.at<float>(ml.y, ml.x - 1), resp.at<float>(ml.y, ml.x),
+                       resp.at<float>(ml.y, ml.x + 1));
+  const float sy = sub(resp.at<float>(ml.y - 1, ml.x), resp.at<float>(ml.y, ml.x),
+                       resp.at<float>(ml.y + 1, ml.x));
+  p.x += static_cast<float>(ml.x - radius) + sx;
+  p.y += static_cast<float>(ml.y - radius) + sy;
+  return true;
+}
+}  // namespace
+
+bool alignPatch(const cv::Mat& ref, const cv::Mat& img, const cv::Point2f& p_ref, cv::Point2f& p,
+                int win, int mode, int radius, double& score) {
+  cv::Mat t;
+  score = -1.0;
+  if (p_ref.x < win || p_ref.y < win || p_ref.x > ref.cols - win - 1 || p_ref.y > ref.rows - win - 1)
+    return false;
+  if (!unitTemplate(ref, p_ref, win, t)) return false;
+  if (mode == 4) {  // score only, at p
+    cv::Mat b;
+    cv::getRectSubPix(img, cv::Size(win, win), p, b, CV_32F);
+    b -= cv::mean(b)[0];
+    const double n = cv::norm(b);
+    score = n > 1e-6 ? t.dot(b) / n : -1.0;
+    return true;
+  }
+  if (mode == 1) return eccStep(t, img, p, win, 10, score);
+  if (!nccGrid(t, img, p, win, radius, score)) return false;
+  if (mode == 3) return eccStep(t, img, p, win, 5, score);
+  return true;
+}
+
+namespace {
+double nowS() {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 bool curvePoint(const StereoRig& rig, const Eigen::Vector3d& b, double lambda,
                 Eigen::Vector2d& uv) {
@@ -144,6 +277,7 @@ std::vector<GuidedMatch> matchLeftToRight(const cv::Mat& left, const cv::Mat& ri
   cv::Mat rbuf;  // right patch, reused
 
   // 1. Seed along the curve
+  const double t_a = nowS();
   for (std::size_t i = 0; i < n; ++i) {
     if (!rig.cam0.inImage(left_px[i], margin) || !rig.cam0.unproject(left_px[i], rays[i])) continue;
     lpatch[i] = normalisedPatch(left, left_px[i], params.patch);
@@ -151,6 +285,16 @@ std::vector<GuidedMatch> matchLeftToRight(const cv::Mat& left, const cv::Mat& ri
     double lo = 0.0;
     double hi = lambda_max;
     const bool seeded = i < seeds.size() && seeds[i] > 0.0;
+    if (seeded && params.direct) {
+      Eigen::Vector2d uv0;
+      if (!curvePoint(rig, rays[i], std::min(seeds[i], lambda_max), uv0) ||
+          !rig.cam1.inImage(uv0, margin))
+        continue;
+      lk_left.emplace_back(static_cast<float>(left_px[i].x()), static_cast<float>(left_px[i].y()));
+      lk_right.emplace_back(static_cast<float>(uv0.x()), static_cast<float>(uv0.y()));
+      lk_index.push_back(i);
+      continue;
+    }
     if (seeded) {
       lo = std::max(0.0, seeds[i] * (1.0 - params.seed_window));
       hi = std::min(lambda_max, seeds[i] * (1.0 + params.seed_window));
@@ -158,6 +302,7 @@ std::vector<GuidedMatch> matchLeftToRight(const cv::Mat& left, const cv::Mat& ri
     const auto curve = sampleEpipolarCurve(rig, rays[i], lo, hi);
     double best = -2.0;
     Eigen::Vector2d best_uv;
+    g_match_t[3] += static_cast<double>(curve.size());
     for (const auto& [lambda, uv] : curve) {
       if (!rig.cam1.inImage(uv, margin)) continue;
       const double s = zncc(lpatch[i], right, uv, params.patch, rbuf);
@@ -171,16 +316,32 @@ std::vector<GuidedMatch> matchLeftToRight(const cv::Mat& left, const cv::Mat& ri
     lk_right.emplace_back(static_cast<float>(best_uv.x()), static_cast<float>(best_uv.y()));
     lk_index.push_back(i);
   }
+  const double t_b = nowS();
+  g_match_t[0] += t_b - t_a;
   if (lk_index.empty()) return out;
 
   // 2. Two-dimensional refinement
   std::vector<uchar> status;
   std::vector<float> err;
   const cv::TermCriteria crit(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 30, 0.01);
+  if (g_match_ecc > 0) {
+    status.assign(lk_left.size(), 0);
+    for (std::size_t k = 0; k < lk_left.size(); ++k) {
+      double sc = 0.0;
+      cv::Point2f q = lk_right[k];
+      if (alignPatch(left, right, lk_left[k], q, params.lk_win, g_match_ecc, 3, sc)) {
+        lk_right[k] = q;
+        status[k] = 1;
+      }
+    }
+  } else {
   cv::calcOpticalFlowPyrLK(left, right, lk_left, lk_right, status, err,
-                           cv::Size(params.lk_win, params.lk_win), params.lk_levels, crit,
-                           cv::OPTFLOW_USE_INITIAL_FLOW);
+                             cv::Size(params.lk_win, params.lk_win), params.lk_levels, crit,
+                             cv::OPTFLOW_USE_INITIAL_FLOW);
+  }
 
+  const double t_c = nowS();
+  g_match_t[1] += t_c - t_b;
   // 3. Checks and gate
   for (std::size_t k = 0; k < lk_index.size(); ++k) {
     if (!status[k]) continue;
@@ -234,6 +395,7 @@ std::vector<GuidedMatch> matchLeftToRight(const cv::Mat& left, const cv::Mat& ri
     m.ok = m.zncc >= params.min_zncc && m.lambda >= 0.0 && m.lambda <= lambda_max &&
            std::abs(m.curve_dist) <= m.gate;
   }
+  g_match_t[2] += nowS() - t_c;
   return out;
 }
 
