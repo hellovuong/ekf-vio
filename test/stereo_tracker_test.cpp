@@ -7,6 +7,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <gtest/gtest.h>
 #include <unordered_set>
 
@@ -158,6 +159,67 @@ TEST(StereoTrackerZncc, LargeDisparityBeyondSearchRadiusRejected) {
   const auto features = tracker.track(left, right);
 
   EXPECT_LT(features.size(), 5u);
+}
+
+// Smooth texture moved by a fraction of a pixel: the left points sit at sub-pixel positions after
+// the second frame (optical flow), and the right image is the left one shifted by a non-integer
+// disparity.  The ZNCC matcher cuts its template at the rounded left pixel, so the right pixel
+// must carry the left sub-pixel part; before that fix the error was the rounding of u_l.
+TEST(StereoTrackerZncc, KeepsLeftSubPixelPart) {
+  const auto cam = makeCamera();
+  ekf_vio::StereoTracker::Params p;
+  p.max_features = 200;
+  p.fast_threshold = 10;
+  p.min_disparity = 1.0;
+  p.max_disparity = 120.0;
+  ekf_vio::StereoTracker tracker(cam, p);
+
+  // Sum of Gaussian blobs evaluated exactly at the shifted position (no resampling error)
+  struct Blob {
+    double u, v, a, s;
+  };
+  std::vector<Blob> blobs;
+  cv::RNG rng(11);
+  for (int k = 0; k < 6000; ++k) {
+    blobs.push_back({rng.uniform(-40.0, 680.0), rng.uniform(-20.0, 500.0), rng.uniform(-1.0, 1.0),
+                     rng.uniform(1.5, 4.0)});
+  }
+  // img(u, v) = texture(u + s, v): content moves left by s
+  const auto shifted = [&](double s) {
+    cv::Mat acc = cv::Mat::zeros(480, 640, CV_64F);
+    for (const auto& b : blobs) {
+      const int r = static_cast<int>(std::ceil(3.0 * b.s));
+      for (int v = std::max(0, static_cast<int>(b.v) - r); v <= std::min(479, static_cast<int>(b.v) + r); ++v) {
+        for (int u = std::max(0, static_cast<int>(b.u - s) - r);
+             u <= std::min(639, static_cast<int>(b.u - s) + r); ++u) {
+          const double du = u + s - b.u;
+          const double dv = v - b.v;
+          acc.at<double>(v, u) += b.a * std::exp(-(du * du + dv * dv) / (2.0 * b.s * b.s));
+        }
+      }
+    }
+    cv::Mat out;
+    acc.convertTo(out, CV_8U, 60.0, 128.0);
+    return out;
+  };
+  constexpr double kDisparity = 17.3;
+  (void)tracker.track(shifted(0.0), shifted(kDisparity));
+  const auto features = tracker.track(shifted(0.37), shifted(0.37 + kDisparity));
+
+  double sum2 = 0.0;
+  int n = 0;
+  int fractional = 0;
+  for (const auto& f : features) {
+    if (f.u_l < 40.0 || f.u_l > 600.0) continue;
+    const double frac = f.u_l - std::round(f.u_l);
+    fractional += static_cast<int>(std::abs(frac) > 0.1);
+    const double e = (f.u_l - f.u_r) - kDisparity;
+    sum2 += e * e;
+    ++n;
+  }
+  ASSERT_GT(n, 50);
+  EXPECT_GT(fractional, n / 2);  // the test needs left points off the integer grid
+  EXPECT_LT(std::sqrt(sum2 / n), 0.05);
 }
 
 // ---------------------------------------------------------------------------

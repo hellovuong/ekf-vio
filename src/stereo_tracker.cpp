@@ -335,6 +335,9 @@ void StereoTracker::stereoMatchUsingSAD(const cv::Mat& left, const cv::Mat& righ
       }
     }
 
+    // The template was cut at the rounded left pixel u_L, so refined_x matches u_L, not lx.
+    // Carry the left sub-pixel part over; without it the disparity error is ~0.3 px RMS.
+    refined_x += lx - static_cast<float>(u_L);
     right_pts[i] = cv::Point2f(refined_x, ly);
     status[i] = 1;
   }

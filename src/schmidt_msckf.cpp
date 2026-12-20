@@ -59,6 +59,9 @@ SchmidtMsckf::SchmidtMsckf(StereoCamera cam, const Params& params)
   if (!(params_.sigma_pixel > 0.0)) {
     throw std::invalid_argument("SchmidtMsckf: sigma_pixel must be > 0");
   }
+  if (!(params_.gate_rms_px >= 0.0)) {
+    throw std::invalid_argument("SchmidtMsckf: gate_rms_px must be >= 0");
+  }
   P_ = Eigen::MatrixXd::Identity(kImuDim, kImuDim) * 1e-6;
 }
 
@@ -443,12 +446,12 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
 
   get_logger()->debug(
       "[MSCKF] clones={} keyframes={} span={:.2f} landmarks={} tracks={} processed={} "
-      "triangulated={} accepted={} "
+      "triangulated={} accepted={} rms_rejected={} "
       "promoted={} max_gap={:.2e} lm_obs={} lm_acc={} lm_removed={} rows={} nis_sum={:.2f} "
       "nis_dof={}",
       numClones(), numKeyframes(), windowSpan(), numLandmarks(), tracks_.size(),
       stats_.tracks_processed, stats_.tracks_triangulated, stats_.tracks_accepted,
-      stats_.landmarks_promoted, stats_.max_promotion_gap, stats_.landmark_obs,
+      stats_.tracks_rms_rejected, stats_.landmarks_promoted, stats_.max_promotion_gap, stats_.landmark_obs,
       stats_.landmark_obs_accepted, stats_.landmarks_removed, stats_.rows, stats_.nis_sum,
       stats_.nis_dof);
 }
@@ -490,6 +493,10 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
   if (!msckf::triangulate(cam_, obs, first->p_c, params_.triangulation, p_f)) return false;
   ++stats_.tracks_triangulated;
   diag.p_w = p_f;
+  {
+    const Clone& newest = clones_[static_cast<std::size_t>(idx.back())];
+    diag.depth = (cam_.T_cam_imu * (newest.T_wb.inverse() * p_f)).z();
+  }
   diag.outcome = TrackOutcome::kBehindCamera;
 
   // Jacobians over the k observing clones only (local columns 6i..6i+5).
@@ -539,8 +546,16 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
   const auto dof = static_cast<int>(r.size());
   diag.gamma = gamma;
   diag.dof = dof;
+  diag.rms = r.norm() / std::sqrt(static_cast<double>(dof));
   diag.outcome = TrackOutcome::kGateRejected;
   if (!(gamma < msckf::chi2Quantile95(dof))) return false;
+  // RMS gate: the residual of the nullspace rows is noise only for a correct track.  Its RMS is
+  // independent of sigma_pixel, so it can be set from the measured tracker error.
+  if (params_.gate_rms_px > 0.0 && diag.rms > params_.gate_rms_px) {
+    diag.rms_rejected = true;
+    ++stats_.tracks_rms_rejected;
+    return false;
+  }
   diag.outcome = TrackOutcome::kAccepted;
   stats_.nis_sum += gamma;
   stats_.nis_dof += dof;

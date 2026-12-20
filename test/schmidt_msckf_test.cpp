@@ -768,6 +768,67 @@ TEST(SchmidtMsckfTest, EstimatesGyroScale) {
   EXPECT_NEAR(s, 0.01, 3.0 * sigma);
 }
 
+// The RMS gate rejects tracks whose residual is too large for the tracker error although the
+// χ² gate, with a loose pixel sigma, passes them.  Every tenth feature carries 2 px noise (like a
+// corner on an occlusion edge); the others 0.3 px.  The pixel sigma of 3 px passes most of both.
+TEST(SchmidtMsckfTest, RmsGateRejectsTracksThatTheChi2GatePasses) {
+  sim::SimConfig cfg;
+  cfg.sigma_pixel = 0.3;
+  sim::VioSimulator simu(cfg, sim::defaultCamera(), 77U);
+  ekf_vio::SchmidtMsckf::Params params;
+  params.sigma_pixel = 3.0;  // loose, like 1.5 px against a 0.3 px tracker
+  params.gate_rms_px = 0.8;
+  params.max_landmarks = 0;
+  ekf_vio::SchmidtMsckf filter(simu.camera(), params);
+  filter.setDiagnostics(true);
+  filter.initialize(simu.truth(0.0), ImuMat::Identity() * 1e-6);
+
+  const double dt = simu.imuDt();
+  (void)simu.imu(0.0);
+  int bad_passed_chi2 = 0;
+  int bad_rejected = 0;
+  int good_passed_chi2 = 0;
+  int good_rejected = 0;
+  std::mt19937 rng(5U);
+  std::normal_distribution<double> nd(0.0, 1.0);
+  for (int k = 1; k <= 1000; ++k) {
+    filter.predict(simu.imu(k * dt), dt);
+    if (k % 10 != 0) continue;
+    auto features = simu.stereoFeatures(k * dt);
+    for (auto& f : features) {
+      if (f.id % 10 != 0) continue;
+      f.u_l += 2.0 * nd(rng);
+      f.v_l += 2.0 * nd(rng);
+      f.u_r += 2.0 * nd(rng);
+    }
+    filter.update(features);
+    int rms_rejected = 0;
+    for (const auto& d : filter.lastDiagnostics()) {
+      const bool passed_chi2 = d.outcome == ekf_vio::SchmidtMsckf::TrackOutcome::kAccepted ||
+                               d.rms_rejected;
+      if (!passed_chi2) continue;
+      rms_rejected += static_cast<int>(d.rms_rejected);
+      if (d.rms_rejected) {
+        EXPECT_GT(d.rms, params.gate_rms_px);
+      }
+      if (d.feature_id % 10 == 0) {
+        ++bad_passed_chi2;
+        bad_rejected += static_cast<int>(d.rms_rejected);
+      } else {
+        ++good_passed_chi2;
+        good_rejected += static_cast<int>(d.rms_rejected);
+      }
+    }
+    EXPECT_EQ(rms_rejected, filter.lastStats().tracks_rms_rejected);
+  }
+  ASSERT_GT(bad_passed_chi2, 20);
+  ASSERT_GT(good_passed_chi2, 200);
+  RecordProperty("bad_rejected_share", std::to_string(double(bad_rejected) / bad_passed_chi2));
+  RecordProperty("good_rejected_share", std::to_string(double(good_rejected) / good_passed_chi2));
+  EXPECT_GT(bad_rejected, 0.85 * bad_passed_chi2);
+  EXPECT_LT(good_rejected, 0.02 * good_passed_chi2);
+}
+
 TEST(SchmidtMsckfTest, RejectsInvalidParameters) {
   const StereoCamera cam = sim::defaultCamera();
   ekf_vio::SchmidtMsckf::Params p;
@@ -790,6 +851,9 @@ TEST(SchmidtMsckfTest, RejectsInvalidParameters) {
   EXPECT_THROW(ekf_vio::SchmidtMsckf(cam, p), std::invalid_argument);
   p = {};
   p.max_landmarks = -1;
+  EXPECT_THROW(ekf_vio::SchmidtMsckf(cam, p), std::invalid_argument);
+  p = {};
+  p.gate_rms_px = -0.1;
   EXPECT_THROW(ekf_vio::SchmidtMsckf(cam, p), std::invalid_argument);
   p = {};
   p.min_track_length = 2;

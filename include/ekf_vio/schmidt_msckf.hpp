@@ -62,6 +62,10 @@ class SchmidtMsckf {
     double keyframe_max_interval = 1.0;   // s, it is older than this
     int min_track_length = 3;             // observations (from distinct clones) to use a track
     int max_landmarks = 20;               // Schmidt landmark cap M; 0 = MSCKF window only
+    // A track that passes the χ² gate is still rejected if the RMS of its nullspace residual
+    // is above this [px]; 0 = off.  The χ² gate uses sigma_pixel, which is several times the
+    // tracker error, so it passes tracks that sit on occlusion edges (residual ~1 px).
+    double gate_rms_px = 0.0;
     msckf::TriangulationParams triangulation;
   };
 
@@ -69,7 +73,7 @@ class SchmidtMsckf {
   static constexpr int kRecentFrames = 2;
 
   // Throws std::invalid_argument if min_track_length < 2, max_keyframes < 1,
-  // max_landmarks < 0, sigma_pixel <= 0, keyframe_min_overlap outside [0, 1],
+  // max_landmarks < 0, sigma_pixel <= 0, gate_rms_px < 0, keyframe_min_overlap outside [0, 1],
   // keyframe_min_parallax <= 0 or keyframe_max_interval <= 0.
   SchmidtMsckf(StereoCamera cam, const Params& params);
 
@@ -120,7 +124,8 @@ class SchmidtMsckf {
     KeyframeReason keyframe;
     int tracks_processed = 0;  // tracks considered for an update
     int tracks_triangulated = 0;
-    int tracks_accepted = 0;  // passed the χ² gate
+    int tracks_accepted = 0;      // passed the χ² gate and the RMS gate
+    int tracks_rms_rejected = 0;  // passed the χ² gate, failed the RMS gate
     int rows = 0;             // residual rows before compression
     double nis_sum = 0.0;     // Σ γ over accepted tracks (normalised innovation²)
     int nis_dof = 0;          // Σ dof over accepted tracks; nis_sum/nis_dof ≈ 1 if consistent
@@ -140,7 +145,7 @@ class SchmidtMsckf {
     kTooShort,             // fewer than min_track_length observations
     kTriangulationFailed,  // badly conditioned or does not fit one point
     kBehindCamera,         // triangulated point behind an observing camera
-    kGateRejected,         // failed the χ² gate
+    kGateRejected,         // failed the χ² gate, or the RMS gate (see rms_rejected)
   };
   struct TrackDiagnostic {
     int feature_id = 0;
@@ -151,7 +156,10 @@ class SchmidtMsckf {
     Eigen::Vector2d pixel = Eigen::Vector2d::Zero();     // last observation (left image)
     Eigen::Vector2d residual = Eigen::Vector2d::Zero();  // its reprojection error, z − h [px]
     Eigen::Vector3d p_w = Eigen::Vector3d::Zero();       // triangulated point, if any
-    bool promoted = false;                               // became a Schmidt landmark
+    double depth = 0.0;     // depth of p_w in the newest observing camera [m], if triangulated
+    double rms = 0.0;       // RMS of the nullspace residual [px], 0 if not reached
+    bool rms_rejected = false;  // passed the χ² gate, failed the RMS gate
+    bool promoted = false;      // became a Schmidt landmark
   };
   // What happened to one landmark observation in the last update()
   enum class LandmarkOutcome : std::uint8_t {

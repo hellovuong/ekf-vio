@@ -15,6 +15,8 @@
 //  --layout file.rbl  : viewer layout (default config/ekf_vio.rbl, see scripts/rerun_layout.py).
 //  --debug            : sets logger to debug level; with a Rerun flag, also logs the right image
 //                       and what happened to every point and feature track.
+//  --log-dir <dir>    : write state.csv (filter state and IMU covariance per frame) and
+//                       tracks.csv (one line per processed feature track) to <dir>, for analysis.
 //  Rerun support is built by default; a -DWITH_RERUN=OFF build rejects the Rerun flags.
 // ============================================================================
 
@@ -29,6 +31,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <string>
@@ -63,6 +66,7 @@ int main(int argc, char** argv) {
   std::string rerun_url = "rerun+http://127.0.0.1:9876/proxy";
   std::string rerun_file = "ekf_vio.rrd";
   std::string rerun_layout = "config/ekf_vio.rbl";
+  std::string log_dir;
 
   for (int i = 3; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -81,6 +85,8 @@ int main(int argc, char** argv) {
       rerun_layout = argv[++i];
     } else if (arg == "--debug") {
       debug_mode = true;
+    } else if (arg == "--log-dir" && i + 1 < argc) {
+      log_dir = argv[++i];
     }
   }
 
@@ -158,6 +164,51 @@ int main(int argc, char** argv) {
   std::ofstream traj_out("euroc_traj.csv");
   traj_out << "# timestamp,px,py,pz,qw,qx,qy,qz\n";
 
+  // ── Analysis log (--log-dir) ─────────────────────────────────────────────
+  std::ofstream state_log;
+  std::ofstream track_log;
+  if (!log_dir.empty()) {
+    std::filesystem::create_directories(log_dir);
+    state_log.open(log_dir + "/state.csv");
+    track_log.open(log_dir + "/tracks.csv");
+    if (!state_log || !track_log) {
+      log->error("Cannot write the analysis log to {}", log_dir);
+      return 1;
+    }
+    state_log << "# t,px,py,pz,qw,qx,qy,qz,vx,vy,vz,bgx,bgy,bgz,bax,bay,baz,sgx,sgy,sgz";
+    for (int k = 0; k < ERR_DIM; ++k)
+      state_log << ",P" << k;
+    // Off-diagonal entries of the position and attitude blocks, for the full-block NEES
+    state_log << ",P0_1,P0_2,P1_2,P6_7,P6_8,P7_8\n";
+    track_log << "# t,id,observations,outcome,rms_rejected,u,v,depth,rms,gamma,dof,promoted\n";
+    estimator.setDiagnostics(true);
+  }
+  const auto write_logs = [&](double t, const ImuState& s) {
+    if (!state_log.is_open()) return;
+    const auto& p = s.T_wb.translation();
+    const auto& q = s.T_wb.unit_quaternion();
+    state_log << std::fixed << std::setprecision(9) << t << std::setprecision(6) << "," << p.x()
+              << "," << p.y() << "," << p.z() << "," << q.w() << "," << q.x() << "," << q.y()
+              << "," << q.z() << std::scientific << std::setprecision(6);
+    for (const auto* vec : {&s.v, &s.b_g, &s.b_a, &s.s_g}) {
+      for (int k = 0; k < 3; ++k)
+        state_log << "," << (*vec)(k);
+    }
+    const ImuMat P = estimator.imuCovariance();
+    for (int k = 0; k < ERR_DIM; ++k)
+      state_log << "," << P(k, k);
+    state_log << "," << P(0, 1) << "," << P(0, 2) << "," << P(1, 2) << "," << P(6, 7) << ","
+              << P(6, 8) << "," << P(7, 8) << "\n";
+    track_log << std::fixed;
+    for (const auto& d : estimator.lastDiagnostics()) {
+      track_log << std::setprecision(4) << t << "," << d.feature_id << "," << d.observations << ","
+                << static_cast<int>(d.outcome) << "," << static_cast<int>(d.rms_rejected) << ","
+                << std::setprecision(2) << d.pixel.x() << "," << d.pixel.y() << ","
+                << std::setprecision(3) << d.depth << "," << d.rms << "," << d.gamma << ","
+                << d.dof << "," << static_cast<int>(d.promoted) << "\n";
+    }
+  };
+
 #ifdef EKF_VIO_WITH_RERUN
   // ── Rerun logging (when requested) ───────────────────────────────────────
   // Longest ground-truth gap to interpolate over; TUM-VI ground truth is 20 Hz.
@@ -184,7 +235,7 @@ int main(int argc, char** argv) {
     rerun_logger.emplace(std::move(options));
     if (!rerun_logger->start()) return 1;
     tracker.setDiagnostics(debug_mode);
-    estimator.setDiagnostics(debug_mode);
+    estimator.setDiagnostics(debug_mode || !log_dir.empty());
   }
 #endif  // EKF_VIO_WITH_RERUN
 
@@ -280,6 +331,7 @@ int main(int argc, char** argv) {
 
         ++stereo_count;
         const ImuState& s = estimator.state();
+        write_logs(stereo.timestamp, s);
         const auto& p = s.T_wb.translation();
         const auto& q = s.T_wb.unit_quaternion();
         traj_out << std::fixed << std::setprecision(9) << stereo.timestamp << "," << p.x() << ","

@@ -49,12 +49,19 @@ imu:
 
 # ── Estimator (Schmidt-MSCKF) ─────────────────────────────────
 estimator:
-  sigma_pixel:      1.5     # measurement noise per component of [u_l, v_l, u_r] (pixels)
-  max_keyframes:    5       # keyframes in the window, besides the 2 newest frames
+  sigma_pixel:      1.0     # measurement noise per component of [u_l, v_l, u_r] (pixels).
+                            # Tracker error 0.28-0.40 px, but correlated over 4-6 frames.
+                            # 1.0 had the best NEES of {0.5, 0.75, 1.0} on rooms 1-3.
+  max_keyframes:    10      # keyframes in the window, besides the 2 newest frames.
+                            # 10 halves the magistrale 2 yaw error (13.2 -> 3.9 deg)
   keyframe_min_overlap:  0.7   # new keyframe when fewer of the last one's features are tracked
   keyframe_min_parallax: 10.0  # new keyframe above this median parallax, rotation removed (px)
   keyframe_max_interval: 1.0   # new keyframe at least this often (s)
   min_track_length: 3       # observations needed before a feature track is used
+  gate_rms_px:      0.8     # reject tracks with a nullspace-residual RMS above this (pixels):
+                            # occlusion-edge tracks that pass the chi-square gate
+  max_landmarks:    0       # Schmidt landmarks off: their fixed means absorb the same
+                            # edge errors; rooms 1-3 within 10 % without them
 
 # ── Feature Tracker ───────────────────────────────────────────
 tracker:
