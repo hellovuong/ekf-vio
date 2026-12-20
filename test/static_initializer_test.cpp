@@ -30,7 +30,7 @@ struct Scene {
   Eigen::Vector3d b_a = Eigen::Vector3d::Zero();
   double sigma_g = 1.6968e-4;  // white noise densities
   double sigma_a = 2.0e-3;
-  double vibration = 0.0;  // m/s², amplitude of a 73 Hz + 31 Hz shake
+  double vibration = 0.0;                                // m/s², amplitude of a 73 Hz + 31 Hz shake
   Eigen::Vector3d accel_ramp = Eigen::Vector3d::Zero();  // m/s² per s, added to the accel reading
   Eigen::Vector2d pixel_rate = Eigen::Vector2d::Zero();  // px/s, drift of every feature
   double pixel_noise = 0.1;                              // px
