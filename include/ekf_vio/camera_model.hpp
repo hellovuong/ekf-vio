@@ -26,6 +26,7 @@
 #include <sophus/se3.hpp>
 
 #include <cstdint>
+#include <utility>
 
 namespace ekf_vio {
 
@@ -36,8 +37,8 @@ class CameraModel {
   static constexpr int kNumIntrinsics = 8;
 
   CameraModel() = default;
-  CameraModel(Type type, const Intrinsics& xi, int width, int height)
-      : type_(type), xi_(xi), width_(width), height_(height) {}
+  CameraModel(Type type, Intrinsics xi, int width, int height)
+      : type_(type), xi_(std::move(xi)), width_(width), height_(height) {}
 
   static CameraModel pinhole(double fx, double fy, double cx, double cy, int width, int height) {
     Intrinsics xi;

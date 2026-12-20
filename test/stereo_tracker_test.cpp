@@ -179,10 +179,15 @@ TEST(StereoTrackerZncc, KeepsLeftSubPixelPart) {
     double u, v, a, s;
   };
   std::vector<Blob> blobs;
+  blobs.reserve(6000);
   cv::RNG rng(11);
   for (int k = 0; k < 6000; ++k) {
-    blobs.push_back({rng.uniform(-40.0, 680.0), rng.uniform(-20.0, 500.0), rng.uniform(-1.0, 1.0),
-                     rng.uniform(1.5, 4.0)});
+    // Sequenced draws: the order of the four uniforms fixes the texture
+    const double u = rng.uniform(-40.0, 680.0);
+    const double v = rng.uniform(-20.0, 500.0);
+    const double a = rng.uniform(-1.0, 1.0);
+    const double s = rng.uniform(1.5, 4.0);
+    blobs.push_back({.u = u, .v = v, .a = a, .s = s});
   }
   // img(u, v) = texture(u + s, v): content moves left by s
   const auto shifted = [&](double s) {
@@ -195,7 +200,7 @@ TEST(StereoTrackerZncc, KeepsLeftSubPixelPart) {
              u <= std::min(639, static_cast<int>(b.u - s) + r); ++u) {
           const double du = u + s - b.u;
           const double dv = v - b.v;
-          acc.at<double>(v, u) += b.a * std::exp(-(du * du + dv * dv) / (2.0 * b.s * b.s));
+          acc.at<double>(v, u) += b.a * std::exp(-((du * du) + (dv * dv)) / (2.0 * b.s * b.s));
         }
       }
     }
@@ -238,10 +243,15 @@ TEST(StereoTrackerZncc, MeasuresVerticalOffsetOfTheRightImage) {
     double u, v, a, s;
   };
   std::vector<Blob> blobs;
+  blobs.reserve(6000);
   cv::RNG rng(11);
   for (int k = 0; k < 6000; ++k) {
-    blobs.push_back({rng.uniform(-40.0, 680.0), rng.uniform(-20.0, 500.0), rng.uniform(-1.0, 1.0),
-                     rng.uniform(1.5, 4.0)});
+    // Sequenced draws: the order of the four uniforms fixes the texture
+    const double u = rng.uniform(-40.0, 680.0);
+    const double v = rng.uniform(-20.0, 500.0);
+    const double a = rng.uniform(-1.0, 1.0);
+    const double s = rng.uniform(1.5, 4.0);
+    blobs.push_back({.u = u, .v = v, .a = a, .s = s});
   }
   // img(u, v) = texture(u + s, v): content moves left by s
   const auto shifted = [&](double s, double dv = 0.0) {
@@ -254,7 +264,7 @@ TEST(StereoTrackerZncc, MeasuresVerticalOffsetOfTheRightImage) {
              u <= std::min(639, static_cast<int>(b.u - s) + r); ++u) {
           const double du = u + s - b.u;
           const double dv_ = v + dv - b.v;
-          acc.at<double>(v, u) += b.a * std::exp(-(du * du + dv_ * dv_) / (2.0 * b.s * b.s));
+          acc.at<double>(v, u) += b.a * std::exp(-((du * du) + (dv_ * dv_)) / (2.0 * b.s * b.s));
         }
       }
     }

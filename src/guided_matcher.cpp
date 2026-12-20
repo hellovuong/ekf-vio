@@ -29,7 +29,7 @@ double zncc(const cv::Mat& a, const cv::Mat& b) {
   cv::meanStdDev(a, ma, sa);
   cv::meanStdDev(b, mb, sb);
   if (sa[0] < 1e-6 || sb[0] < 1e-6) return -1.0;
-  const double n = static_cast<double>(a.total());
+  const auto n = static_cast<double>(a.total());
   const double cov = (a - ma[0]).dot(b - mb[0]) / n;
   return cov / (sa[0] * sb[0]);
 }
@@ -93,7 +93,7 @@ std::vector<GuidedMatch> matchLeftToRight(const cv::Mat& left, const cv::Mat& ri
   const std::size_t n = left_px.size();
   std::vector<GuidedMatch> out(n);
   const double lambda_max = 1.0 / params.min_range;
-  const double margin = 0.5 * params.patch + 1.0;
+  const double margin = (0.5 * params.patch) + 1.0;
 
   std::vector<Eigen::Vector3d> rays(n);
   std::vector<cv::Mat> lpatch(n);
@@ -159,7 +159,7 @@ std::vector<GuidedMatch> matchLeftToRight(const cv::Mat& left, const cv::Mat& ri
       const double dist = (m.uv_r - q).norm();
       if (dist < best_d) {
         best_d = dist;
-        m.lambda = curve[j].first + t * (curve[j + 1].first - curve[j].first);
+        m.lambda = curve[j].first + (t * (curve[j + 1].first - curve[j].first));
         if (len2 > 0.0) normal = Eigen::Vector2d(-d.y(), d.x()) / std::sqrt(len2);
         m.curve_dist = (m.uv_r - q).dot(normal);
       }

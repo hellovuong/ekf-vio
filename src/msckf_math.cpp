@@ -351,10 +351,16 @@ bool triangulateRig(const StereoRig& rig, const std::vector<RigObservation>& obs
   views.reserve(2 * obs.size());
   for (const auto& o : obs) {
     const Sophus::SE3d T_c0A = rig.T_c0_i * o.T_wb.inverse() * T_w_cA;
-    views.push_back({&rig.cam0, T_c0A.rotationMatrix(), T_c0A.translation(), o.z.head<2>()});
+    views.push_back({.cam = &rig.cam0,
+                     .R = T_c0A.rotationMatrix(),
+                     .t = T_c0A.translation(),
+                     .z = o.z.head<2>()});
     if (o.stereo) {
       const Sophus::SE3d T_c1A = rig.T_c1_c0 * T_c0A;
-      views.push_back({&rig.cam1, T_c1A.rotationMatrix(), T_c1A.translation(), o.z.tail<2>()});
+      views.push_back({.cam = &rig.cam1,
+                       .R = T_c1A.rotationMatrix(),
+                       .t = T_c1A.translation(),
+                       .z = o.z.tail<2>()});
     }
   }
 

@@ -10,6 +10,8 @@
 
 #include <cstdint>
 #include <deque>
+#include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -154,7 +156,8 @@ class SchmidtMsckf {
     return landmarks_.at(static_cast<std::size_t>(j)).p_w;
   }
   [[nodiscard]] Eigen::Matrix3d landmarkCovariance(int j) const {
-    (void)landmarks_.at(static_cast<std::size_t>(j));
+    if (j < 0 || j >= numLandmarks())
+      throw std::out_of_range("landmarkCovariance: no landmark " + std::to_string(j));
     return P_.block<3, 3>(landmarkCol(j), landmarkCol(j));
   }
 

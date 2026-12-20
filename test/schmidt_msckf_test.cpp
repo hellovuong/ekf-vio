@@ -823,8 +823,10 @@ TEST(SchmidtMsckfTest, RmsGateRejectsTracksThatTheChi2GatePasses) {
   }
   ASSERT_GT(bad_passed_chi2, 20);
   ASSERT_GT(good_passed_chi2, 200);
-  RecordProperty("bad_rejected_share", std::to_string(double(bad_rejected) / bad_passed_chi2));
-  RecordProperty("good_rejected_share", std::to_string(double(good_rejected) / good_passed_chi2));
+  RecordProperty("bad_rejected_share",
+                 std::to_string(static_cast<double>(bad_rejected) / bad_passed_chi2));
+  RecordProperty("good_rejected_share",
+                 std::to_string(static_cast<double>(good_rejected) / good_passed_chi2));
   EXPECT_GT(bad_rejected, 0.85 * bad_passed_chi2);
   EXPECT_LT(good_rejected, 0.02 * good_passed_chi2);
 }

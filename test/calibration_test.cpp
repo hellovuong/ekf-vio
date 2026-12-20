@@ -96,7 +96,7 @@ struct CalibRun {
 // All calibration blocks fixed: no calibration states, the layout and the estimate of the
 // filter without calibration.
 TEST(CalibrationTest, FixedModeIsTheFilterWithoutCalibration) {
-  sim::SimConfig cfg;
+  const sim::SimConfig cfg;
   SchmidtMsckf::Params p;
   p.max_landmarks = 0;
   CalibRun a(cfg, nominalRig(), nominalRig(), 0.0, p, 5U);
@@ -224,7 +224,7 @@ TEST(CalibrationTest, ConstantVelocityLeavesTimeOffsetUnobserved) {
   sim::SimConfig cfg;
   cfg.motion = sim::Motion::kConstantVelocity;
   const StereoRig nominal = nominalRig();
-  SchmidtMsckf::Params p = estimateAll();
+  const SchmidtMsckf::Params p = estimateAll();
   CalibRun a(cfg, nominal, nominal, 0.0, p, 9U);
   const double v0 = a.filter.calibrationCovariance()(msckf::kCalibTd, msckf::kCalibTd);
   a.run(20.0);

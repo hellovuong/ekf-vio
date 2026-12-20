@@ -85,8 +85,8 @@ struct PlaneScene {
       for (int u = 0; u < 512; ++u) {
         Eigen::Vector3d P;
         if (!hit(rig, i, Eigen::Vector2d(u, v), P)) continue;
-        mx.at<float>(v, u) = static_cast<float>(P.x() / cell + half);
-        my.at<float>(v, u) = static_cast<float>(P.y() / cell + half);
+        mx.at<float>(v, u) = static_cast<float>((P.x() / cell) + half);
+        my.at<float>(v, u) = static_cast<float>((P.y() / cell) + half);
       }
     }
     cv::Mat out;
@@ -176,9 +176,11 @@ TEST(GuidedMatcherTest, GateNeverBelowOnePixel) {
   StereoRig wrong = truth;
   wrong.T_c1_c0.so3() = truth.T_c1_c0.so3() * Sophus::SO3d::exp(Eigen::Vector3d(0.002, 0, 0));
   std::vector<Eigen::Vector2d> left_px;
-  for (int v = 160; v <= 350; v += 20)
-    for (int u = 160; u <= 350; u += 20)
+  for (int v = 160; v <= 350; v += 20) {
+    for (int u = 160; u <= 350; u += 20) {
       left_px.emplace_back(u, v);
+    }
+  }
   const Eigen::Matrix<double, 6, 6> P_S = Eigen::Matrix<double, 6, 6>::Identity() * 1e-14;
   const auto m = ekf_vio::matchLeftToRight(scene.left, scene.right, wrong, left_px, {}, &P_S);
   int ok = 0;

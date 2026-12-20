@@ -69,8 +69,8 @@ StereoRig fisheyeRig() {
 TEST(CameraModelTest, JacobiansMatchFiniteDifferences) {
   for (const CameraModel& cam : {pinhole(), tumviFisheye()}) {
     const double max_theta = cam.type() == CameraModel::Type::kPinhole ? 1.2 : 1.74;
-    for (double theta : {0.0, 1e-9, 0.3, 0.8, max_theta}) {
-      for (double phi : {0.2, 2.5, -1.9}) {
+    for (const double theta : {0.0, 1e-9, 0.3, 0.8, max_theta}) {
+      for (const double phi : {0.2, 2.5, -1.9}) {
         const Eigen::Vector3d p = pointAt(theta, phi, 2.7);
         Eigen::Vector2d uv;
         Eigen::Matrix<double, 2, 3> Jp;
@@ -114,7 +114,7 @@ TEST(CameraModelTest, UnprojectInvertsProjectUpTo100Degrees) {
   double worst = 0.0;
   for (int i = 0; i <= 100; ++i) {
     const double theta = (100.0 * M_PI / 180.0) * i / 100.0;
-    for (double phi : {0.0, 0.7, 2.0, -2.9}) {
+    for (const double phi : {0.0, 0.7, 2.0, -2.9}) {
       const Eigen::Vector3d p = pointAt(theta, phi, 3.0);
       Eigen::Vector2d uv;
       ASSERT_TRUE(cam.project(p, uv)) << theta;

@@ -143,9 +143,10 @@ void SchmidtMsckf::initialize(const ImuState& x0, const ImuMat& P0) {
       // The pinhole model has no distortion: those states stay at zero variance.
       if (c.distortion != CalibMode::kFixed && cam.type() == CameraModel::Type::kEquidistant)
         sd.segment<4>(base + 4).setConstant(c.sigma_distortion);
-      if (cam.type() != CameraModel::Type::kEquidistant)
+      if (cam.type() != CameraModel::Type::kEquidistant) {
         for (int i = 4; i < 8; ++i)
-          calib_active_[static_cast<std::size_t>(base + i)] = false;
+          calib_active_[static_cast<std::size_t>(base) + static_cast<std::size_t>(i)] = false;
+      }
     }
     P_.block(calib_start_, calib_start_, calib_dim_, calib_dim_) = sd.cwiseAbs2().asDiagonal();
   }
@@ -215,7 +216,7 @@ void SchmidtMsckf::predict(const ImuData& imu, double dt) {
     const Eigen::Vector3d w =
         (Eigen::Matrix3d::Identity() + ImuPropagator::gyroMatrix(imu_.s_g, imu_.m_g)) *
         (imu.gyro - imu_.b_g);
-    omega_hist_.push_back({dt, w});
+    omega_hist_.emplace_back(dt, w);
     omega_sum_ += dt * w;
     omega_span_ += dt;
     while (omega_hist_.size() > 1 && omega_span_ - omega_hist_.front().first >= kOmegaWindow) {
@@ -525,7 +526,7 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
     if (!seen.insert(f.id).second) continue;  // duplicate id within one frame
     const Eigen::Vector4d z(f.u_l, f.v_l, f.u_r, f.v_r);
     if (const auto it = landmark_of_feature_.find(f.id); it != landmark_of_feature_.end()) {
-      landmark_obs.push_back({f.id, z, f.stereo});
+      landmark_obs.push_back({.id = f.id, .z = z, .stereo = f.stereo});
     } else {
       tracks_[f.id].push_back({.clone_id = current_id, .z = z, .stereo = f.stereo, .p_c = f.p_c});
     }
@@ -788,6 +789,7 @@ bool SchmidtMsckf::landmarkResidual(int j, const Eigen::Vector4d& z, bool stereo
   const Eigen::Index cc = cloneCol(c);
   const Eigen::Index lc = landmarkCol(j);
   std::vector<Eigen::Index> cols;
+  cols.reserve(static_cast<std::size_t>(cd + 9));
   for (Eigen::Index i = 0; i < cd; ++i)
     cols.push_back(calib_start_ + i);
   for (Eigen::Index i = 0; i < 6; ++i)
