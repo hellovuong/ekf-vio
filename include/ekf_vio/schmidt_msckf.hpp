@@ -9,9 +9,11 @@
 #include "ekf_vio/types.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -314,6 +316,67 @@ class SchmidtMsckf {
     return landmark_diagnostics_;
   }
 
+  // ---- Cost of the first estimates (FEJ++ phase 2), diagnostics only ---------
+  // With Ĥ the Jacobian at the current estimates and H the one the update used, ΔH = Ĥ − H.
+  // The filter models r = H x̃ + n; to first order r = Ĥ x̃ + n, so ε = ΔH x̃ is unmodelled.
+  //   ρ = tr(ΔH P ΔHᵀ) / tr(S)  over the rows the update used (track rows after the nullspace
+  //   projection, landmark rows as they are): the share of the innovation covariance the
+  //   unmodelled term would add, in expectation.
+  // Off by default; computing it does not change the estimate.
+  struct CloneGap {
+    int clone_id = 0;
+    double age = 0.0;  // [s] since cloning
+    bool keyframe = false;
+    double gap_p = 0.0;      // ‖p̂ − p̄‖ [m]
+    double gap_theta = 0.0;  // ‖Log(R̄ᵀR̂)‖ [rad]
+  };
+  struct FejStats {
+    std::vector<CloneGap> clones;        // before this update's correction
+    double jump_p = 0.0;                 // ‖δp‖ of the IMU correction of this update [m]
+    double jump_theta = 0.0;             // ‖δθ‖ [rad]
+    std::vector<double> promotion_gaps;  // ‖p_new − p̄_f‖ per promoted landmark [m]
+    double track_dhpdh = 0.0;            // Σ tr(ΔH P ΔHᵀ) over accepted track rows [px²]
+    double track_s = 0.0;                // Σ tr(S) over the same rows [px²]
+    double landmark_dhpdh = 0.0;
+    double landmark_s = 0.0;
+    int track_rows = 0;
+    int landmark_rows = 0;
+    std::vector<double> landmark_dh_theta;  // ‖ΔH_θ‖ (Frobenius) per accepted landmark [px/rad]
+    // With a truth (simulator): ε = ΔH x̃ with the true error, over the observation rows of the
+    // accepted residuals before projection [px]
+    bool has_eps = false;
+    double eps_sq_sum = 0.0;
+    int eps_rows = 0;
+    // Per clone: ‖mean of ε of its left-image rows‖, the part all its features share [px]
+    std::vector<std::pair<int, double>> eps_clone_mean;
+    [[nodiscard]] double rhoTrack() const { return track_s > 0.0 ? track_dhpdh / track_s : 0.0; }
+    [[nodiscard]] double rhoLandmark() const {
+      return landmark_s > 0.0 ? landmark_dhpdh / landmark_s : 0.0;
+    }
+    [[nodiscard]] double epsRms() const {
+      return eps_rows > 0 ? std::sqrt(eps_sq_sum / eps_rows) : 0.0;
+    }
+  };
+  void setFejDiagnostics(bool enabled) { fej_enabled_ = enabled; }
+  [[nodiscard]] const FejStats& lastFejStats() const { return fej_; }
+
+  // Where the Jacobians are evaluated.  Diagnostic switches for phase 2 only, not a feature:
+  //   kFirstEstimates  the filter (default)
+  //   kLatest          current estimates everywhere (Φ integrated from the corrected state,
+  //                    clones and landmarks at their values): no gap, but false yaw information
+  //   kTruth           the true state (simulator): Φ, H, J_π and H_f at the truth; the residual
+  //                    stays z − h(x̂).  The ideal filter, a bound for any remedy.
+  // The bias, scale and intrinsics columns of Φ keep imu_lin_ in all modes (outside FEJ++).
+  enum class JacobianPoint : std::uint8_t { kFirstEstimates, kLatest, kTruth };
+  // The true state, for kTruth and for ε.  imu(t): the true IMU state at filter time t (s since
+  // initialize()); point(id): the true world point of a feature, if known.
+  struct Truth {
+    std::function<ImuState(double)> imu;
+    std::function<std::optional<Eigen::Vector3d>(int)> point;
+  };
+  // Throws std::invalid_argument for kTruth without a truth.
+  void setDiagnosticJacobians(JacobianPoint point, Truth truth = {});
+
   // ---- Test view of the first-estimate contract ---------------------------
   // Current values and first estimates of every block with rows in N, and the sizes of the
   // blocks without, in the order of P.
@@ -384,9 +447,18 @@ class SchmidtMsckf {
   };
   // Nullspace residual of one track, over the calibration and clone columns
   // (rows × (calib_dim_ + 6N), the columns calib_start_ .. numActive() of P)
+  struct FejTerms {  // this residual's share of FejStats (filled only if fej_enabled_)
+    double dhpdh = 0.0;
+    double s = 0.0;
+    double dh_theta = 0.0;
+    double eps_sq = 0.0;
+    int eps_rows = 0;
+    std::vector<std::pair<int, Eigen::Vector2d>> eps_left;  // clone id, ε of a left-image row pair
+  };
   struct TrackResidual {
     Eigen::MatrixXd H_c;
     Eigen::VectorXd r;
+    FejTerms fej;
   };
   // Residual of a landmark seen from the newest clone (4 rows, or 2 if left only)
   struct LandmarkResidual {
@@ -395,6 +467,7 @@ class SchmidtMsckf {
     Eigen::MatrixXd H_f;      // on the landmark (rows × 3)
     Eigen::MatrixXd H_calib;  // on the calibration states (rows × calib_dim_)
     Eigen::VectorXd r;
+    FejTerms fej;
   };
 
   [[nodiscard]] Eigen::Index dim() const { return P_.rows(); }
@@ -470,6 +543,28 @@ class SchmidtMsckf {
   std::vector<TrackDiagnostic> diagnostics_;
   std::vector<LandmarkDiagnostic> landmark_diagnostics_;
   LinearizationRecorder recorder_;
+  bool fej_enabled_ = false;
+  FejStats fej_;
+  JacobianPoint jacobians_ = JacobianPoint::kFirstEstimates;
+  Truth truth_;
+  ImuPropagator truth_propagator_;  // Φ at the truth (kTruth only)
+  // Linearise one observation for the update (see JacobianPoint); r is always z − h(x̂).
+  // feature_id < 0: no true point (only kTruth needs one).
+  bool linearizeFor(const Clone& clone, const Eigen::Vector3d& p, const Eigen::Vector3d& p_first,
+                    int feature_id, const Eigen::Vector4d& z, bool stereo, Eigen::VectorXd& r,
+                    Eigen::MatrixXd& H_pose, Eigen::MatrixXd& H_f, Eigen::MatrixXd* H_calib) const;
+  // ΔH = Ĥ − H of one observation, and ε = ΔH x̃ with a truth
+  struct FejObservation {
+    Eigen::MatrixXd dH_pose, dH_f, dH_calib;
+    bool has_eps = false;
+    Eigen::VectorXd eps;
+  };
+  bool fejObservation(const Clone& clone, const Eigen::Vector3d& p, const Eigen::Vector4d& z,
+                      bool stereo, const Eigen::MatrixXd& H_pose, const Eigen::MatrixXd& H_f,
+                      const Eigen::MatrixXd* H_calib, const std::optional<Eigen::Vector3d>& p_true,
+                      FejObservation& out) const;
+  // Error of a clone against the truth, [δp; δθ] (kTruth/ε only)
+  [[nodiscard]] Eigen::Matrix<double, 6, 1> cloneError(const Clone& clone) const;
   void record(LinearizationStep::Kind kind, StateBlock block, Eigen::MatrixXd M,
               LinearizationView before, bool keyframe = false) const;
 };

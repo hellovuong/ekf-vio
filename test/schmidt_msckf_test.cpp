@@ -15,9 +15,11 @@
 #include <cstdio>
 #include <gtest/gtest.h>
 #include <map>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1333,13 +1335,23 @@ struct ContractRun {
 
 // A simulated run with the recorder on.  Every step is checked as it happens,
 // so the run needs no memory for the matrices.
-ContractRun runContract(const ekf_vio::SchmidtMsckf::Params& params, unsigned seed,
-                        double duration) {
+// The truth of a simulator run, for the diagnostic switches
+ekf_vio::SchmidtMsckf::Truth simTruth(const sim::VioSimulator& simu) {
+  return {.imu = [&simu](double t) { return simu.truth(t); },
+          .point = [&simu](int id) -> std::optional<Eigen::Vector3d> {
+            return simu.landmarks().at(static_cast<std::size_t>(id));
+          }};
+}
+
+ContractRun runContract(const ekf_vio::SchmidtMsckf::Params& params, unsigned seed, double duration,
+                        ekf_vio::SchmidtMsckf::JacobianPoint jacobians =
+                            ekf_vio::SchmidtMsckf::JacobianPoint::kFirstEstimates) {
   ContractRun out;
   sim::SimConfig cfg;
   cfg.duration = duration;
   sim::VioSimulator simu(cfg, sim::defaultCamera(), seed);
   ekf_vio::SchmidtMsckf filter(simu.camera(), params);
+  filter.setDiagnosticJacobians(jacobians, simTruth(simu));
   filter.setDiagnostics(true);
   filter.setLinearizationRecorder([&](const Step& s) {
     ++out.steps;
@@ -1457,4 +1469,114 @@ TEST(FirstEstimateContractTest, UnobservableDirectionsFollowTheTable) {
   EXPECT_TRUE(N.block(fixed + 3, 3, 3, 1).isApprox(T_c.rotationMatrix().transpose() * g));
   EXPECT_TRUE(N.block(fixed + 3, 0, 3, 3).isZero());
   EXPECT_TRUE(N.block(fixed + 6, 3, 3, 1).isApprox(g.cross(Eigen::Vector3d(4.0, 5.0, 6.0))));
+}
+
+// ==========================================================================
+// Cost of the first estimates (FEJ++ phase 2): diagnostics and the two
+// diagnostic Jacobian switches
+// ==========================================================================
+
+// The diagnostics only read the state: the estimate is bit for bit the same
+TEST(FejCostTest, DiagnosticsDoNotChangeTheEstimate) {
+  const auto run = [](bool diagnostics) {
+    const sim::SimConfig cfg;
+    sim::VioSimulator simu(cfg, sim::defaultCamera(), 5U);
+    ekf_vio::SchmidtMsckf filter(simu.camera(), ekf_vio::SchmidtMsckf::Params{});
+    if (diagnostics) {
+      filter.setFejDiagnostics(true);
+      filter.setDiagnosticJacobians(ekf_vio::SchmidtMsckf::JacobianPoint::kFirstEstimates,
+                                    simTruth(simu));
+    }
+    ImuMat P0 = ImuMat::Identity() * 1e-6;
+    P0.block<3, 3>(3, 3) = Eigen::Matrix3d::Identity() * 1e-4;
+    filter.initialize(simu.truth(0.0), P0);
+    const double dt = simu.imuDt();
+    (void)simu.imu(0.0);
+    double rho = 0.0;
+    for (int k = 1; k <= 2000; ++k) {
+      filter.predict(simu.imu(k * dt), dt);
+      if (k % 10 != 0) continue;
+      filter.update(simu.stereoFeatures(k * dt));
+      rho = std::max(rho, filter.lastFejStats().rhoTrack());
+    }
+    return std::make_tuple(filter.state().T_wb, Eigen::MatrixXd(filter.covariance()), rho);
+  };
+  const auto [T_off, P_off, rho_off] = run(false);
+  const auto [T_on, P_on, rho_on] = run(true);
+  EXPECT_EQ(T_off.matrix(), T_on.matrix());
+  EXPECT_EQ(P_off, P_on);
+  EXPECT_EQ(rho_off, 0.0);
+  EXPECT_GT(rho_on, 0.0);
+}
+
+// Without a gap between estimate and first estimate, ΔH = 0: no cost.  The noise-free rig
+// stays at the truth, so no update moves a state.
+TEST(FejCostTest, NoGapNoCost) {
+  const ekf_vio::SchmidtMsckf::Params params;
+  NoiseFreeRig rig(params);
+  rig.filter.setFejDiagnostics(true);
+  for (int i = -20; i <= 20; ++i) {
+    for (int j = 0; j < 4; ++j)
+      rig.points[(i + 20) * 4 + j] = Eigen::Vector3d(4.0, 0.3 * i, -0.6 + (0.4 * j));
+  }
+  int rows = 0;
+  for (int f = 0; f < 30; ++f) {
+    rig.predict();
+    rig.filter.update(rig.observe(rig.visible()));
+    const auto& s = rig.filter.lastFejStats();
+    rows += s.track_rows + s.landmark_rows;
+    EXPECT_LT(s.rhoTrack(), 1e-20);
+    EXPECT_LT(s.rhoLandmark(), 1e-20);
+    for (const auto& c : s.clones) {
+      EXPECT_LT(c.gap_p, 1e-9);
+      EXPECT_LT(c.gap_theta, 1e-9);
+    }
+  }
+  EXPECT_GT(rows, 0);
+}
+
+// The latest-estimate switch gives up the contract: its update rows see the yaw direction
+// (H N ≠ 0), which is the false information first estimates remove.  The true-state Jacobians
+// are not at the first estimates either.
+TEST(FejCostTest, DiagnosticSwitchesBreakTheContract) {
+  const ekf_vio::SchmidtMsckf::Params params;
+  for (const auto point : {ekf_vio::SchmidtMsckf::JacobianPoint::kLatest,
+                           ekf_vio::SchmidtMsckf::JacobianPoint::kTruth}) {
+    const ContractRun run = runContract(params, 7U, 10.0, point);
+    EXPECT_GT(run.worst.at(Step::Kind::kUpdate), 1e-6) << static_cast<int>(point);
+  }
+}
+
+// The yaw test of the first estimates, with the latest-estimate switch: the yaw variance falls
+// far below its prior, so the switch really removes the protection.
+TEST(FejCostTest, LatestJacobiansAddYawInformation) {
+  constexpr double s2 = 0.25;
+  double min_ratio = 1e9;
+  sim::VioSimulator simu(sim::SimConfig{}, sim::defaultCamera(), 21U);
+  ekf_vio::SchmidtMsckf filter(simu.camera(), ekf_vio::SchmidtMsckf::Params{});
+  filter.setDiagnosticJacobians(ekf_vio::SchmidtMsckf::JacobianPoint::kLatest);
+  const ekf_vio::ImuState x0 = simu.truth(0.0);
+  const Eigen::Vector3d g = Eigen::Vector3d::UnitZ();
+  ImuVec N = ImuVec::Zero();
+  N.segment<3>(0) = g.cross(x0.T_wb.translation());
+  N.segment<3>(3) = g.cross(x0.v);
+  N.segment<3>(6) = x0.T_wb.rotationMatrix().transpose() * g;
+  filter.initialize(x0, ImuMat(ImuMat::Identity() * 1e-6 + s2 * N * N.transpose()));
+  const double dt = simu.imuDt();
+  (void)simu.imu(0.0);
+  for (int k = 1; k <= 1000; ++k) {
+    filter.predict(simu.imu(k * dt), dt);
+    if (k % 10 != 0) continue;
+    filter.update(simu.stereoFeatures(k * dt));
+    const Eigen::Vector3d g_b = filter.state().T_wb.rotationMatrix().transpose() * g;
+    min_ratio = std::min(min_ratio, g_b.dot(filter.imuCovariance().block<3, 3>(6, 6) * g_b) / s2);
+  }
+  RecordProperty("min_yaw_var_ratio", sci(min_ratio));
+  EXPECT_LT(min_ratio, 0.1);
+}
+
+TEST(FejCostTest, TrueJacobiansNeedATruth) {
+  ekf_vio::SchmidtMsckf filter(sim::defaultCamera(), ekf_vio::SchmidtMsckf::Params{});
+  EXPECT_THROW(filter.setDiagnosticJacobians(ekf_vio::SchmidtMsckf::JacobianPoint::kTruth),
+               std::invalid_argument);
 }

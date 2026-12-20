@@ -18,7 +18,12 @@
 //  χ²(N·d)/N; for N = 50 runs: d=3 → [2.36, 3.72], d=1 → [0.65, 1.43].
 //
 //  Usage: sim_nees [runs=50] [duration_s=30] [out.csv] [sigma_pixel=1.0] [max_landmarks=20]
-//                  [first_run=0]
+//                  [first_run=0] [jacobians=first|latest|truth] [fej.csv]
+//
+//  jacobians picks the diagnostic linearisation point (SchmidtMsckf::JacobianPoint): first
+//  estimates (the filter), latest estimates, or the true state (the ideal filter).  With fej.csv
+//  the cost of the first estimates is logged per update (SchmidtMsckf::FejStats, ε with the true
+//  error), one row per run and frame, plus fej.csv.clones (clone gaps by age).
 //
 //  first_run splits a study over processes: run r uses the same seeds (2000 + r
 //  for the simulation, 99 + r for the initial noise) whether or not it is split.
@@ -29,10 +34,13 @@
 
 #include "vio_simulator.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <optional>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -58,6 +66,27 @@ int main(int argc, char** argv) {
   if (argc > 4) cfg.sigma_pixel = std::stod(argv[4]);
   const int max_landmarks = argc > 5 ? std::stoi(argv[5]) : SchmidtMsckf::Params{}.max_landmarks;
   const int first_run = argc > 6 ? std::stoi(argv[6]) : 0;
+  const std::string jac = argc > 7 ? argv[7] : "first";
+  const std::string fej_csv = argc > 8 ? argv[8] : "";
+  SchmidtMsckf::JacobianPoint jac_point = SchmidtMsckf::JacobianPoint::kFirstEstimates;
+  if (jac == "latest") {
+    jac_point = SchmidtMsckf::JacobianPoint::kLatest;
+  } else if (jac == "truth") {
+    jac_point = SchmidtMsckf::JacobianPoint::kTruth;
+  } else if (jac != "first") {
+    std::fprintf(stderr, "jacobians must be first, latest or truth\n");
+    return 1;
+  }
+  std::ofstream fej;
+  std::ofstream fej_clones;
+  if (!fej_csv.empty()) {
+    fej.open(fej_csv);
+    fej << "run,t,rho_track,rho_landmark,track_rows,landmark_rows,eps_rms,eps_rows,"
+           "eps_clone_mean_max,eps_clone_mean_avg,jump_p,jump_theta,dh_theta_max,"
+           "promotion_gap_max\n";
+    fej_clones.open(fej_csv + ".clones");
+    fej_clones << "run,t,clone_id,age,keyframe,gap_p,gap_theta,eps_mean\n";
+  }
 
   ImuMat P0 = ImuMat::Zero();
   P0.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity() * 1e-4;
@@ -85,6 +114,16 @@ int main(int argc, char** argv) {
     params.sigma_pixel = cfg.sigma_pixel;
     params.max_landmarks = max_landmarks;
     SchmidtMsckf filter(simu.camera(), params);
+    // Truth at filter time t (the filter starts at t = 0, as the simulator)
+    const auto& landmarks = simu.landmarks();
+    const SchmidtMsckf::Truth truth{
+        .imu = [&simu](double t) { return simu.truth(t); },
+        .point = [&landmarks](int id) -> std::optional<Eigen::Vector3d> {
+          if (id < 0 || static_cast<std::size_t>(id) >= landmarks.size()) return std::nullopt;
+          return landmarks[static_cast<std::size_t>(id)];
+        }};
+    filter.setDiagnosticJacobians(jac_point, truth);
+    filter.setFejDiagnostics(fej.is_open());
 
     std::mt19937 rng(99U + static_cast<unsigned>(r));
     std::normal_distribution<double> n(0.0, 1.0);
@@ -112,6 +151,34 @@ int main(int argc, char** argv) {
       if (k % imu_per_cam != 0) continue;
 
       filter.update(simu.stereoFeatures(t));
+      if (fej.is_open()) {
+        const SchmidtMsckf::FejStats& s = filter.lastFejStats();
+        double cm_max = 0.0;
+        double cm_sum = 0.0;
+        for (const auto& [id, v] : s.eps_clone_mean) {
+          cm_max = std::max(cm_max, v);
+          cm_sum += v;
+        }
+        const double dh_max =
+            s.landmark_dh_theta.empty() ? 0.0 : *std::ranges::max_element(s.landmark_dh_theta);
+        const double pg_max =
+            s.promotion_gaps.empty() ? 0.0 : *std::ranges::max_element(s.promotion_gaps);
+        fej << r << ',' << t << ',' << s.rhoTrack() << ',' << s.rhoLandmark() << ',' << s.track_rows
+            << ',' << s.landmark_rows << ',' << s.epsRms() << ',' << s.eps_rows << ',' << cm_max
+            << ','
+            << (s.eps_clone_mean.empty() ? 0.0
+                                         : cm_sum / static_cast<double>(s.eps_clone_mean.size()))
+            << ',' << s.jump_p << ',' << s.jump_theta << ',' << dh_max << ',' << pg_max << '\n';
+        for (const auto& c : s.clones) {
+          double eps_mean = -1.0;  // no residual of this clone in the update
+          for (const auto& [id, v] : s.eps_clone_mean) {
+            if (id == c.clone_id) eps_mean = v;
+          }
+          fej_clones << r << ',' << t << ',' << c.clone_id << ',' << c.age << ','
+                     << (c.keyframe ? 1 : 0) << ',' << c.gap_p << ',' << c.gap_theta << ','
+                     << eps_mean << '\n';
+        }
+      }
 
       const ImuState truth = simu.truth(t);
       const auto e = sim::errorState(filter.state(), truth);
