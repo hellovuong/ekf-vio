@@ -19,7 +19,7 @@
 //
 //  Camera: rectified stereo, landmarks scattered on a cylinder wall around
 //  the trajectory.  Each visible landmark yields a Feature with noisy
-//  (u_l, v_l, u_r), v_r = v_l, and p_c triangulated from the noisy pixels —
+//  (u_l, v_l, u_r, v_r), each with its own noise, and p_c triangulated from the noisy pixels —
 //  the same contract as StereoTracker.  Feature ids are landmark indices, so
 //  tracks persist naturally while a landmark stays in view.
 // ===========================================================================
@@ -187,7 +187,7 @@ class VioSimulator {
       f.u_l = u_l + n(rng_);
       f.v_l = v_l + n(rng_);
       f.u_r = u_r + n(rng_);
-      f.v_r = f.v_l;
+      f.v_r = v_l + n(rng_);  // rectified: same row, independent noise
       const double disp = f.u_l - f.u_r;
       if (disp < 0.5) continue;
       const double z = cam_.fx * cam_.baseline / disp;

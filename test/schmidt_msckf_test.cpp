@@ -657,7 +657,7 @@ TEST(SchmidtMsckfTest, NoMeasurementIsUsedTwice) {
       ++seen[f.id];
     for (const auto& d : filter.lastDiagnostics()) {
       used[d.feature_id] += d.observations;
-      pairs += d.observations == 2 && d.dof == 3 ? 1 : 0;
+      pairs += d.observations == 2 && d.dof == 5 ? 1 : 0;  // 2 stereo views: 8 − 3 rows
     }
     for (const auto& d : filter.lastLandmarkDiagnostics())
       ++used[d.feature_id];
@@ -1035,18 +1035,23 @@ TEST(SchmidtMsckfTest, RemovingMiddleLandmarkKeepsTheOthersConsistent) {
   Eigen::MatrixXd P = withoutBlock(T * P0 * T.transpose(), 51, 3);
   const Eigen::MatrixXd P_LL = P.bottomRightCorner(6, 6);
 
-  Eigen::MatrixXd H = Eigen::MatrixXd::Zero(6, 54);
-  Eigen::VectorXd r(6);
+  // 4 rows per landmark observation: [u_l, v_l, u_r, v_r]
+  const ekf_vio::StereoRig srig = ekf_vio::StereoRig::rectified(
+      rig.cam.fx, rig.cam.fy, rig.cam.cx, rig.cam.cy, rig.cam.baseline, rig.cam.T_cam_imu);
+  Eigen::MatrixXd H = Eigen::MatrixXd::Zero(8, 54);
+  Eigen::VectorXd r(8);
   for (Eigen::Index j = 0; j < 2; ++j) {
     const auto& f = features[static_cast<std::size_t>(j)];
-    Eigen::Vector3d rj;
-    Eigen::Matrix<double, 3, 6> Hp;
-    Eigen::Matrix3d Hf;
-    ASSERT_TRUE(msckf::linearizeObservation(rig.cam, T_new, j == 0 ? p_first : p_last,
-                                            Eigen::Vector3d(f.u_l, f.v_l, f.u_r), rj, Hp, Hf));
-    H.block<3, 6>(3 * j, 42) = Hp;
-    H.block<3, 3>(3 * j, 48 + (3 * j)) = Hf;
-    r.segment<3>(3 * j) = rj;
+    Eigen::VectorXd rj;
+    Eigen::MatrixXd Hp;
+    Eigen::MatrixXd Hf;
+    const Eigen::Vector3d& pj = j == 0 ? p_first : p_last;
+    ASSERT_TRUE(msckf::linearizeRig(srig, T_new, pj, T_new, pj,
+                                    Eigen::Vector4d(f.u_l, f.v_l, f.u_r, f.v_r), true, rj, Hp, Hf,
+                                    nullptr));
+    H.block<4, 6>(4 * j, 42) = Hp;
+    H.block<4, 3>(4 * j, 48 + (3 * j)) = Hf;
+    r.segment<4>(4 * j) = rj;
   }
   Eigen::VectorXd dx;
   ASSERT_TRUE(msckf::schmidtUpdate(P, 48, 0, H, r, params.sigma_pixel * params.sigma_pixel, dx));
@@ -1132,7 +1137,7 @@ TEST(SchmidtMsckfTest, DiagnosticsMatchStatsAndDoNotChangeEstimate) {
       if (d.outcome == Filter::LandmarkOutcome::kAccepted) {
         ++landmarks_accepted;
         nis += d.gamma;
-        dof += 3;
+        dof += 4;
       }
     }
     const int landmark_obs = static_cast<int>(traced.lastLandmarkDiagnostics().size());

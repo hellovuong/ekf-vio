@@ -33,10 +33,14 @@ double overlap(const PointMap& a, const PointMap& b) {
 }  // namespace
 
 // ---------------------------------------------------------------------------
-SchmidtMsckf::SchmidtMsckf(StereoCamera cam, const Params& params)
-    : cam_(std::move(cam)), params_(params), propagator_(params.imu) {
-  // A stereo track of k observations gives 3k − 3 rows after the nullspace
-  // projection, so k = 1 carries no information (and a 0-dof χ² gate).
+SchmidtMsckf::SchmidtMsckf(const StereoCamera& cam, const Params& params)
+    : SchmidtMsckf(StereoRig::rectified(cam.fx, cam.fy, cam.cx, cam.cy, cam.baseline, cam.T_cam_imu),
+                   params) {}
+
+SchmidtMsckf::SchmidtMsckf(StereoRig rig, const Params& params)
+    : rig_(std::move(rig)), params_(params), propagator_(params.imu) {
+  // A track of k observations gives 4k − 3 rows (stereo) after the nullspace projection;
+  // k = 1 of a left-only feature gives none, so a track needs two observations.
   if (params_.min_track_length < 2) {
     throw std::invalid_argument("SchmidtMsckf: min_track_length must be >= 2, got " +
                                 std::to_string(params_.min_track_length));
@@ -200,14 +204,15 @@ int SchmidtMsckf::cloneIndex(int clone_id) const {
 // ---------------------------------------------------------------------------
 SchmidtMsckf::KeyframeReason SchmidtMsckf::judgeKeyframe(const Clone& frame,
                                                          const Clone& last_keyframe) const {
-  const Sophus::SE3d T_bc = cam_.T_cam_imu.inverse();
+  const Sophus::SE3d T_bc = rig_.T_c0_i.inverse();
+  const double focal = rig_.cam0.intrinsics()(0);
   const Sophus::SE3d T_ab = (frame.T_wb * T_bc).inverse() * (last_keyframe.T_wb * T_bc);
   const Eigen::Vector3d shift = T_ab.so3().inverse() * T_ab.translation();
   std::vector<double> parallax;
   for (const auto& [id, p] : last_keyframe.points) {
     const Eigen::Vector3d q = p + shift;
     if (!frame.points.contains(id) || p.z() < kMinDepth || q.z() < kMinDepth) continue;
-    parallax.push_back(cam_.fx * (q.head<2>() / q.z() - p.head<2>() / p.z()).norm());
+    parallax.push_back(focal * (q.head<2>() / q.z() - p.head<2>() / p.z()).norm());
   }
   double median = 0.0;
   if (!parallax.empty()) {
@@ -259,7 +264,7 @@ SchmidtMsckf::WindowPlan SchmidtMsckf::planWindow() {
     const Clone& c = clones_[static_cast<std::size_t>(i)];
     if (!c.keyframe) plan.regular.push_back(c.id);
   }
-  // One stereo frame alone constrains nothing (3 rows − 3 for the point), so
+  // Two frames of a track are the fewest that a pair residual can use, so
   // an ordinary frame waits for the next one and both leave as a pair.
   if (plan.regular.size() < 2) plan.regular.clear();
   return plan;
@@ -363,14 +368,19 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
   // 1. Sort observations into landmark observations and track observations
   std::unordered_set<int> seen;
   seen.reserve(features.size());
-  std::vector<std::pair<int, Eigen::Vector3d>> landmark_obs;  // (feature id, z)
+  struct LandmarkObs {
+    int id;
+    Eigen::Vector4d z;
+    bool stereo;
+  };
+  std::vector<LandmarkObs> landmark_obs;
   for (const auto& f : features) {
     if (!seen.insert(f.id).second) continue;  // duplicate id within one frame
-    const Eigen::Vector3d z(f.u_l, f.v_l, f.u_r);
+    const Eigen::Vector4d z(f.u_l, f.v_l, f.u_r, f.v_r);
     if (const auto it = landmark_of_feature_.find(f.id); it != landmark_of_feature_.end()) {
-      landmark_obs.emplace_back(f.id, z);
+      landmark_obs.push_back({f.id, z, f.stereo});
     } else {
-      tracks_[f.id].push_back({.clone_id = current_id, .z = z, .p_c = f.p_c});
+      tracks_[f.id].push_back({.clone_id = current_id, .z = z, .stereo = f.stereo, .p_c = f.p_c});
     }
   }
 
@@ -411,12 +421,12 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
 
   std::vector<LandmarkResidual> landmark_res;
   std::vector<int> rejected;
-  for (const auto& [id, z] : landmark_obs) {
+  for (const auto& [id, z, stereo] : landmark_obs) {
     const int j = landmark_of_feature_.at(id);  // still present: it was seen
     ++stats_.landmark_obs;
     LandmarkResidual res;
     LandmarkDiagnostic diag{.feature_id = id, .pixel = z.head<2>()};
-    const bool accepted = landmarkResidual(j, z, res, diag);
+    const bool accepted = landmarkResidual(j, z, stereo, res, diag);
     if (diagnostics_enabled_) landmark_diagnostics_.push_back(diag);
     if (accepted) {
       ++stats_.landmark_obs_accepted;
@@ -428,7 +438,8 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
 
   for (const auto& res : track_res)
     stats_.rows += static_cast<int>(res.r.size());
-  stats_.rows += 3 * static_cast<int>(landmark_res.size());
+  for (const auto& res : landmark_res)
+    stats_.rows += static_cast<int>(res.r.size());
 
   // 5. One Schmidt update
   if (!track_res.empty() || !landmark_res.empty()) applyUpdate(track_res, landmark_res);
@@ -473,14 +484,14 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
 bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool promote,
                                  TrackResidual& res, TrackDiagnostic& diag) {
   // Observations whose clone is still in the window
-  std::vector<msckf::Observation> obs;
+  std::vector<msckf::RigObservation> obs;
   std::vector<int> idx;
   obs.reserve(track.size());
   idx.reserve(track.size());
   for (const auto& o : track) {
     const int k = cloneIndex(o.clone_id);
     if (k < 0) continue;
-    obs.push_back({.T_wb = clones_[static_cast<std::size_t>(k)].T_wb, .z = o.z});
+    obs.push_back({.T_wb = clones_[static_cast<std::size_t>(k)].T_wb, .z = o.z, .stereo = o.stereo});
     idx.push_back(k);
   }
   if (std::cmp_less(obs.size(), min_observations)) return false;
@@ -490,12 +501,12 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
   // Seed with the stereo point of the first in-window observation
   const auto first =
       std::ranges::find_if(track, [&](const TrackObs& o) { return cloneIndex(o.clone_id) >= 0; });
-  if (!msckf::triangulate(cam_, obs, first->p_c, params_.triangulation, p_f)) return false;
+  if (!msckf::triangulateRig(rig_, obs, first->p_c, params_.triangulation, p_f)) return false;
   ++stats_.tracks_triangulated;
   diag.p_w = p_f;
   {
     const Clone& newest = clones_[static_cast<std::size_t>(idx.back())];
-    diag.depth = (cam_.T_cam_imu * (newest.T_wb.inverse() * p_f)).z();
+    diag.depth = (rig_.T_c0_i * (newest.T_wb.inverse() * p_f)).z();
   }
   diag.outcome = TrackOutcome::kBehindCamera;
 
@@ -503,25 +514,33 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
   // The IMU columns of a clone measurement are always zero, and so are the
   // columns of clones that did not see the feature.
   const auto k = static_cast<Eigen::Index>(obs.size());
-  const Eigen::Index m = 3 * k;
-  Eigen::MatrixXd H_loc(m, kCloneDim * k);
-  H_loc.setZero();
+  Eigen::Index m = 0;
+  for (const auto& o : obs)
+    m += msckf::observationRows(o.stereo);
+  Eigen::MatrixXd H_loc = Eigen::MatrixXd::Zero(m, kCloneDim * k);
   Eigen::MatrixXd H_f(m, 3);
   Eigen::VectorXd r(m);
+  Eigen::Index row = 0;
+  Eigen::Index last_row = 0;
   for (Eigen::Index i = 0; i < k; ++i) {
     const auto ui = static_cast<std::size_t>(i);
-    Eigen::Vector3d ri;
-    Eigen::Matrix<double, 3, 6> Hp;
-    Eigen::Matrix3d Hf;
+    Eigen::VectorXd ri;
+    Eigen::MatrixXd Hp;
+    Eigen::MatrixXd Hf;
     const Clone& c = clones_[static_cast<std::size_t>(idx[ui])];
-    if (!msckf::linearizeObservation(cam_, c.T_wb, p_f, c.T_fej, p_f, obs[ui].z, ri, Hp, Hf)) {
+    if (!msckf::linearizeRig(rig_, c.T_wb, p_f, c.T_fej, p_f, obs[ui].z, obs[ui].stereo, ri, Hp,
+                             Hf, nullptr)) {
       return false;
     }
-    H_loc.block<3, 6>(3 * i, kCloneDim * i) = Hp;
-    H_f.middleRows<3>(3 * i) = Hf;
-    r.segment<3>(3 * i) = ri;
+    const Eigen::Index n_i = ri.size();
+    H_loc.block(row, kCloneDim * i, n_i, kCloneDim) = Hp;
+    H_f.middleRows(row, n_i) = Hf;
+    r.segment(row, n_i) = ri;
+    last_row = row;
+    row += n_i;
   }
-  diag.residual = r.segment<2>(m - 3);  // newest observation, before the projection
+  diag.residual = r.segment<2>(last_row);  // newest observation, before the projection
+  if (obs.back().stereo) diag.residual_right = r.segment<2>(last_row + 2);
 
   const msckf::FeatureSplit top = msckf::splitFeature(H_loc, H_f, r);
 
@@ -596,15 +615,16 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
 // Landmark observation from the newest clone (the current pose):
 //   r = z − h(π_N, f_j),   H = [H_pose on π_N, H_f on f_j],   3 rows.
 // ---------------------------------------------------------------------------
-bool SchmidtMsckf::landmarkResidual(int j, const Eigen::Vector3d& z, LandmarkResidual& res,
-                                    LandmarkDiagnostic& diag) {
+bool SchmidtMsckf::landmarkResidual(int j, const Eigen::Vector4d& z, bool stereo,
+                                    LandmarkResidual& res, LandmarkDiagnostic& diag) {
   const int c = numClones() - 1;
   const Landmark& lm = landmarks_[static_cast<std::size_t>(j)];
   const Clone& clone = clones_.back();
-  Eigen::Vector3d r;
-  Eigen::Matrix<double, 3, 6> Hp;
-  Eigen::Matrix3d Hf;
-  if (!msckf::linearizeObservation(cam_, clone.T_wb, lm.p_w, clone.T_fej, lm.p_fej, z, r, Hp, Hf)) {
+  Eigen::VectorXd r;
+  Eigen::MatrixXd Hp;
+  Eigen::MatrixXd Hf;
+  if (!msckf::linearizeRig(rig_, clone.T_wb, lm.p_w, clone.T_fej, lm.p_fej, z, stereo, r, Hp, Hf,
+                           nullptr)) {
     return false;
   }
 
@@ -618,22 +638,23 @@ bool SchmidtMsckf::landmarkResidual(int j, const Eigen::Vector3d& z, LandmarkRes
   Pb.topRightCorner<6, 3>() = P_.block<6, 3>(cc, lc);
   Pb.bottomLeftCorner<3, 6>() = P_.block<3, 6>(lc, cc);
   Pb.bottomRightCorner<3, 3>() = P_.block<3, 3>(lc, lc);
-  Eigen::Matrix<double, 3, 9> Hb;
+  Eigen::MatrixXd Hb(r.size(), 9);
   Hb << Hp, Hf;
-  Eigen::Matrix3d S = Hb * Pb * Hb.transpose();
+  Eigen::MatrixXd S = Hb * Pb * Hb.transpose();
   S.diagonal().array() += params_.sigma_pixel * params_.sigma_pixel;
   const double gamma = r.dot(S.ldlt().solve(r));
+  const auto dof = static_cast<int>(r.size());
   diag.gamma = gamma;
   diag.outcome = LandmarkOutcome::kGateRejected;
-  if (!(gamma < msckf::chi2Quantile95(3))) return false;
+  if (!(gamma < msckf::chi2Quantile95(dof))) return false;
   diag.outcome = LandmarkOutcome::kAccepted;
   stats_.nis_sum += gamma;
-  stats_.nis_dof += 3;
+  stats_.nis_dof += dof;
 
   res.landmark = j;
-  res.H_pose = Hp;
-  res.H_f = Hf;
-  res.r = r;
+  res.H_pose = std::move(Hp);
+  res.H_f = std::move(Hf);
+  res.r = std::move(r);
   return true;
 }
 
@@ -666,7 +687,13 @@ void SchmidtMsckf::applyUpdate(const std::vector<TrackResidual>& tracks,
   rt = r_t.size();
 
   const auto nl = static_cast<Eigen::Index>(landmarks.size());
-  const Eigen::Index m = rt + (3 * nl);
+  // First row of each landmark block
+  std::vector<Eigen::Index> lrow(landmarks.size());
+  Eigen::Index m = rt;
+  for (std::size_t l = 0; l < landmarks.size(); ++l) {
+    lrow[l] = m;
+    m += landmarks[l].r.size();
+  }
   const Eigen::Index cc = kImuDim + nc - kCloneDim;  // newest clone column
 
   // P Hᵀ  (n × m)
@@ -674,7 +701,7 @@ void SchmidtMsckf::applyUpdate(const std::vector<TrackResidual>& tracks,
   PHt.leftCols(rt).noalias() = P_.middleCols(kImuDim, nc) * H_t.transpose();
   for (Eigen::Index l = 0; l < nl; ++l) {
     const auto& L = landmarks[static_cast<std::size_t>(l)];
-    PHt.middleCols<3>(rt + (3 * l)).noalias() =
+    PHt.middleCols(lrow[static_cast<std::size_t>(l)], L.r.size()).noalias() =
         (P_.middleCols<kCloneDim>(cc) * L.H_pose.transpose()) +
         (P_.middleCols<kLandmarkDim>(landmarkCol(L.landmark)) * L.H_f.transpose());
   }
@@ -684,7 +711,7 @@ void SchmidtMsckf::applyUpdate(const std::vector<TrackResidual>& tracks,
   S.topRows(rt).noalias() = H_t * PHt.middleRows(kImuDim, nc);
   for (Eigen::Index l = 0; l < nl; ++l) {
     const auto& L = landmarks[static_cast<std::size_t>(l)];
-    S.middleRows<3>(rt + (3 * l)).noalias() =
+    S.middleRows(lrow[static_cast<std::size_t>(l)], L.r.size()).noalias() =
         (L.H_pose * PHt.middleRows<kCloneDim>(cc)) +
         (L.H_f * PHt.middleRows<kLandmarkDim>(landmarkCol(L.landmark)));
   }
@@ -693,8 +720,8 @@ void SchmidtMsckf::applyUpdate(const std::vector<TrackResidual>& tracks,
 
   Eigen::VectorXd r(m);
   r.head(rt) = r_t;
-  for (Eigen::Index l = 0; l < nl; ++l)
-    r.segment<3>(rt + (3 * l)) = landmarks[static_cast<std::size_t>(l)].r;
+  for (std::size_t l = 0; l < landmarks.size(); ++l)
+    r.segment(lrow[l], landmarks[l].r.size()) = landmarks[l].r;
 
   Eigen::VectorXd dx;
   if (!msckf::schmidtUpdate(P_, numActive(), PHt, S, r, dx)) {

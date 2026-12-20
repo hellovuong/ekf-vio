@@ -14,6 +14,7 @@
 //  Clone error state: δπ = [δp; δθ] with R = R̂ Exp(δθ) (body frame).
 // ===========================================================================
 
+#include "ekf_vio/camera_model.hpp"
 #include "ekf_vio/types.hpp"
 
 #include <Eigen/Dense>
@@ -117,5 +118,66 @@ bool schmidtUpdate(Eigen::MatrixXd& P, Eigen::Index n_active, const Eigen::Matri
 // 95th percentile of χ²(dof) (Wilson–Hilferty approximation, <1% error for
 // dof ≥ 2).
 double chi2Quantile95(int dof);
+
+// ===========================================================================
+//  Stereo-rig measurement model (camera interface, 4 rows per stereo view).
+//
+//  z = [u_l, v_l, u_r, v_r] for a stereo observation, [u_l, v_l] for a left-only one.
+//  For a feature p_f seen from a clone with pose (R, p):
+//    p_I  = Rᵀ (p_f − p),   p_C0 = R_CI p_I + p_CI,   p_C1 = R_S p_C0 + p_S
+//    z_l = π₀(p_C0),        z_r = π₁(p_C1)
+//  Rotations are perturbed on the right (R = R̂ Exp(δθ), R_CI = R̂_CI Exp(δθ_CI),
+//  R_S = R̂_S Exp(δθ_S)); translations additively.  With J₀ = ∂π₀/∂p at p_C0 and
+//  J₁ = ∂π₁/∂p at p_C1:
+//    left:  δp: −J₀ R_CI Rᵀ    δθ: J₀ R_CI [p_I]×   δp_f: J₀ R_CI Rᵀ
+//           δθ_CI: −J₀ R_CI [p_I]×   δp_CI: J₀                           δξ₀: J_ξ0
+//    right: δp: −J₁ R_S R_CI Rᵀ   δθ: J₁ R_S R_CI [p_I]×   δp_f: J₁ R_S R_CI Rᵀ
+//           δθ_CI: −J₁ R_S R_CI [p_I]×   δp_CI: J₁ R_S   δθ_S: −J₁ R_S [p_C0]×   δp_S: J₁
+//           δξ₁: J_ξ1
+//  The clone and feature factors (Rᵀ, p_I inside them) use the first estimates; J_π, the
+//  residual and the calibration factors use the current estimates.  H N = 0 still holds: J_π
+//  and R_CI, R_S multiply from the left, and the calibration states have zero rows in N.
+// ===========================================================================
+
+// Calibration columns of the measurement Jacobian, in the order of the filter state:
+//   [δθ_CI (3), δp_CI (3), δθ_S (3), δp_S (3), δt_d (1), δξ₀ (8), δξ₁ (8)]
+// The time offset has no measurement column (it enters at cloning) and is kept for the layout.
+constexpr int kCalibDim = 29;
+constexpr int kCalibThetaCI = 0;
+constexpr int kCalibPCI = 3;
+constexpr int kCalibThetaS = 6;
+constexpr int kCalibPS = 9;
+constexpr int kCalibTd = 12;
+constexpr int kCalibXi0 = 13;
+constexpr int kCalibXi1 = 21;
+
+// Rows of an observation: 4 for stereo, 2 for left only.
+inline int observationRows(bool stereo) { return stereo ? 4 : 2; }
+
+// Predicted measurement of a world point from body pose T_wb; false if a camera cannot project.
+bool projectRig(const StereoRig& rig, const Sophus::SE3d& T_wb, const Eigen::Vector3d& p_f,
+                bool stereo, Eigen::Vector4d& z);
+
+// Linearise one observation (see above).  r, H_pose (rows×6), H_f (rows×3) and, if not null,
+// H_calib (rows × kCalibDim) are resized to rows = observationRows(stereo).
+bool linearizeRig(const StereoRig& rig, const Sophus::SE3d& T_wb, const Eigen::Vector3d& p_f,
+                  const Sophus::SE3d& T_fej, const Eigen::Vector3d& p_fej,
+                  const Eigen::Vector4d& z, bool stereo, Eigen::VectorXd& r,
+                  Eigen::MatrixXd& H_pose, Eigen::MatrixXd& H_f, Eigen::MatrixXd* H_calib);
+
+struct RigObservation {
+  Sophus::SE3d T_wb;  // pose of the clone that observed the feature
+  Eigen::Vector4d z;  // [u_l, v_l, u_r, v_r]; the last two unused if !stereo
+  bool stereo = true;
+};
+
+// Gauss-Newton triangulation in inverse-depth form anchored at the left camera of the first
+// observation, p_A = (1/ρ) [α, β, 1], over all rows of all observations.  The projection of
+// either model is invariant to the scale 1/ρ, so each row is π(R [α, β, 1] + ρ t).
+//   p_c_init: point in the anchor camera used as initial guess.
+// The same acceptance rules as triangulate() above.
+bool triangulateRig(const StereoRig& rig, const std::vector<RigObservation>& obs,
+                    const Eigen::Vector3d& p_c_init, const TriangulationParams& params,
+                    Eigen::Vector3d& p_w);
 
 }  // namespace ekf_vio::msckf

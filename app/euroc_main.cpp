@@ -180,7 +180,8 @@ int main(int argc, char** argv) {
       state_log << ",P" << k;
     // Off-diagonal entries of the position and attitude blocks, for the full-block NEES
     state_log << ",P0_1,P0_2,P1_2,P6_7,P6_8,P7_8\n";
-    track_log << "# t,id,observations,outcome,rms_rejected,u,v,depth,rms,gamma,dof,promoted\n";
+    track_log << "# t,id,observations,outcome,rms_rejected,u,v,depth,rms,gamma,dof,promoted,"
+                 "ru_l,rv_l,ru_r,rv_r\n";
     estimator.setDiagnostics(true);
   }
   const auto write_logs = [&](double t, const ImuState& s) {
@@ -205,7 +206,9 @@ int main(int argc, char** argv) {
                 << static_cast<int>(d.outcome) << "," << static_cast<int>(d.rms_rejected) << ","
                 << std::setprecision(2) << d.pixel.x() << "," << d.pixel.y() << ","
                 << std::setprecision(3) << d.depth << "," << d.rms << "," << d.gamma << ","
-                << d.dof << "," << static_cast<int>(d.promoted) << "\n";
+                << d.dof << "," << static_cast<int>(d.promoted) << "," << d.residual.x() << ","
+                << d.residual.y() << "," << d.residual_right.x() << "," << d.residual_right.y()
+                << "\n";
     }
   };
 

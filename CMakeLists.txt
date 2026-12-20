@@ -77,6 +77,7 @@ find_package(yaml-cpp REQUIRED)
 # Library: ekf_vio_core  (Schmidt-MSCKF + StereoTracker)
 # ──────────────────────────────────────────────────────────────────────────────
 add_library(ekf_vio_core
+    src/camera_model.cpp
     src/imu_propagator.cpp
     src/msckf_math.cpp
     src/schmidt_msckf.cpp
@@ -170,6 +171,7 @@ if(BUILD_TESTING)
   endfunction()
 
   ekf_vio_add_gtest(stereo_tracker_test)
+  ekf_vio_add_gtest(camera_model_test)
   ekf_vio_add_gtest(euroc_reader_test)
   ekf_vio_add_gtest(config_test)
   target_compile_definitions(config_test PRIVATE

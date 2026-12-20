@@ -122,6 +122,8 @@ class StereoTracker {
   //   4. Accept the best candidate only if its NCC score ≥ 0.85.
   //   5. Apply parabolic sub-pixel refinement on the NCC response curve around
   //      the peak, achieving sub-pixel disparity accuracy.
+  //   6. Refine the match in two dimensions with Lucas-Kanade (one pyramid level), which
+  //      measures v_r and removes the bias of the parabola.
   //
   // Compared to stereoMatch() (LK optical flow):
   //   + Illumination-invariant: handles left/right exposure mismatch robustly

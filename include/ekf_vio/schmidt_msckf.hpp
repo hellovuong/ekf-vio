@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "ekf_vio/camera_model.hpp"
 #include "ekf_vio/imu_propagator.hpp"
 #include "ekf_vio/msckf_math.hpp"
 #include "ekf_vio/types.hpp"
@@ -54,7 +55,7 @@ class SchmidtMsckf {
  public:
   struct Params {
     ImuPropagator::NoiseParams imu;
-    double sigma_pixel = 1.5;  // px, per component of [u_l, v_l, u_r]
+    double sigma_pixel = 1.5;  // px, per component of [u_l, v_l, u_r, v_r]
     int max_keyframes = 5;     // keyframes in the window, besides the newest frames
     // A frame becomes a keyframe if any of these holds against the last keyframe
     double keyframe_min_overlap = 0.7;    // share of its features still tracked is below this
@@ -75,7 +76,9 @@ class SchmidtMsckf {
   // Throws std::invalid_argument if min_track_length < 2, max_keyframes < 1,
   // max_landmarks < 0, sigma_pixel <= 0, gate_rms_px < 0, keyframe_min_overlap outside [0, 1],
   // keyframe_min_parallax <= 0 or keyframe_max_interval <= 0.
-  SchmidtMsckf(StereoCamera cam, const Params& params);
+  SchmidtMsckf(StereoRig rig, const Params& params);
+  // Rectified pinhole pair (see StereoRig::rectified)
+  SchmidtMsckf(const StereoCamera& cam, const Params& params);
 
   // Set the initial IMU state and its 18×18 covariance; clears the window.
   void initialize(const ImuState& x0, const ImuMat& P0);
@@ -155,6 +158,7 @@ class SchmidtMsckf {
     int dof = 0;
     Eigen::Vector2d pixel = Eigen::Vector2d::Zero();     // last observation (left image)
     Eigen::Vector2d residual = Eigen::Vector2d::Zero();  // its reprojection error, z − h [px]
+    Eigen::Vector2d residual_right = Eigen::Vector2d::Zero();  // the same in the right image
     Eigen::Vector3d p_w = Eigen::Vector3d::Zero();       // triangulated point, if any
     double depth = 0.0;     // depth of p_w in the newest observing camera [m], if triangulated
     double rms = 0.0;       // RMS of the nullspace residual [px], 0 if not reached
@@ -170,7 +174,7 @@ class SchmidtMsckf {
   struct LandmarkDiagnostic {
     int feature_id = 0;
     LandmarkOutcome outcome = LandmarkOutcome::kBehindCamera;
-    double gamma = 0.0;                                  // normalised innovation² (3 dof)
+    double gamma = 0.0;                                  // normalised innovation² (4 or 2 dof)
     Eigen::Vector2d pixel = Eigen::Vector2d::Zero();     // observation (left image)
     Eigen::Vector2d residual = Eigen::Vector2d::Zero();  // z − h before the update [px]
   };
@@ -192,7 +196,8 @@ class SchmidtMsckf {
   };
   struct TrackObs {
     int clone_id = 0;
-    Eigen::Vector3d z;    // [u_l, v_l, u_r]
+    Eigen::Vector4d z;    // [u_l, v_l, u_r, v_r]
+    bool stereo = true;   // false: left only, z.tail<2>() unused
     Eigen::Vector3d p_c;  // stereo-triangulated point (triangulation seed)
   };
   using Track = std::vector<TrackObs>;
@@ -215,12 +220,12 @@ class SchmidtMsckf {
     Eigen::MatrixXd H_c;
     Eigen::VectorXd r;
   };
-  // 3-row residual of a landmark seen from the newest clone
+  // Residual of a landmark seen from the newest clone (4 rows, or 2 if left only)
   struct LandmarkResidual {
     int landmark = 0;
-    Eigen::Matrix<double, 3, 6> H_pose;  // on the newest clone
-    Eigen::Matrix3d H_f;                 // on the landmark
-    Eigen::Vector3d r;
+    Eigen::MatrixXd H_pose;  // on the newest clone (rows × 6)
+    Eigen::MatrixXd H_f;     // on the landmark (rows × 3)
+    Eigen::VectorXd r;
   };
 
   [[nodiscard]] Eigen::Index dim() const { return P_.rows(); }
@@ -248,9 +253,9 @@ class SchmidtMsckf {
   // diag receives the outcome.
   bool trackResidual(const Track& track, int min_observations, bool promote, TrackResidual& res,
                      TrackDiagnostic& diag);
-  // 3-row residual of landmark j seen from the newest clone; false if rejected.
+  // Residual of landmark j seen from the newest clone; false if rejected.
   // diag receives the outcome.
-  bool landmarkResidual(int j, const Eigen::Vector3d& z, LandmarkResidual& res,
+  bool landmarkResidual(int j, const Eigen::Vector4d& z, bool stereo, LandmarkResidual& res,
                         LandmarkDiagnostic& diag);
   void applyUpdate(const std::vector<TrackResidual>& tracks,
                    const std::vector<LandmarkResidual>& landmarks);
@@ -260,7 +265,7 @@ class SchmidtMsckf {
   void removeBlock(Eigen::Index pos, Eigen::Index size);
   void removeLandmark(int j);
 
-  StereoCamera cam_;
+  StereoRig rig_;
   Params params_;
   ImuPropagator propagator_;
 

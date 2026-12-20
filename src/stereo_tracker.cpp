@@ -341,6 +341,32 @@ void StereoTracker::stereoMatchUsingSAD(const cv::Mat& left, const cv::Mat& righ
     right_pts[i] = cv::Point2f(refined_x, ly);
     status[i] = 1;
   }
+
+  // 4. Two-dimensional Lucas-Kanade refinement from the ZNCC match, on the full-resolution
+  //    images.  It measures v_r, which the row search cannot (a real pair is not exactly
+  //    row-aligned: TUM-VI has a 0.25 px offset), and removes the bias of the parabola through
+  //    three ZNCC samples.  A refinement that fails or moves more than one pixel keeps the
+  //    ZNCC match.
+  std::vector<cv::Point2f> l_in;
+  std::vector<cv::Point2f> r_in;
+  std::vector<std::size_t> which;
+  for (std::size_t i = 0; i < left_pts.size(); ++i) {
+    if (!status[i]) continue;
+    l_in.push_back(left_pts[i]);
+    r_in.push_back(right_pts[i]);
+    which.push_back(i);
+  }
+  if (l_in.empty()) return;
+  std::vector<cv::Point2f> r_out = r_in;
+  std::vector<uchar> ok;
+  std::vector<float> err;
+  const cv::TermCriteria criteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 20, 0.001);
+  cv::calcOpticalFlowPyrLK(left, right, l_in, r_out, ok, err, cv::Size(win_size, win_size), 0,
+                           criteria, cv::OPTFLOW_USE_INITIAL_FLOW);
+  for (std::size_t k = 0; k < which.size(); ++k) {
+    const cv::Point2f d = r_out[k] - r_in[k];
+    if (ok[k] && std::abs(d.x) < 1.0f && std::abs(d.y) < 1.0f) right_pts[which[k]] = r_out[k];
+  }
 }
 
 // ---------------------------------------------------------------------------

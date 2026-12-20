@@ -49,6 +49,7 @@ struct Feature {
   double u_l, v_l;      // left  pixel
   double u_r, v_r;      // right pixel
   Eigen::Vector3d p_c;  // 3-D point in left-camera frame (after triangulation)
+  bool stereo = true;   // false: seen by the left camera only, u_r and v_r unused
 };
 
 // Camera intrinsics & stereo extrinsics
