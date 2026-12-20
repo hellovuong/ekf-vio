@@ -55,16 +55,22 @@ evaluation tools for the [EuRoC MAV dataset](https://projects.asl.ethz.ch/datase
 ## Architecture
 
 ```
-IMU      ──► [IMU PREDICT]  @ ~200 Hz
-                   │
-stereo   ──► [StereoRectifier] ──► [StereoTracker] ──► tracked + triangulated features
-images             │                                         │
-                   ▼                                         ▼
-             [MSCKF UPDATE] ◄────────────────────────────────┘
-             (keyframe window + Schmidt landmarks)
-                   │
-                   ▼
-             pose → euroc_traj.csv, Rerun
+IMU ─────┐
+         ▼
+     [Sequencer] ── orders IMU and frames by exposure time (image stamp + t̂_d)
+         │
+         ├──► [IMU PREDICT] @ ~200 Hz   (biases, gyro scale, IMU intrinsics)
+         │
+stereo ──┴──► [StereoRectifier]* ──► [StereoTracker] ──► tracked features
+images        (*rectified input only)     │  fisheye: guided left-to-right
+                                          │  matching on the epipolar curve
+                                          ▼  of the estimated rig
+                [MSCKF UPDATE] ◄──────────┘
+                (keyframe window, Schmidt landmarks,
+                 optional online calibration)
+                      │
+                      ▼
+                pose → euroc_traj.csv, calibration.yaml, Rerun
 ```
 
 ---
@@ -122,12 +128,26 @@ the update takes 0.47 ms per frame with the keyframe window and took 0.76 ms bef
 The former EKF update cost 0.26 ms on a faster desktop (total 1.96 ms there); the stage
 shares above are the comparable figure.
 
+### TUM-VI — sensor model
+
+Rectified 512 px input, `config/tumvi_room.yaml`, one run per sequence, ATE in metres. "Before"
+is the filter before the sensor-model work (3-row stereo, no track RMS gate, no IMU intrinsics).
+
+| | room1 | room2 | room3 | room4 | room5 | room6 | magistrale 2 |
+|---|---|---|---|---|---|---|---|
+| Before | 0.152 | 0.118 | 0.061 | 0.070 | 0.136 | 0.077 | 12.06 |
+| Now, rectified | 0.079 | 0.070 | 0.075 | 0.037 | 0.082 | 0.056 | 1.17 |
+| Now, raw fisheye (`tumvi_room_raw.yaml`) | 0.059 | 0.071 | 0.080 | 0.031 | 0.114 | 0.040 | 1.42 |
+
+On magistrale 2 (rectified) the yaw error at the end went from 36.7° to 0.4°. Room 3 got 23 % worse
+and the vertical drift on magistrale 2 is still −2.2 m. Single runs on magistrale 2 vary by more
+than 1 m between nearly identical settings. Details and the analysis are in the [Mathematical Reference](docs/ekf_vio_math.md), sections 13–16.
+
 ---
 
 ## State Vector
 
-The filter maintains a **19-dimensional nominal state** and a
-**18-dimensional error state** (used for the covariance matrix):
+The IMU part is a **19-dimensional nominal state** with an **18-dimensional error state**:
 
 | Variable | Symbol | Dim | Description |
 |---|---|---|---|
@@ -141,6 +161,24 @@ The filter maintains a **19-dimensional nominal state** and a
 The **error state** δx ∈ ℝ¹⁸ uses a rotation-vector for orientation error
 (SO(3) parameterisation via Sophus), shrinking the quaternion's 4 DOF down to 3.
 
+Optional states, each set in the `calibration:` block of the config as `fixed` (default),
+`consider` (its uncertainty is accounted for, its value not changed) or `estimate`:
+
+| Variable | Symbol | Dim | Config key |
+|---|---|---|---|
+| Gyro misalignment, accel scale and misalignment | `m_g`, `d_a` | 6 + 6 | `imu_intrinsics` |
+| Left camera ← IMU | `θ_CI`, `p_CI` | 3 + 3 | `imu_extrinsics` |
+| Right camera ← left camera | `θ_S`, `p_S` | 3 + 3 | `stereo_extrinsics` |
+| Camera-IMU time offset | `t_d` | 1 | `time_offset` |
+| fx, fy, cx, cy of each camera | `ξ₀`, `ξ₁` | 4 + 4 | `intrinsics` |
+| k1..k4 of each camera (fisheye) | `ξ₀`, `ξ₁` | 4 + 4 | `distortion` |
+
+The covariance holds `[IMU 18 | IMU intrinsics 12 | camera calibration 29 | clones 6N | landmarks 3M]`,
+where the IMU-intrinsics block is left out when it is `fixed`, and the camera-calibration block when all
+five of its blocks are `fixed`. `config/tumvi_room.yaml` estimates the IMU
+intrinsics and keeps the camera blocks fixed, because on TUM-VI the camera calibration was not
+repeatable between sequences ([math](docs/ekf_vio_math.md), sections 13 and 16).
+
 ---
 
 ## Mathematics
@@ -150,9 +188,12 @@ The **error state** δx ∈ ℝ¹⁸ uses a rotation-vector for orientation erro
 The IMU drives the filter at ~200 Hz.  Corrected inputs:
 
 ```
-ω_c = (1 + s_g) ∘ (ω_meas − b_g)   (angular velocity)
-a_c = a_meas − b_a                 (specific force)
+ω_c = (I + D_g)(ω_meas − b_g),   D_g = diag(s_g) + offdiag(m_g)   (angular velocity)
+a_c = (I + D_a)(a_meas − b_a),   D_a lower triangular (d_a)       (specific force)
 ```
+
+With the IMU intrinsics `fixed` (zero), this is `ω_c = (1 + s_g) ∘ (ω_meas − b_g)` and `a_c = a_meas − b_a`.
+Gravity is `imu.gravity` (default 9.81 m/s², TUM-VI 9.8077).
 
 Continuous-time kinematics (nominal state):
 
@@ -162,6 +203,7 @@ v̇ = R_wb · a_c + g        (specific force rotated to world + gravity)
 Ṙ = R_wb · [ω_c]×         (rotation ODE on SO(3))
 ḃ_g = 0,  ḃ_a = 0         (random-walk biases, driven by noise only)
 ṡ_g = 0                   (random-walk gyro scale, driven by noise only)
+ṁ_g = 0,  ḋ_a = 0         (constant IMU intrinsics)
 ```
 
 **4th-order Runge-Kutta** integrates the nominal state (p, v, R), the
@@ -171,6 +213,9 @@ simultaneously as a single coupled ODE system.  After one IMU interval dt:
 ```
 P_new = Φ · P_old · Φᵀ + Q_d
 ```
+
+The IMU intrinsics enter through `Γ = ∂x/∂(m_g, d_a)`, integrated with Φ in the same RK4 stages,
+so `[δx; δk]` propagates with `[[Φ, Γ], [0, I]]`.
 
 Rotation is integrated exactly on SO(3) via the matrix exponential — no
 small-angle approximation.  This gives O(dt⁵) local truncation error on
@@ -193,14 +238,17 @@ when a keyframe that has seen it is about to be marginalised. Frames that do not
 
 1. **Triangulate** the feature from all in-window observations (inverse-depth Gauss-Newton
    anchored at the first observation).
-2. **Linearise** each observation `z = [u_l, v_l, u_r]` (rectified stereo, `v_r ≡ v_l`):
+2. **Linearise** each observation `z = [u_l, v_l, u_r, v_r]` (4 rows; 2 for a feature seen by the
+   left camera only), with `π₀`, `π₁` the camera models (pinhole or equidistant fisheye):
    ```
-   u_l = fx · X/Z + cx,   v_l = fy · Y/Z + cy,   u_r = fx · (X − b)/Z + cx
-   r ≈ H_x δx + H_f δp_f + n
+   p_C0 = R_CI Rᵀ(p_f − p) + p_CI,   p_C1 = R_S p_C0 + p_S
+   [u_l, v_l] = π₀(p_C0),   [u_r, v_r] = π₁(p_C1)
+   r ≈ H_x δx + H_f δp_f + H_c δc + n          (H_c: calibration columns, if estimated)
    ```
 3. **Nullspace projection**: multiply by the left nullspace of `H_f` (Householder QR) so the
    feature error drops out: `r_o = H_o δx + n_o`.
-4. **χ² gate** (95 %) on `r_oᵀ (H_o P H_oᵀ + σ²I)⁻¹ r_o`.
+4. **χ² gate** (95 %) on `r_oᵀ (H_o P H_oᵀ + σ²I)⁻¹ r_o`, then an optional **RMS gate**
+   (`gate_rms_px`) that rejects a track whose residual RMS `‖r_o‖/√dof` is above a pixel threshold.
 5. Stack all accepted tracks, **QR-compress** to at most `dim(x)` rows, then a standard
    Kalman update over the clone columns (`P ← P − K·HP`); orientation is corrected on the right, `R ← R · Exp(δθ)`.
 6. **Marginalise** the keyframe that shares the fewest features with the current view when there are
@@ -213,7 +261,7 @@ marginalising it (unit-tested), but its cost does not grow with the number of fe
 landmarks, longest first. The QR of `H_f` splits its rows into 3
 that define the landmark (`P_fx = −R_f⁻¹H₁P`, `P_ff = R_f⁻¹(H₁PH₁ᵀ + σ²I)R_f⁻ᵀ`) and the
 nullspace rows used as a normal update, so no measurement is used twice. Later
-observations give a 3-row residual against the newest clone. Landmarks are *consider*
+observations give a 4-row residual against the newest clone. Landmarks are *consider*
 states: their Kalman gain is forced to 0, so their mean never moves, and the covariance
 uses the Joseph form for that gain (`P_AA −= K_A S K_Aᵀ`, `P_AL −= K_A (HP)_L`,
 `P_LL` unchanged). The filter stays consistent while the landmark block costs nothing to
@@ -226,9 +274,15 @@ update. A landmark is marginalised when the tracker loses it or its residual fai
 The `StereoTracker` uses:
 1. **FAST** corner detection for new features (masked around existing tracks)
 2. **Lucas-Kanade** optical flow for temporal tracking (left_prev → left_curr)
-3. **LK flow** for stereo matching (left_curr → right_curr, constrained to same row)
-4. **Fundamental matrix RANSAC** for outlier rejection
-5. **Stereo triangulation** (rectified formula) for 3-D initialisation
+3. **Stereo matching** left_curr → right_curr:
+   - rectified input: ZNCC search along the same row with parabolic sub-pixel peak, then a 2-D
+     Lucas-Kanade refinement that also gives `v_r` (`use_lk_stereo: true` switches to LK flow);
+   - raw fisheye input: the **guided matcher** searches along the epipolar curve
+     `c(λ) = π₁(R_S b + λ p_S)` of the filter's current left-right transform, refines with 2-D LK,
+     and gates the distance from the curve by `max(1 px, 3σ)` from the filter's covariance of that
+     transform. Features without a right match are kept as left-only observations.
+4. **Essential-matrix RANSAC** for outlier rejection (on normalised rays for the fisheye)
+5. **Triangulation** for 3-D initialisation (rectified formula, or the matcher's range on the ray)
 
 ---
 
@@ -239,8 +293,11 @@ ekf-vio/
 ├── include/ekf_vio/
 │   ├── types.hpp              # ImuState, ImuData, Feature, StereoCamera structs
 │   ├── math_utils.hpp         # skew(), expSO3(), logSO3(), boxplus() via Sophus
-│   ├── imu_propagator.hpp     # RK4 IMU propagation (state, Φ, Q_d)
-│   ├── msckf_math.hpp         # Stereo projection, triangulation, nullspace projection
+│   ├── imu_propagator.hpp     # RK4 IMU propagation (state, Φ, Γ, Q_d), IMU intrinsics
+│   ├── camera_model.hpp       # Pinhole and equidistant fisheye models, StereoRig
+│   ├── msckf_math.hpp         # Rig projection and Jacobians, triangulation, nullspace projection
+│   ├── sequencer.hpp          # Orders IMU samples and frames by exposure time (time offset)
+│   ├── guided_matcher.hpp     # Left-to-right matching along the epipolar curve
 │   ├── schmidt_msckf.hpp      # SchmidtMsckf estimator (clones, Schmidt landmarks, update)
 │   ├── stereo_tracker.hpp     # LK tracking, triangulation, RANSAC
 │   ├── stereo_rectifier.hpp   # Stereo rectification from calibration config
@@ -249,6 +306,8 @@ ekf-vio/
 │   └── logging.hpp            # Thin spdlog wrapper
 ├── src/
 │   ├── imu_propagator.cpp
+│   ├── camera_model.cpp
+│   ├── guided_matcher.cpp
 │   ├── msckf_math.cpp
 │   ├── schmidt_msckf.cpp
 │   ├── stereo_tracker.cpp     # LK tracking, triangulation, RANSAC
@@ -259,13 +318,19 @@ ekf-vio/
 ├── test/
 │   ├── imu_propagator_test.cpp
 │   ├── schmidt_msckf_test.cpp # Jacobians, triangulation, MSCKF≡SLAM, Schmidt update, delayed init, NEES
+│   ├── calibration_test.cpp   # Online calibration and IMU intrinsics in the simulator
+│   ├── camera_model_test.cpp  # Projection, Jacobians, round trips
+│   ├── guided_matcher_test.cpp
+│   ├── sequencer_test.cpp
+│   ├── config_test.cpp
 │   ├── sim/                   # Synthetic stereo-VIO simulator + sim_nees tool
 │   ├── stereo_tracker_test.cpp
 │   └── regression/
 │       └── baselines.json     # RPE regression thresholds per sequence
 ├── config/
 │   ├── euroc.yaml             # Parameters for EuRoC dataset
-│   └── tumvi_room.yaml        # Parameters for converted TUM-VI room sequences
+│   ├── tumvi_room.yaml        # TUM-VI rooms, rectified pinhole pair
+│   └── tumvi_room_raw.yaml    # TUM-VI rooms, raw fisheye pair
 ├── conan/profiles/           # Conan profiles: macos (Apple clang), linux (GCC)
 ├── scripts/
 │   ├── evaluate_euroc.py      # ATE/RPE evaluation + trajectory plots
@@ -412,6 +477,20 @@ times, hence `--max-dt 0.06`.
 
 `bash scripts/download_testdata.sh tumvi_room1` downloads a room (1.7 GB) and converts it.
 
+**Raw fisheye input.** `--raw` keeps the original fisheye images (linked, not rectified) for
+`config/tumvi_room_raw.yaml`, which uses the equidistant camera model:
+
+```bash
+python3 scripts/prepare_tumvi.py --raw --src /path/to/dataset-room1_512_16 \
+  --dst ~/.cache/ekf-vio-data/tumvi_room1_raw
+./build/Release/euroc_runner ~/.cache/ekf-vio-data/tumvi_room1_raw config/tumvi_room_raw.yaml
+```
+
+**Outputs.** When any calibration or IMU-intrinsics state is not `fixed`, the runner writes the final
+estimates to `calibration.yaml`. `--log-dir <dir>` writes `state.csv` (filter state and IMU
+covariance per frame), `tracks.csv` (one line per processed track) and `calibration.yaml` into
+`<dir>`.
+
 The error depends on the start frame, so compare the mean and spread over several
 starts before judging a filter change. This is what CI gates:
 
@@ -516,7 +595,8 @@ ctest --preset conan-release --output-on-failure
 |---|---|---|
 | `sigma_gyro` | Trust IMU gyro | 1.7e-4 rad/s/√Hz |
 | `sigma_accel` | Trust IMU accel | 2e-3 m/s²/√Hz |
-| `sigma_pixel` | Trust visual measurements | 1.5 px |
+| `sigma_pixel` | Trust visual measurements, per row of `[u_l, v_l, u_r, v_r]` | 1.5 px (TUM-VI 1.0) |
+| `gate_rms_px` | Reject tracks whose residual RMS is above this; independent of `sigma_pixel` | 0 = off (TUM-VI 0.8) |
 | `max_features` | More = more robust, slower | 200–400 |
 | `max_keyframes` | Keyframes in the window, besides the 2 newest frames | 5 |
 | `keyframe_min_overlap` | New keyframe when fewer of the last one's features are tracked | 0.7 |
@@ -525,6 +605,13 @@ ctest --preset conan-release --output-on-failure
 | `min_track_length` | Observations before a track is used | 3 |
 | `max_landmarks` | Schmidt landmarks kept (0 = window only) | 20 |
 | Initial `P` | Match the accuracy of the initial state (GT init → small) | see `initial_covariance` |
+| `imu.gravity` | Local gravity | 9.81 (TUM-VI 9.8077) |
+| `calibration.*` | `fixed` / `consider` / `estimate` per block, and the prior σ of each | all `fixed`; see the [math](docs/ekf_vio_math.md) §11 |
+| `tracker.min_zncc` | Fisheye: lowest ZNCC of an accepted left-right match | 0.8 |
+| `tracker.max_detect_theta` | Fisheye: detect corners within this angle of the axis | 1.45 rad (raw TUM-VI 1.2) |
+
+Estimate a calibration block only where you can check the result against ground truth: the states have
+no process noise, so on real data they become more certain than they are.
 
 Use **Allan variance** plots from `imu_utils` or `kalibr` to get your actual
 IMU noise densities.  All parameters are in `config/euroc.yaml`.
@@ -592,7 +679,14 @@ checkbox to pin new RPE values after an intentional improvement.
 - **Non-white visual noise** — NIS per dof is about 0.13 on EuRoC while smaller σ diverges, so tracking errors are heavy-tailed and correlated in time. A robust (e.g. Huber) update or better outlier rejection is the likely fix.
 - **Short-lived landmarks** — the tracker cannot re-identify a feature once it is lost, so Schmidt landmarks rarely live longer than 2 s and do not reduce long-term drift. Descriptor-based re-identification would let them anchor revisited areas.
 - **Initialisation** — Currently sets identity attitude or uses ground truth.  Add a proper static initialiser that averages the first N IMU readings to estimate gravity direction.
-- **Camera-IMU calibration** — Use `kalibr` to get accurate `T_cam_imu` and time-offset.
+- **Online calibration is overconfident** — camera-IMU extrinsics, time offset, intrinsics and IMU intrinsics
+  can be estimated online, but on TUM-VI the camera-IMU and IMU-intrinsics estimates differ between
+  sequences by many times their σ. Start from an offline calibration (e.g. `kalibr`) and keep the camera
+  blocks `fixed` or `consider` unless a run can be checked.
+- **Correlated stereo errors** — the right point is matched from the left one, so their vertical
+  errors are correlated (ρ ≈ 0.7), which the 4-row measurement treats as independent.
+- **Raw fisheye edges** — tracks far from the optical axis seem to carry a systematic error; the
+  outlier gate is kept strict there for now.
 - **Rolling shutter** — If your camera has a rolling shutter, add per-row time correction.
 
 ---

@@ -8,13 +8,16 @@ The filter fuses two sensors running at different rates:
 
 | Sensor | Rate | Role |
 |--------|------|------|
-| IMU (gyro + accel) | ~200 Hz | **Predict** — propagates pose, velocity; biases and gyro scale keep their value |
-| Stereo camera | ~20–30 Hz | **Update** — corrects state via reprojection residuals |
+| IMU (gyro + accel) | ~200 Hz | **Predict** — propagates pose, velocity; biases, gyro scale and IMU intrinsics keep their value |
+| Stereo camera | ~20–30 Hz | **Update** — corrects state via reprojection residuals of both cameras |
 
 The architecture is a **tightly-coupled Error-State EKF** (ES-EKF):
 - The *nominal state* is propagated with full nonlinear kinematics (RK4).
 - The *error state* (small perturbation δx) is kept Gaussian and propagated linearly.
-- The EKF covariance P lives entirely in error-state space (18×18 for the IMU state).
+- The EKF covariance P lives entirely in error-state space: 18 dimensions for the IMU state, plus
+  optional IMU intrinsics (12), camera calibration (29), the clones and the landmarks (section 1).
+- Both cameras go through one interface (`CameraModel`: rectified pinhole or raw equidistant
+  fisheye) and one rig (`StereoRig`: left camera ← IMU, right ← left), see section 8.
 
 ---
 
@@ -30,8 +33,20 @@ The architecture is a **tightly-coupled Error-State EKF** (ES-EKF):
 | `b_g` | 3 | Gyroscope bias | Body |
 | `b_a` | 3 | Accelerometer bias | Body |
 | `s_g` | 3 | Gyroscope scale correction, per axis | Body |
+| `m_g` | 6 | Gyroscope misalignment, off-diagonal of `D_g` (section 2) | Body |
+| `d_a` | 6 | Accelerometer scale and misalignment, lower triangle of `D_a` | Body |
 
-The full pose is stored as `Sophus::SE3d T_wb` (world←body).
+The full pose is stored as `Sophus::SE3d T_wb` (world←body). `m_g` and `d_a` are constant
+(`calibration.imu_intrinsics`, default `fixed` at zero).
+
+**Calibration states** (section 13), all constant and each block `fixed`, `consider` or `estimate`:
+
+| Symbol | Size | Description |
+|--------|------|-------------|
+| `R_CI, p_CI` (`T_C0_I`) | 3 + 3 | Left camera ← IMU |
+| `R_S, p_S` (`T_C1_C0`) | 3 + 3 | Right camera ← left camera |
+| `t_d` | 1 | Time offset: an image stamped `t` was exposed at IMU time `t + t_d` |
+| `ξ₀, ξ₁` | 8 + 8 | Intrinsics `[fx, fy, cx, cy, k1, k2, k3, k4]` of each camera |
 
 ### Error state (what the filter linearises over)
 
@@ -50,30 +65,48 @@ where `Exp(·) : ℝ³ → SO(3)` is the matrix exponential on SO(3) (`Sophus::S
 
 ### Covariance
 
+The estimator's covariance stacks, in this order,
+
 ```
-P ∈ ℝ¹⁸ˣ¹⁸   (symmetric positive-definite)
+[ δx (18) | δm_g, δd_a (12) | δθ_CI, δp_CI, δθ_S, δp_S, δt_d, δξ₀, δξ₁ (29) | clones (6N) | landmarks (3M) ]
 ```
 
-Indexed in the same order as δx above.
+The intrinsics block is present only when `imu_intrinsics` is not `fixed`, and the calibration
+block (all 29 states) only when at least one camera block is not `fixed`. A `fixed` block inside a
+present calibration block keeps a zero prior variance, so it receives no correction. Calibration
+rotations are perturbed on the right like the body rotation (`R_CI = R̂_CI Exp(δθ_CI)`,
+`R_S = R̂_S Exp(δθ_S)`), translations, `t_d` and `ξ` additively.
 
 ---
 
 ## 2. IMU Measurement Model
 
-Raw IMU readings contain sensor noise and slowly-varying biases. The gyroscope also has
-a small scale error per axis:
-
-```
-ω_meas = ω_true / (1 + s_g) + b_g + n_g   (gyroscope, per axis)
-a_meas = a_true + b_a + n_a               (accelerometer)
-```
-
+Raw IMU readings contain sensor noise, slowly-varying biases, and scale and axis errors.
 **Corrected inputs** used for integration:
 
 ```
-ω_c = (1 + s_g) ∘ (ω_meas − b_g)     (corrected angular velocity)
-a_c = a_meas − b_a                   (corrected specific force)
+ω_c = (I + D_g)(ω_meas − b_g),    D_g = diag(s_g) + offdiag(m_g)     (angular velocity)
+a_c = (I + D_a)(a_meas − b_a),    D_a lower triangular (d_a)         (specific force)
+
+D_g = [ s_x  m₁₂  m₁₃ ]        D_a = [ d₁₁   0    0  ]
+      [ m₂₁  s_y  m₂₃ ]              [ d₂₁  d₂₂   0  ]
+      [ m₃₁  m₃₂  s_z ]              [ d₃₁  d₃₂  d₃₃ ]
 ```
+
+`m_g = (m₁₂, m₁₃, m₂₁, m₂₃, m₃₁, m₃₂)` and `d_a = (d₁₁, d₂₁, d₂₂, d₃₁, d₃₂, d₃₃)`. With all of them
+zero this is the earlier model, `ω_c = (1 + s_g) ∘ (ω_meas − b_g)` and `a_c = a_meas − b_a`.
+
+**Why D_a is lower triangular.** Any invertible matrix factors as `M = Q L`, with `Q` a rotation
+and `L` lower triangular (QL decomposition). For a general accelerometer matrix `I + D = Q (I + L)`,
+the rotation `Q` only says that the accelerometer axes are turned against the body frame, and the
+body frame is a convention: its rotation against the camera is `R_CI` and its attitude is in the
+pose. So the body frame is defined by the accelerometer: its x axis along accelerometer x, its
+y axis in the accelerometer x-y plane. That leaves the 6 entries of `L`. The gyroscope then has no
+such freedom left, so `D_g` is a full matrix: `s_g` on the diagonal and 6 misalignments that
+include the gyro's rotation against the accelerometer.
+
+**IMU intrinsics.** `m_g` and `d_a` are constant, with priors `sigma_gyro_misalign` (3×10⁻³) and
+`sigma_accel_scale` / `sigma_accel_misalign` (5×10⁻³ / 3×10⁻³). Section 14 has their effect on TUM-VI.
 
 **Gyro scale.** An unmodelled scale error `s` gives a yaw error of `s` times the net rotation:
 0.14 % is 0.5° per turn. Random-walk noise cannot describe that, since it grows with √t. `s_g`
@@ -106,7 +139,9 @@ v̇ = R_wb · a_c + g          (specific force rotated to world + gravity)
 ḃ_a = 0
 ```
 
-where `g = [0, 0, −9.81]ᵀ` m/s² (world frame, z-up convention).
+where `g = [0, 0, −g]ᵀ` (world frame, z-up convention) with `g = 9.81` m/s² by default and
+`imu.gravity` in the config (TUM-VI, Munich: 9.8077). An error in `g` is a constant vertical
+acceleration error (0.0023 m/s² between these two values), which the accelerometer z bias absorbs.
 
 `[ω]×` denotes the 3×3 skew-symmetric matrix of ω:
 
@@ -155,7 +190,7 @@ mutually dependent:
 Q̇_d = F·Q_d + Q_d·Fᵀ + GQ_cGᵀ   Discrete noise ODE  (depends on current F and Q_d)
 ```
 
-with initial conditions `Φ(0) = I₁₅`,  `Q_d(0) = 0₁₅`.
+with initial conditions `Φ(0) = I₁₈`,  `Q_d(0) = 0₁₈` (and `Γ(0) = 0`, section 5.2).
 
 Integrating them together with the same RK4 weights ensures that all three
 quantities are consistent at the same intermediate rotation — a critical
@@ -220,8 +255,8 @@ Two IMU readings bracket the interval: `[imu_prev, imu_curr]`.
 Linear interpolation gives the midpoint:
 
 ```
-ω_start = (1 + s_g) ∘ (ω_prev − b_g),    a_start = a_prev − b_a
-ω_end   = (1 + s_g) ∘ (ω_curr − b_g),    a_end   = a_curr − b_a
+ω_start = (I + D_g)(ω_prev − b_g),    a_start = (I + D_a)(a_prev − b_a)
+ω_end   = (I + D_g)(ω_curr − b_g),    a_end   = (I + D_a)(a_curr − b_a)
 ω_mid   = ½·(ω_start + ω_end)
 a_mid   = ½·(a_start + a_end)
 ```
@@ -296,8 +331,8 @@ where `n = [n_a, n_g, n_bg, n_ba, n_gs]ᵀ` is the stacked noise vector.
 ```
        δp     δv     δθ           δb_g          δb_a    δs_g
 δṗ  [  0      I      0             0             0       0                  ]   row 0:3
-δv̇  [  0      0   −R_wb·[a_c]×    0          −R_wb     0                  ]   row 3:6
-δθ̇  [  0      0   −[ω_c]×   −diag(1+s_g)      0    diag(ω_meas − b_g)   ]   row 6:9
+δv̇  [  0      0   −R_wb·[a_c]×    0       −R_wb(I+D_a)  0                  ]   row 3:6
+δθ̇  [  0      0   −[ω_c]×      −(I+D_g)        0    diag(ω_meas − b_g)   ]   row 6:9
 δḃ_g[  0      0      0             0             0       0                  ]   row 9:12
 δḃ_a[  0      0      0             0             0       0                  ]   row 12:15
 δṡ_g[  0      0      0             0             0       0                  ]   row 15:18
@@ -309,15 +344,15 @@ Key blocks:
 |-------|-----------|---------|
 | F[0:3, 3:6] | I | Velocity drives position |
 | F[3:6, 6:9] | −R_wb·[a_c]× | Rotation error couples into velocity via skew of specific force |
-| F[3:6, 12:15] | −R_wb | Accel bias error drives velocity error |
+| F[3:6, 12:15] | −R_wb·(I + D_a) | Accel bias error drives velocity error |
 | F[6:9, 6:9] | −[ω_c]× | Gyro reading drives rotation error (attitude dynamics) |
-| F[6:9, 9:12] | −diag(1 + s_g) | Gyro bias error drives rotation error |
+| F[6:9, 9:12] | −(I + D_g) | Gyro bias error drives rotation error |
 | F[6:9, 15:18] | diag(ω_meas − b_g) | Gyro scale error drives rotation error, in proportion to the rate |
 
 **Important:** F is re-evaluated at each RK4 stage using the stage's intermediate rotation R,
 not the current state rotation. This is what makes the full RK4 accurate — F(x) changes as
-R evolves through the interval. The `δb_g` and `δs_g` columns are the exception: the filter takes
-`b_g` and `s_g` in them at their initial values (section 10.7).
+R evolves through the interval. The bias and scale columns are the exception: `D_g`, `D_a` and
+`ω_meas − b_g` in them are taken at one fixed linearisation point for the whole run (section 10.7).
 
 ### 5.1 Effect of the gyro scale state
 
@@ -371,6 +406,38 @@ With 3×10⁻⁵ yaw NEES rises in every room and the final scale leaves the moc
 2.8 to 1.4 × 10⁻³ during the run, about 8 times its σ. It probably absorbs other errors that the
 filter does not model. Yaw and position remain overconfident, and room2 does not improve clearly.
 
+### 5.2 IMU intrinsics columns Γ
+
+The intrinsics `k = [m_g, d_a]` are constant, so they enter as an input to the error ODE:
+
+```
+δẋ = F δx + B δk + G n,     B = ∂(δẋ)/∂k
+
+B[6:9,  m_g] = O(u_g)          (δθ̇ ← gyro misalignment)
+B[3:6,  d_a] = R_wb · L(u_a)   (δv̇ ← accel scale and misalignment)
+```
+
+with `u_g = ω_meas − b_g`, `u_a = a_meas − b_a` and `O(u) = ∂(offdiag(m) u)/∂m`,
+`L(u) = ∂(lower(d) u)/∂d`:
+
+```
+O(u) = [ u_y  u_z   0    0    0    0  ]      L(u) = [ u_x   0    0    0    0    0  ]
+       [  0    0   u_x  u_z   0    0  ]             [  0   u_x  u_y   0    0    0  ]
+       [  0    0    0    0   u_x  u_y ]             [  0    0    0   u_x  u_y  u_z ]
+```
+
+The step transition of `[δx; δk]` is `[[Φ, Γ], [0, I]]`, where `Γ` solves `Γ̇ = F Γ + B`,
+`Γ(0) = 0`, and is integrated with Φ in the same RK4 stages. The estimator then applies
+
+```
+A = [Φ  Γ]                                   (18 × 30)
+P_I,X ← A P_[I;K],X                          (X: K, calibration, clones, landmarks)
+P_II  ← A P_[I;K],[I;K] Aᵀ + Q_d
+```
+
+so only the IMU rows and columns change. A unit test checks Φ and Γ against finite differences of the
+integrated state (largest error 3×10⁻⁶ over 1 s of large rates).
+
 ---
 
 ## 6. Continuous Noise Input Matrix G and GQGᵀ
@@ -386,7 +453,8 @@ G =  [ 0    0    0    0    0  ]   rows 0:3   (position — not directly excited)
      [ 0    0    0    0    I  ]   rows 15:18 (gyro scale ← scale walk)
 ```
 
-The gyro noise strictly enters as `−diag(1 + s_g)`. That factor is below 1 % and is left out.
+The gyro noise strictly enters as `−(I + D_g)` and the accel noise as `−R(I + D_a)`. Those factors
+differ from I by less than 1 % and are left out.
 
 **Continuous process noise covariance Q_c:**
 
@@ -412,47 +480,80 @@ This saves recomputing an 18×18 matrix product at every 200 Hz predict step.
 ## 7. Coordinate Frames and Transforms
 
 ```
-World (w) ←──── T_wb ────── Body/IMU (b) ←──── T_cam_imu ────── Camera (c)
+World (w) ←── T_wb ── Body/IMU (I) ←── T_C0_I ── Left camera (C0) ←── T_C1_C0 ── Right camera (C1)
 ```
 
 | Transform | Direction | Storage |
 |-----------|-----------|---------|
-| `T_wb` | world ← body | `state_.T_wb` (SE3d) |
-| `T_cam_imu` | camera ← IMU/body | `cam_.T_cam_imu` (SE3d, fixed extrinsic) |
+| `T_wb` | world ← body | `ImuState::T_wb` (SE3d) |
+| `T_C0_I = (R_CI, p_CI)` | left camera ← IMU | `StereoRig`, calibration states `θ_CI, p_CI` |
+| `T_C1_C0 = (R_S, p_S)` | right camera ← left camera | `StereoRig`, calibration states `θ_S, p_S` |
 
-**World → Camera:**
-```
-p_c = T_cam_imu · T_wb⁻¹ · p_w
-    = R_ci · R_wbᵀ · (p_w − t_wb) + t_ci
-```
+For raw fisheye input both rig transforms come from the config: `T_C0_I = T_BS0⁻¹` and
+`T_C1_C0 = T_BS1⁻¹ T_BS0`. For the rectified pair the runner builds the rig of the rectified
+cameras: `T_C0_I` from the rectification, `R_S = I` and `p_S = (−b, 0, 0)`. The filter updates
+either when its block is `estimate` (section 13); for the rectified pair that absorbs the
+residual rectification error.
 
-**Camera → World:**
+**World → cameras:**
 ```
-p_w = T_wb · T_cam_imu⁻¹ · p_c
+p_I  = R_wbᵀ (p_w − p_wb)
+p_C0 = R_CI p_I + p_CI
+p_C1 = R_S p_C0 + p_S
 ```
 
 ---
 
-## 8. Stereo Projection Model
+## 8. Camera Models and the Stereo Measurement
 
-For a 3D point `p_c = [x, y, z]ᵀ` in the left camera frame:
-
-```
-Left image:   u_l = fx·x/z + cx,      v_l = fy·y/z + cy
-Right image:  u_r = fx·(x−b)/z + cx,  v_r = v_l      (rectified horizontal stereo)
-```
-
-where `b` is the stereo baseline (metres). The right camera shifts the x-coordinate only —
-`v_r = v_l` because the cameras are rectified to the same horizontal plane.
-
-**Stereo triangulation** (inverse of projection):
+Each camera has a `CameraModel` with intrinsics `ξ = [fx, fy, cx, cy, k1, k2, k3, k4]`.
+For a point `p = [x, y, z]ᵀ` in that camera:
 
 ```
-d = u_l − u_r          (disparity, always > 0 for points in front)
-Z = fx·b / d
-X = (u_l − cx)·Z / fx
-Y = (v_l − cy)·Z / fy
+Pinhole (rectified):  u = fx·x/z + cx,   v = fy·y/z + cy                 (k1..k4 unused)
+
+Equidistant fisheye (Kannala-Brandt, raw TUM-VI):
+  r = √(x² + y²),  θ = atan2(r, z),  d(θ) = θ (1 + k1θ² + k2θ⁴ + k3θ⁶ + k4θ⁸)
+  u = fx·d·x/r + cx,   v = fy·d·y/r + cy
 ```
+
+The fisheye Jacobian, with `ρ² = r² + z²`, `d' = 1 + 3k1θ² + 5k2θ⁴ + 7k3θ⁶ + 9k4θ⁸` and
+`A = d'z/(r²ρ²) − d/r³`:
+
+```
+∂u/∂p = fx [ d/r + x²A,   x y A,       −x d'/ρ² ]
+∂v/∂p = fy [ x y A,       d/r + y²A,   −y d'/ρ² ]
+```
+
+Near the optical axis (`r < 10⁻⁸`) the limit is the pinhole form. Both models are invariant to a
+positive scale of `p`, which the inverse-depth triangulation relies on. The fisheye model refuses
+points beyond `max_theta` or where `d(θ)` stops increasing, so `unproject` has a unique answer.
+
+**Stereo measurement (4 rows).** A stereo observation is `z = [u_l, v_l, u_r, v_r]`,
+
+```
+z_l = π₀(p_C0),     z_r = π₁(p_C1)          (frames of section 7)
+```
+
+each row with noise `σ = sigma_pixel`. A feature without a right match (raw fisheye input, section
+15) is a left-only observation with the 2 rows `z_l`.
+
+The earlier model used 3 rows, `[u_l, v_l, u_r]`, and assumed `v_r = v_l`. That holds only for a
+perfect rectification. The rectified TUM-VI pair has a residual vertical offset of about 0.24 px
+between the cameras (the 4-row filter splits it into mean `v` residuals of +0.12 px left and
+−0.12 px right). With `v_r` as a row and `T_C1_C0` estimated, the offset is absorbed and the mean
+`v_r` residual in the rooms drops from 0.10–0.16 px to 0.003–0.015 px. The cost is in section 10.8: the left and right vertical
+errors are correlated, while the model treats the 4 rows as independent.
+
+**Stereo triangulation** of a rectified pair, used as the initial guess:
+
+```
+d = u_l − u_r,   Z = fx·b/d,   X = (u_l − cx)·Z/fx,   Y = (v_l − cy)·Z/fy
+```
+
+For the fisheye pair the guided matcher (section 15) returns the inverse range `λ` of the curve
+point nearest the match, and the initial point is `b/λ` on the left ray `b` (3 m for a left-only
+feature). In both cases the filter re-triangulates over the whole track (section 10.2).
 
 ---
 
@@ -462,11 +563,12 @@ The estimator state is the IMU error state, N cloned IMU poses and M Schmidt lan
 (section 10.6):
 
 ```
-x = [ x_I (18) | δp_c1, δθ_c1 | … | δp_cN, δθ_cN | δp_f1 … δp_fM ]      dim = 18 + 6N + 3M
+x = [ x_I (18) | k (0/12) | c (0/29) | δp_c1, δθ_c1 | … | δp_cN, δθ_cN | δp_f1 … δp_fM ]
 ```
 
 **Cloning** (once per stereo frame). The clone is a copy of the current pose, so with
-`J = [I₃ 0 0 0 0 0 ; 0 0 I₃ 0 0 0]` (rows δp, δθ of x_I):
+`J = [I₃ 0 0 0 0 0 ; 0 0 I₃ 0 0 0]` (rows δp, δθ of x_I; with an estimated time offset J gets a
+`t_d` column, section 13.2):
 
 ```
 P ← [ P      P Jᵀ_full ]
@@ -476,7 +578,8 @@ P ← [ P      P Jᵀ_full ]
 which encodes perfect correlation between the new clone and the current pose.
 
 **Propagation** only touches the IMU block and its cross terms:
-`P_II ← Φ P_II Φᵀ + Q_d`, `P_IC ← Φ P_IC`; clone rows are unchanged.
+`P_II ← Φ P_II Φᵀ + Q_d`, `P_IC ← Φ P_IC`; clone rows are unchanged (with IMU intrinsics, see
+section 5.2).
 
 **Marginalisation** of a clone deletes its 6 rows and columns. This is exact for a
 Gaussian, for any clone and not only the oldest: the marginal of a joint Gaussian is the
@@ -517,10 +620,11 @@ because it is the reference of the next decision.
 
 ### 9.2 Frames that are not keyframes
 
-Their measurements are used before they leave. A track of `k` stereo observations gives `3k − 3`
-rows after its point is projected out, so one frame alone gives none. An ordinary frame therefore
-waits for the next one, and both leave together. Each live track that both have seen gives a
-3-row residual from these two observations, which are then deleted from the track. So after an
+Their measurements are used before they leave. A track with `m` measurement rows (4 per stereo
+and 2 per left-only observation) gives `m − 3` rows after its point is projected out, so a single
+stereo frame gives one row at most. An ordinary frame therefore waits for the next one, and both
+leave together. Each live track that both have seen gives a residual of up to 8 − 3 = 5 rows from
+these two observations, which are then deleted from the track. So after an
 update the window has at most 5 + 2 + 1 clones; the extra one is a frame that waits.
 
 **Nothing is used twice.** Split the observations of one track into the set A of the pair and the rest B.
@@ -531,8 +635,8 @@ r_A° = N_Aᵀ H_xA δx + N_Aᵀ n_A,     r_B° = N_Bᵀ H_xB δx + N_Bᵀ n_B, 
 ```
 
 Each residual is free of the point error and each measurement is in exactly one of them. The price is
-information: the joint projection has `3(a + b) − 3` rows, the two together `3(a + b) − 6`. The three
-missing rows say that A and B see the same point. This is a loss, not an inconsistency.
+information: the joint projection has `m_A + m_B − 3` rows, the two together `m_A + m_B − 6`. The
+three missing rows say that A and B see the same point. This is a loss, not an inconsistency.
 
 **Why the short-term part is needed.** A keyframe leaves only when a new one comes. While the camera stands
 still, no track ends and no keyframe leaves. Without the pairs the filter then had no update for the
@@ -544,29 +648,44 @@ first 4 s of room3 and drifted 0.8 m on the IMU alone.
 
 ### 10.1 Observation model
 
-Feature `p_f` (world) seen from clone `i` with pose `T_wb,i`; camera point
-`p_c = R_cb R_wbᵀ (p_f − p_wb) + p_cb`. Rectified stereo gives
-`z = [u_l, v_l, u_r]` (section 8). Linearising about the triangulated `p̂_f`:
+Feature `p_f` (world) seen from clone `i` with pose `(R, p)`; with the frames of section 7,
 
 ```
-r_i = z_i − h(x̂, p̂_f) ≈ H_x,i δx + H_f,i δp_f + n_i,     n_i ~ N(0, σ²I₃)
-
-H_pose,i = J_π · [ −R_cw ,  R_cb [p_b]× ]     (3×6, columns δp_ci, δθ_ci)
-H_f,i    = J_π · R_cw                          (3×3)
+p_I = Rᵀ (p_f − p),   p_C0 = R_CI p_I + p_CI,   p_C1 = R_S p_C0 + p_S
+z_i = [π₀(p_C0); π₁(p_C1)]   (4 rows),   or  π₀(p_C0)  (2 rows, left only)
 ```
 
-with `p_b = R_wbᵀ (p_f − p_wb)` and right perturbation `R ← R Exp(δθ)`. Note
-`H_f,i = −(position block of H_pose,i)`, a property the unit tests check.
+Linearising about the triangulated `p̂_f`, with `J₀ = ∂π₀/∂p` at `p_C0` and `J₁ = ∂π₁/∂p` at `p_C1`:
+
+```
+r_i = z_i − h(x̂, p̂_f) ≈ H_x,i δx + H_f,i δp_f + n_i,     n_i ~ N(0, σ²I)
+
+          δp              δθ                  δp_f
+left:   −J₀ R_CI Rᵀ      J₀ R_CI [p_I]×      J₀ R_CI Rᵀ
+right:  −J₁ R_S R_CI Rᵀ  J₁ R_S R_CI [p_I]×  J₁ R_S R_CI Rᵀ
+
+          δθ_CI               δp_CI     δθ_S            δp_S    δξ₀     δξ₁
+left:   −J₀ R_CI [p_I]×      J₀        0               0       J_ξ0    0
+right:  −J₁ R_S R_CI [p_I]×  J₁ R_S    −J₁ R_S [p_C0]×  J₁      0       J_ξ1
+```
+
+Right perturbation throughout (`R ← R Exp(δθ)`, likewise `R_CI` and `R_S`). `H_f,i` is minus the
+position block, which the unit tests check. The clone and feature factors (`Rᵀ` and `p_I` inside
+them) use first estimates (section 10.7); `J₀`, `J₁`, the calibration columns and the residual use
+the current estimates. The time offset has no measurement column; it enters through the clone
+(section 13.2). Every block is checked against finite differences to a relative error below 10⁻⁶.
 
 ### 10.2 Triangulation
 
-Inverse-depth Gauss-Newton anchored at the first in-window observation,
-`p_A = (1/ρ)[α, β, 1]`, seeded with the stereo point. Rejected if the normal matrix is
+Inverse-depth Gauss-Newton anchored at the left camera of the first in-window observation,
+`p_A = (1/ρ)[α, β, 1]`, over all rows of all observations, seeded with the stereo point. Both
+camera models are invariant to a positive scale, so each row is `π(R [α, β, 1] + ρ t)`. Rejected if the normal matrix is
 ill-conditioned, the depth is outside [0.2, 60] m, or the RMS reprojection error exceeds 3 px.
 
 ### 10.3 Nullspace projection
 
-Stack all observations of the track: `r = H_x δx + H_f δp_f + n` (m = 3k rows).
+Stack all observations of the track: `r = H_x δx + H_f δp_f + n` (m = 4 rows per stereo and 2
+per left-only observation).
 Let `A` (m × (m−3)) span the left nullspace of `H_f` (from the Householder QR of
 `H_f`). Then
 
@@ -581,10 +700,19 @@ algebraically the same as a SLAM update with the feature followed by marginalisi
 ### 10.4 Gating, compression and update
 
 - **χ² gate**: `γ = r_oᵀ (H_o P H_oᵀ + σ²I)⁻¹ r_o < χ²₀.₉₅(m−3)` (Wilson–Hilferty quantile).
+- **RMS gate** (`estimator.gate_rms_px`, 0.8 px on TUM-VI, off by default): a track that passed the
+  χ² gate is rejected if `‖r_o‖ / √(m−3)` exceeds the threshold. For a correct track `r_o` is noise
+  only, so its RMS measures the tracking error directly. Unlike γ it does not scale with
+  `sigma_pixel` or with `P`, so the threshold can be set from the measured tracker error while
+  `sigma_pixel` stays loose enough for the χ² gate. In the unit test a 0.8 px gate rejects 93.5 %
+  of tracks with a 2 px outlier and 0.05 % of good tracks. On TUM-VI magistrale 2, the gate together
+  with the fix to the stereo sub-pixel step, `sigma_pixel` 1.0, ten keyframes and no landmarks took
+  the end yaw error from 36.7° to 3.9° (ATE 12.1 m → 3.5 m).
 - **Compression**: if the stacked rows exceed `dim(x)`, thin QR `H = Q₁ T_H` and use
   `(T_H, Q₁ᵀ r)`. Lossless because `Q₁ᵀ n` keeps covariance σ²I.
 - **Update**. The clone measurement has zero IMU columns, so H is built over the clone
-  columns C only (each track over just the clones that observed it):
+  columns C only (each track over just the clones that observed it), plus the 29 calibration
+  columns when they are in the state:
 
 ```
 P Hᵀ = P[:, C] H_Cᵀ,   S = H_C P_CC H_Cᵀ + σ² I,   K = P Hᵀ S⁻¹,   δx = K r
@@ -594,13 +722,20 @@ P ← P − K (P Hᵀ)ᵀ,  then  P ← ½(P + Pᵀ)
   For the optimal gain this equals the Joseph form exactly, with one n×m×n product
   instead of three n³ ones. Corrections go to the IMU state and every clone
   (`R ← R Exp(δθ)`).
+- **Consider states.** Calibration blocks in `consider` mode, and all landmarks, get gain 0
+  (section 10.6). The calibration block sits between active states, so the update uses a mask:
+  with A the active and C the consider indices,
+  `K_A = (P Hᵀ)_A S⁻¹`, `P_AA ← P_AA − K_A (P Hᵀ)_Aᵀ`, `P_AC ← P_AC − K_A (P Hᵀ)_Cᵀ`, `P_CC` unchanged.
+  It equals the contiguous Schmidt update when the active states come first (unit-tested).
+  `fixed` blocks are inactive and have zero variance, so they are neither corrected nor
+  correlated with anything.
 
 ### 10.5 When tracks are used
 
 A track is processed when it is lost, when a keyframe that has seen it is about to be
 marginalised, or when it is promoted to a landmark (section 10.6). It needs at least
-`min_track_length` in-window observations. Pairs of ordinary frames add a 3-row residual for each
-live track that both have seen (section 9.2).
+`min_track_length` in-window observations. Pairs of ordinary frames add a residual of up to 5
+rows for each live track that both have seen (section 9.2).
 
 ### 10.6 Schmidt landmarks
 
@@ -631,9 +766,9 @@ counted twice. The landmark is inserted before the update so the update sees its
 cross-covariance. Unit test: delayed initialisation followed by an optimal update gives the
 same joint posterior as EKF-SLAM with a flat prior, to 1e-10.
 
-**Observations.** A landmark seen in the current frame gives a 3-row residual against the
-newest clone (which equals the current pose): `H = [H_pose on π_N, H_f on f_j]`, gated with
-χ²₀.₉₅(3). A landmark that fails the gate, or that the tracker lost, is marginalised.
+**Observations.** A landmark seen in the current frame gives a 4-row (or 2-row, left only)
+residual against the newest clone (which equals the current pose): `H = [H_pose on π_N, H_f on f_j]`,
+gated with χ²₀.₉₅ of its row count. A landmark that fails the gate, or that the tracker lost, is marginalised.
 
 **Schmidt update.** With `K = [K_A; 0]`, `K_A = (P Hᵀ)_A S⁻¹` and `S = H P Hᵀ + σ²I`, the
 Joseph form `(I − KH) P (I − KH)ᵀ + σ² K Kᵀ` expands, block by block, to
@@ -658,6 +793,7 @@ Stereo-inertial measurements do not depend on global position or on yaw about gr
 ```
 N:   δp = [I₃ | ĝ×p],  δv = [0 | ĝ×v],  δθ = [0 | Rᵀĝ],  δb = 0      (clones the same)
      δp_f = [I₃ | ĝ×p_f]
+     IMU intrinsics, calibration = 0
 ```
 
 The filter gains no information along N if `Φ N_k = N_{k+1}` and `H N = 0`. N depends on
@@ -678,27 +814,36 @@ IJRR 2013). Evaluating every state at its *first* estimate keeps N fixed:
 - **Clones** are linearised at the pose they had when cloned (the predicted pose).
 - **Landmarks** are linearised at the triangulated point used for their initialisation,
   because `P_fx = −R_f⁻¹ H_x1 P` was formed there.
-- **Gyro bias and scale** columns of F use the initial `b_g` and `s_g` for the whole run (below).
+- **Bias, scale and intrinsics** columns of F and B use one fixed linearisation point for the whole
+  run (below).
 
 The residual and `J_π` still use the current estimates. `H N = 0` does not depend on `J_π`,
 which multiplies from the left.
 
-**Gyro bias and scale.** At a constant rate `ω_meas` a bias error and a scale error cannot be told
-apart. They cancel in `δθ̇` along
+**Bias, scale and intrinsics.** At a constant reading a bias error and an error of the sensor
+matrix cannot be told apart. They cancel in the corrected reading along
 
 ```
-N_bs:   δb_g = diag((ω_meas − b_g) / (1 + s_g)) δs_g,   all other blocks 0
+gyro:    (I + D_g) δb_g = δD_g (ω_meas − b_g)      (δD_g from δs_g and δm_g)
+accel:   (I + D_a) δb_a = δD_a (a_meas − b_a)      (δD_a from δd_a)
 ```
 
-This direction depends on `b_g` and `s_g`, so updates move it and the filter can gain false
-information on how the error splits between the two. Φ is the identity on bias and scale, so
-`Φ N_bs = N_bs` needs the *same* linearisation point in every step. The last predicted value is not
-enough: it equals the current estimate, because prediction does not change bias and scale. F
-therefore uses the initial `b_g` and `s_g` in these two columns. The nominal state still uses the
-current estimates. The price is a relative error in the columns of the size of the change in `s_g`,
-and of `b_g` over the rate. When the rate changes, N_bs is observable and there is nothing to protect.
+These directions depend on the biases, `s_g`, `m_g` and `d_a`, so updates move them and the filter can
+gain false information on how an error splits between bias and sensor matrix. Φ and Γ are the
+identity on these states, so `Φ N = N` needs the *same* linearisation point in every step. The last
+predicted value is not enough: it equals the current estimate, because prediction does not change
+them. The filter therefore keeps one `ImuPropagator::LinPoint {b_g, s_g, m_g, b_a, d_a}`, taken at
+initialisation, for every bias, scale and intrinsics column of F and B: `−(I + D_g)` and
+`diag(ω_meas − b_g)`, `O(ω_meas − b_g)` for the gyro, and `−R(I + D_a)` and `R L(a_meas − b_a)` for
+the accelerometer. The nominal state still uses the current estimates. The price is a relative error
+in those columns of the size of the change in the estimates since the start. When the reading
+changes, the directions are observable and there is nothing to protect. A unit test integrates 1 s of a constant
+reading with an update halfway that moves the biases and intrinsics: with the fixed point the
+transition `[[Φ, Γ], [0, I]]` maps the twelve directions onto themselves to 10⁻¹², with the current
+estimates they move by more than 10⁻⁵.
 
-This keeps the math consistent but has no measurable effect. On TUM-VI rooms 1–3 with
+Before the IMU intrinsics existed only the gyro pair `δb_g = diag((ω_meas − b_g)/(1 + s_g)) δs_g`
+was protected, by the initial `b_g` and `s_g`. This keeps the math consistent but has no measurable effect. On TUM-VI rooms 1–3 with
 six start frames each, ATE, yaw NEES and the final scale agree with the version that uses the
 current estimates to the digits in section 5.1. In the simulator (50 × 300 s, 0.14 % on z)
 position / orientation / yaw NEES is 2.93 / 2.93 / 0.90 instead of 2.95 / 2.93 / 0.90, and the NEES
@@ -721,8 +866,11 @@ filter is still overconfident, for other reasons: see §10.8.
 
 ### 10.8 Consistency on real data (TUM-VI)
 
-On TUM-VI rooms 1–3 the errors are larger than the filter's covariance says. Median NEES
-(a consistent filter has about 0.45 for yaw and 2.4 for position), mean over 6 start frames:
+On TUM-VI rooms 1–3 the errors are larger than the filter's covariance says. This section
+describes the filter before the sensor-model work; the accelerometer scale it diagnoses below is
+now estimated (section 14), which lowers the median position NEES of rooms 1–6 to 25, still far
+from consistent. Median NEES (a consistent filter has about 0.45 for yaw and 2.4 for position),
+mean over 6 start frames:
 
 | Room | IMU data | yaw NEES | yaw outside 3σ | position NEES | ATE |
 |---|---|---|---|---|---|
@@ -853,6 +1001,27 @@ ground-truth start does not have. With `P0` at 1 cm and 0.18°, 10-frame rotatio
 0.27° (V1_01) and 0.28° (V1_02) instead of 0.46° and 0.65°. Tightening further to 1 mm and
 0.06° changes the results by less than 2 %.
 
+**Calibration and IMU intrinsics priors** (`calibration:` in the config). They are zero-mean
+around the config values, because the datasets ship calibrated data and the states describe the
+residual error:
+
+| State | Key | Default σ |
+|---|---|---|
+| `θ_CI` | `sigma_theta_ci` | 5×10⁻³ rad |
+| `p_CI` | `sigma_p_ci` | 3 mm |
+| `θ_S` | `sigma_theta_s` | 2×10⁻³ rad |
+| `p_S` | `sigma_p_s` | 0.5 mm |
+| `t_d` | `sigma_time_offset` (mean `initial_time_offset`, 0) | 2 ms |
+| `fx, fy` | `sigma_focal_rel` | 0.3 % of f |
+| `cx, cy` | `sigma_center` | 1 px |
+| `k1..k4` | `sigma_distortion` | 2×10⁻³ |
+| `m_g` | `sigma_gyro_misalign` | 3×10⁻³ |
+| diagonal of `D_a` | `sigma_accel_scale` | 5×10⁻³ |
+| off-diagonal of `D_a` | `sigma_accel_misalign` | 3×10⁻³ |
+
+None of them has process noise: they are constants. This is what makes them overconfident on
+real data (section 16).
+
 ---
 
 ## 12. Numerical Safeguards
@@ -867,4 +1036,194 @@ ground-truth start does not have. With `P0` at 1 cm and 0.18°, 10-frame rotatio
 
 ---
 
-*Source references: `src/imu_propagator.cpp`, `src/msckf_math.cpp`, `src/schmidt_msckf.cpp`, `include/ekf_vio/types.hpp`*
+## 13. Online Calibration and Time Offset
+
+Each camera block of section 1 has a mode (`calibration:` in the config):
+
+| Mode | Prior | Update |
+|---|---|---|
+| `fixed` (default) | zero variance | never changes; the block is not in P unless another block needs it |
+| `consider` | σ of section 11 | gain 0 (Schmidt): its uncertainty enters `S` and the cross-covariances, its mean stays |
+| `estimate` | σ of section 11 | ordinary EKF update |
+
+`consider` makes the filter account for a calibration error it does not try to correct. The
+calibration states have zero process noise, so an estimated block can only become more certain.
+
+### 13.1 Observability
+
+With rotation about at least two axes the camera-IMU extrinsics and the time offset are
+observable (Mirzaei & Roumeliotis, T-RO 2008; Li & Mourikis, IJRR 2014). Two cases matter for a ground robot or a slow handheld run, and
+the tests check that the filter gains no information there (the prior variance is kept to ≥ 95 %):
+
+- **Lever arm along the rotation axis.** Under rotation about a single axis, `p_CI` along that axis
+  only shifts all points of the camera, which a shift of the trajectory explains.
+- **Time offset at constant velocity without rotation.** Then `δp_c = v δt_d` is a constant shift of
+  every clone, again a shift of the trajectory. With rotation the offset is observable, because it
+  turns the body-frame direction of travel.
+
+### 13.2 Time offset
+
+An image stamped `t` was exposed at IMU time `t + t_d`. The `Sequencer` delivers IMU samples and frames in
+the order of their exposure time `t + t̂_d`: it propagates the IMU to that time, with the reading
+linearly interpolated between the two samples around it, then the filter clones the pose. `t̂_d`
+changes while the filter runs, so events are held back by 30 ms and sorted when they leave. A frame
+whose exposure time falls before the last processed IMU sample is processed at once and counted as
+late. A gap between IMU samples longer than 0.5 s is not integrated; the state jumps over it and
+the gap is counted and reported.
+
+The clone is the pose at the true exposure time, `t + t̂_d + δt_d`, so to first order
+
+```
+δp_c = δp + v̂ δt_d,       δθ_c = δθ + ω̄ δt_d          (right perturbation, ω̄ in the body frame)
+```
+
+and the clone's row of `J` (section 9) gets these `t_d` columns. `ω̄` is the mean corrected gyro
+over the last 40 ms. A single sample would be wrong here: it carries the full white noise of the gyro,
+`σ_g/√Δt` = 2.4×10⁻³ rad/s at 200 Hz, and a Jacobian coefficient that is pure noise gives the offset
+information it does not have. With one sample the offset variance fell by 30 % in 20 s with no rotation
+at all; with the 40 ms mean (8 samples, 1/8 of the noise variance) it keeps 95 %.
+
+The output trajectory labels each pose with its exposure time. With a 10 ms offset injected into
+TUM-VI room 1 and estimated online (10.04 ms), the rotation RPE is 0.373°, the same as without an
+offset (0.374°); labelling with the image stamp instead gives 1.15°.
+
+### 13.3 Results
+
+Simulator, all camera blocks estimated: a 5 mm lever arm, 0.2°, 3 ms, 0.3 % focal error and
+1.25×10⁻³ rad left-right rotation are all recovered within 3σ (most within 1σ), with σ below a
+third of the prior except for the lever arm along the optical axis (1.78 mm of 3 mm after 40 s,
+1.12 mm after 160 s).
+
+TUM-VI rectified rooms (ATE m / yaw NEES), before the IMU intrinsics:
+
+| | room1 | room2 | room3 | room4 | room5 | room6 | magistrale 2 ATE |
+|---|---|---|---|---|---|---|---|
+| Camera blocks fixed | 0.110 / 9.2 | 0.054 / 3.4 | 0.067 / 6.9 | 0.041 / 0.6 | 0.106 / 3.4 | 0.079 / 5.0 | 1.31 m |
+| All camera blocks estimated | 0.087 / 56 | 0.078 / 3.9 | 0.058 / 4.8 | 0.038 / 0.4 | 0.093 / 6.6 | 0.050 / 6.4 | 2.54 m |
+| Left-right and time offset only | 0.106 / 9.0 | 0.058 / 2.6 | 0.071 / 7.3 | 0.044 / 0.4 | 0.101 / 2.8 | 0.074 / 2.5 | 3.81 m |
+
+The left-right block does what it should: it absorbs the vertical offset of section 8. The
+camera-IMU block is not repeatable: between rooms `p_CI` z ranges from 4.1 to 7.7 mm with σ of
+0.4–0.7 mm, and `θ_CI` x from −0.4 to −5.1 mrad with σ of 0.1–0.2 mrad. The estimates also move
+with the scale states (focal +0.5 % and baseline +0.6–1.0 mm in every room), which is what an
+unmodelled accelerometer scale looks like. So the shipped configs keep every camera block `fixed`;
+section 16 has the reason.
+
+---
+
+## 14. IMU Intrinsics: Results
+
+TUM-VI rectified rooms (ATE m / median position NEES / median yaw NEES):
+
+| | room1 | room2 | room3 | room4 | room5 | room6 |
+|---|---|---|---|---|---|---|
+| Gravity 9.8077 only | 0.108 / 130 / 9.6 | 0.054 / 30 / 3.4 | 0.067 / 32 / 7.3 | 0.040 / 11 / 0.6 | 0.099 / 82 / 2.2 | 0.079 / 144 / 5.5 |
+| IMU intrinsics estimated (`tumvi_room.yaml`) | 0.079 / 40 / 8.2 | 0.070 / 23 / 2.4 | 0.075 / 20 / 9.1 | 0.037 / 15 / 0.5 | 0.082 / 48 / 2.1 | 0.055 / 27 / 13.2 |
+
+The intrinsics lower the position NEES in five of six rooms (the median over the rooms goes from
+57 to 25) and improve ATE in rooms 1, 4, 5 and 6, but rooms 2 and 3 get worse (0.054 → 0.070 m,
+0.067 → 0.075 m). On magistrale 2, ATE is 1.17 m against 1.31 m before this change and gravity
+setting, and the vertical end error −2.19 m against −2.55 m.
+
+The accelerometer scale is observable when it is the only change. Rooms 2 and 3 with the
+accelerometer readings scaled by 0.992 and by 1.008 give scale estimates that differ by 1.52–1.58 %
+per axis, against the 1.6 % injected, all within 0.8σ. The z accelerometer bias then differs by
+0.008 and 0.003 m/s² between the two copies, where it differed by 0.16–0.17 m/s² without the
+intrinsics. That is the expected size: without a scale state the bias absorbs the scale error
+times gravity, 1.6 % × 9.81 m/s² = 0.157 m/s².
+
+The entries are not repeatable between sequences: the accelerometer x scale ranges from −0.1 to
++4.9 × 10⁻³ over rooms 1–6 with σ of 0.2–0.6 × 10⁻³, and the TUM-VI calibration sequences
+calib-imu 1, 3 and 4 disagree on gyro misalignments by more than 2σ (calib-imu 2 diverges in every
+version of the filter, cause unknown).
+
+---
+
+## 15. Raw Fisheye Front End
+
+With `model: equidistant` (`config/tumvi_room_raw.yaml`) the runner skips rectification and
+the tracker works on the raw images with the `StereoRig` of the filter.
+
+**Detection** keeps to the rays within `tracker.max_detect_theta` of the optical axis: 1.2 rad
+(69°) in the raw config, chosen on the rooms against 57° and 83°.
+
+**Left-to-right matching on the epipolar curve** (`guided_matcher`). A left pixel has the unit ray
+`b = π₀⁻¹(u_l)`. The point at inverse range `λ` on it is `b/λ` in the left camera and
+`R_S b/λ + p_S` in the right one; since the projection is scale invariant, its right pixel is
+
+```
+c(λ) = π₁(R_S b + λ p_S),     λ ∈ [0, 1/r_min]      (λ = 0: at infinity)
+```
+
+For a rectified pair `c` is the image row; for the fisheye pair it is a curve. The matcher
+
+1. seeds `λ` from the feature's range in the previous frame (searching ±30 % around it), or else
+   takes the best ZNCC along `c`, sampled at most 1 px apart;
+2. refines the right pixel in two dimensions with Lucas-Kanade from the seed, not constrained to `c`;
+3. accepts if the ZNCC there is at least `tracker.min_zncc`, the nearest curve point has `λ` in range,
+   and the distance `e` of the pixel from the curve passes
+
+```
+|e| ≤ max(1 px, 3 σ_e),     σ_e² = nᵀ J P_S Jᵀ n        (min_gate_px, gate_sigmas)
+```
+
+with `n` the unit normal of `c`, `J = ∂c/∂(θ_S, p_S)` and `P_S` the filter's covariance of the
+left-right transform. The gate widens while the transform is uncertain and never drops below
+1 px, so a confidently wrong transform cannot starve itself of the matches that would correct it.
+This is where the estimated left-right transform is used for matching.
+
+On a textured plane rendered through both fisheye models the matcher is accurate to 0.06 px RMS,
+and the curve passes within 8×10⁻⁵ px of the true match for 100 random depths. On TUM-VI 94–97 % of
+room features and 86.5 % on magistrale 2 get a right match. The others stay as left-only features
+(2 rows, section 8). The raw front end takes 5.7 ms per frame.
+
+**Outlier rejection** is an essential-matrix RANSAC on normalised coordinates `(x/z, y/z)` of the
+rays. A pixel error grows there by about `1/cos²θ`, so the 1 px threshold is stricter off-axis:
+on synthetic rays it keeps 85 % of inliers at 45–60°, 52 % at 60–75° and 25 % at 75–78°. An angular
+gate keeps about 98 % at every angle, but on raw magistrale 2 the extra edge tracks doubled the end
+yaw error (2.3° → 4.5°) and raised ATE from 1.37 to 2.22 m. Edge tracks seem to carry a systematic
+error, from the calibration or the noise model away from the centre, which the strict gate happens
+to filter. The strict gate stays until that is understood.
+
+**Results** (ATE m / median position NEES / median yaw NEES):
+
+| | room1 | room2 | room3 | room4 | room5 | room6 | magistrale 2 ATE |
+|---|---|---|---|---|---|---|---|
+| Rectified (`tumvi_room.yaml`) | 0.079 / 40 / 8.2 | 0.070 / 23 / 2.4 | 0.075 / 20 / 9.1 | 0.037 / 15 / 0.5 | 0.082 / 48 / 2.1 | 0.055 / 27 / 13.2 | 1.17 m |
+| Raw (`tumvi_room_raw.yaml`) | 0.059 / 12 / 0.9 | 0.071 / 45 / 3.9 | 0.080 / 32 / 3.6 | 0.031 / 7 / 16 | 0.115 / 210 / 1.5 | 0.039 / 6 / 0.6 | 1.37 m |
+
+These were measured when the fisheye front end was added. After the later review changes (matcher
+speed-up, first-estimate fix, output at exposure time) the raw ATE is 0.059 / 0.071 / 0.080 / 0.031 /
+0.114 / 0.040 m and 1.42 m on magistrale 2, within the single-run spread.
+
+Raw input is better in rooms 1, 4 and 6 and worse in rooms 3 and 5 and on magistrale 2 (whose
+vertical end error is however −0.80 m against −2.19 m). Room 5 is worse on raw input in every
+variant tried, cause unknown. Raw input tracks 1.09–1.14 times the features of rectified input; the
+limit is the detection policy (new corners only below 150 tracked, at most 300), not the field of view.
+
+---
+
+## 16. Open Findings
+
+- **Calibration states are overconfident on real data.** Camera-IMU extrinsics and IMU intrinsics
+  differ between TUM-VI sequences by many times their σ (sections 13.3 and 14). With zero
+  process noise and a filter that is still overconfident (median position NEES 25, yaw NEES 5 on
+  rooms 1–6), every unmodelled error that resembles a calibration change is absorbed into a state
+  whose σ shrinks as if the information were real. Estimating them is therefore only safe where a
+  sequence is checked against ground truth.
+- **Correlated left and right errors.** The right point is matched from the left one, so its error
+  is correlated with the left error: on accepted tracks of rooms 1–4, `ρ` is 0.64–0.76 for `v` and
+  0.29–0.53 for `u`. The filter treats the 4 rows as independent, which over-weights `v_r`. The 4-row
+  model also makes results depend more on the start frame (standard deviation of rotation RPE
+  over room 3 starts 2–10, local runs: 0.0079° against 0.0010° with 3 rows). Modelling the correlation (`σ²[[I, C], [C, I]]`, `ρ` = 0.4 / 0.7)
+  lowered the yaw NEES in 5 of 6 rooms but gave mixed ATE and a worse magistrale 2, so it is not
+  used.
+- **Edge tracks on raw input** (section 15).
+- **Single runs on magistrale 2** vary by more than 1 m of ATE between nearly identical
+  configurations, so ranking small changes there needs several runs.
+
+---
+
+*Source references: `src/imu_propagator.cpp`, `src/msckf_math.cpp`, `src/schmidt_msckf.cpp`,
+`src/camera_model.cpp`, `src/guided_matcher.cpp`, `src/stereo_tracker.cpp`,
+`include/ekf_vio/sequencer.hpp`, `include/ekf_vio/types.hpp`*
