@@ -259,7 +259,7 @@ class SchmidtMsckf {
     int tracks_rms_rejected = 0;  // passed the χ² gate, failed the RMS gate
     int rows = 0;                 // residual rows before compression
     double nis_sum = 0.0;         // Σ γ over accepted tracks (normalised innovation²)
-    int nis_dof = 0;  // Σ dof over accepted tracks; nis_sum/nis_dof ≈ 1 if consistent
+    int nis_dof = 0;              // Σ dof over accepted tracks; nis_sum/nis_dof ≈ 1 if consistent
     int landmarks_promoted = 0;
     // Largest ‖p_w − p_fej‖ [m] among them: how far the initial estimate is from
     // the point its Jacobians use.  Near 0 when the triangulation has converged.
@@ -285,8 +285,8 @@ class SchmidtMsckf {
     TrackOutcome outcome = TrackOutcome::kTooShort;
     double gamma = 0.0;  // normalised innovation², 0 if the gate was not reached
     int dof = 0;
-    Eigen::Vector2d pixel = Eigen::Vector2d::Zero();     // last observation (left image)
-    Eigen::Vector2d residual = Eigen::Vector2d::Zero();  // its reprojection error, z − h [px]
+    Eigen::Vector2d pixel = Eigen::Vector2d::Zero();           // last observation (left image)
+    Eigen::Vector2d residual = Eigen::Vector2d::Zero();        // its reprojection error, z − h [px]
     Eigen::Vector2d residual_right = Eigen::Vector2d::Zero();  // the same in the right image
     Eigen::Vector3d p_w = Eigen::Vector3d::Zero();             // triangulated point, if any
     double depth = 0.0;         // depth of p_w in the newest observing camera [m], if triangulated
