@@ -1,5 +1,41 @@
 # Changelog
 
+## Unreleased: sensor model and online calibration
+
+- **Stereo measurement has 4 rows**, `[u_l, v_l, u_r, v_r]`, instead of 3 with `v_r = v_l`; a feature
+  without a right match gives the 2 left rows. Both cameras go through a `CameraModel` (pinhole or
+  equidistant fisheye) and a `StereoRig` (left camera ← IMU, right ← left) (`docs/ekf_vio_math.md` §8, §10.1).
+- **Track RMS gate**: `estimator.gate_rms_px` rejects tracks whose nullspace residual RMS exceeds a
+  pixel threshold (off by default, 0.8 on TUM-VI) (§10.4).
+- **Stereo sub-pixel fix**: the ZNCC matcher now keeps the left sub-pixel part (right x error 0.48 →
+  0.03 px in the tracker test), followed by a 2-D Lucas-Kanade refinement.
+- **Online calibration** of camera-IMU extrinsics, left-right extrinsics, time offset, and
+  intrinsics and distortion of both cameras, each `fixed` (default), `consider` or `estimate` (§13).
+  A `Sequencer` processes each frame at its exposure time, image stamp plus the estimated offset, and
+  the output trajectory is labelled with that time.
+- **IMU intrinsics**: gyro misalignment (6) and accelerometer scale and misalignment (6, lower
+  triangular), with Γ integrated alongside Φ. Bias, scale and intrinsics columns use one
+  first-estimate point (§2, §5.2, §10.7, §14).
+- **TUM-VI runs on the raw fisheye images only.** `prepare_tumvi.py` no longer rectifies: it writes
+  the images as 8-bit PNGs and checks the equidistant camera block of `config/tumvi_room.yaml`
+  against `dso/camchain.yaml`. Left-to-right matching runs along the epipolar curve of the filter's
+  left-right transform, gated by its covariance (§15). EuRoC keeps the rectified pinhole path.
+- **Config changes** (all optional): `imu.gravity`, `estimator.gate_rms_px`, the `calibration:` block,
+  `camera.camN.model` (`pinhole` or `equidistant`), `tracker.min_zncc`, `tracker.max_detect_theta`.
+  `sigma_pixel` now applies to each of the 4 rows. `config/tumvi_room.yaml` sets gravity 9.8077, the
+  RMS gate, `sigma_pixel` 1.0, 10 keyframes, no landmarks, and estimates the IMU intrinsics, both
+  camera extrinsics and the time offset.
+- The runner writes `calibration.yaml` when a calibration state is not fixed; `--log-dir` writes
+  `state.csv`, `tracks.csv` and `calibration.yaml`.
+- `prepare_tumvi.py` writes ground truth only where the velocity fit window is complete (25 ms is
+  lost at each end); room 3's first frame had a velocity error of about 0.2 m/s.
+- TUM-VI, ATE from the first frame, before (rectified) → now (fisheye, shipped config): rooms 1–6
+  0.152 0.118 0.061 0.070 0.136 0.077 → 0.079 0.054 0.093 0.032 0.110 0.037 m, magistrale 2
+  12.1 → 3.27 m (2.25 m with the camera calibration fixed).
+- **Known limitations:** calibration and IMU-intrinsics estimates are not repeatable between TUM-VI
+  sequences within their σ (§16). The 4-row measurement makes results depend more on the start
+  frame. Room 3 is worse than before the sensor-model work.
+
 ## Unreleased: keyframe window
 
 - The filter keeps 5 keyframes and the 2 newest frames instead of the 11 newest frames. New
