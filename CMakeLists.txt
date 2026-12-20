@@ -81,6 +81,7 @@ add_library(ekf_vio_core
     src/guided_matcher.cpp
     src/imu_propagator.cpp
     src/motion_prior.cpp
+    src/static_initializer.cpp
     src/msckf_math.cpp
     src/schmidt_msckf.cpp
     src/stereo_tracker.cpp
@@ -198,6 +199,9 @@ if(BUILD_TESTING)
   ekf_vio_add_gtest(imu_propagator_test)
   target_include_directories(imu_propagator_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test)
   set_tests_properties(imu_propagator_test PROPERTIES TIMEOUT 300)
+
+  # Start from rest: estimate, covariance and detection (1000-start Monte Carlo)
+  ekf_vio_add_gtest(static_initializer_test)
 
   # Monte Carlo NEES tool on the synthetic simulator (not a test; run by hand)
   add_executable(sim_nees test/sim/sim_nees_main.cpp)

@@ -30,6 +30,21 @@
   without the prior (OpenCV keeps points up to one window outside). A config without a
   `tracker.motion_prior` block keeps the prior off; both shipped configs turn it on.
 
+## Unreleased: start from rest without ground truth
+
+- **`StaticInitializer`** (`initialization.mode: static`): the first state and `P0` from a 1 s
+  window at rest. Tilt from the mean accelerometer reading, gyro bias from the mean gyro reading,
+  zero velocity. `P0` keeps the tilt and accel-bias correlation (`P_θ,ba = [ẑ]× P_ba / g`); the
+  variances of the means are measured from ten sub-window means, so rotor vibration is covered.
+  Rest is detected by the camera (median feature displacement) and confirmed by the IMU means
+  (`docs/ekf_vio_math.md` §11.1).
+- **Default unchanged**: the shipped configs keep `mode: ground_truth`.
+- **Results**: simulation, 1000 starts: tilt RMS 0.585° (predicted 0.584°), mean NEES 7.09 for
+  8 degrees of freedom (7.02 expected). EuRoC ATE over 11 start frames, from rest against the
+  ground-truth start: V1_01 0.082 ± 0.008 / 0.078 ± 0.010 m, V1_02 0.075 ± 0.006 / 0.070 ± 0.004 m,
+  V2_01 0.079 ± 0.025 / 0.079 ± 0.027 m.
+- A start in motion (TUM-VI) is not covered yet.
+
 ## Unreleased: cost of first estimates (FEJ++ phase 2, diagnostics only)
 
 - **FEJ cost diagnostics.** `SchmidtMsckf::setFejDiagnostics(true)` logs per update the clone gaps

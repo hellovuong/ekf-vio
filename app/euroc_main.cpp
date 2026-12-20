@@ -34,23 +34,43 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <optional>
 #include <sstream>
 #include <string>
 
 #ifdef EKF_VIO_WITH_RERUN
 #include "rerun_logger.hpp"
 
-#include <optional>
 #include <utility>
 #endif  // EKF_VIO_WITH_RERUN
 
 using namespace ekf_vio;
 
 namespace {
+
+const char* initStatusName(ekf_vio::StaticInitializer::Status s) {
+  using Status = ekf_vio::StaticInitializer::Status;
+  switch (s) {
+    case Status::kWaiting:
+      return "waiting for a full window";
+    case Status::kFewFeatures:
+      return "too few features tracked through the window";
+    case Status::kImageMotion:
+      return "the image moves";
+    case Status::kImuMotion:
+      return "the IMU means change";
+    case Status::kGravityNorm:
+      return "mean acceleration far from gravity";
+    case Status::kAccepted:
+      return "at rest";
+  }
+  return "";
+}
 // Names of the calibration states in the order of msckf::kCalib*
 constexpr std::array<const char*, msckf::kCalibDim> kCalibNames = {
     "th_ci_x", "th_ci_y", "th_ci_z", "p_ci_x", "p_ci_y", "p_ci_z", "th_s_x", "th_s_y",
@@ -246,6 +266,13 @@ int main(int argc, char** argv) {
   long tracked_features = 0;
   long stereo_features = 0;
   bool initialized = false;
+  std::optional<StaticInitializer> static_init;
+  if (cfg.initialization.mode == InitializationConfig::Mode::kStatic) {
+    static_init.emplace(
+        toStaticInitializerParams(cfg.initialization, cfg.imu, cfg.initial_covariance));
+    log->info("Initialisation: from a {:.1f} s window at rest", cfg.initialization.window);
+  }
+  auto last_init_status = StaticInitializer::Status::kAccepted;
   ImuData last_imu{};
 
   // ── Motion prior for the tracker ─────────────────────────────────────────
@@ -517,14 +544,15 @@ int main(int argc, char** argv) {
       [&](const ImuData& imu) {
         last_imu = imu;
         prior_source.addImu(imu);
+        if (!initialized && static_init) static_init->addImu(imu);
         sequencer.pushImu(imu);
       },
 
       [&](const StereoImages& stereo) {
         if (stereo.left.empty() || stereo.right.empty()) return;
 
-        // ── Initialisation ───────────────────────────────────────────────
-        if (!initialized) {
+        // ── Initialisation from ground truth ─────────────────────────────
+        if (!initialized && !static_init) {
           GroundTruth gt;
           // EuRoC GT often starts 1–2 s after the cameras.  Adopting the first
           // GT pose at an earlier stereo timestamp silently initialises at the
@@ -568,7 +596,9 @@ int main(int argc, char** argv) {
           frame.left = stereo.left;
           frame.right = stereo.right;
           // The matcher uses the current rig estimate and its left-right covariance
-          if (estimator.calibrationDim() > 0) {
+          if (!initialized) {
+            tracker.setRig(*fisheye_rig, nullptr);  // no estimate yet: the calibrated rig
+          } else if (estimator.calibrationDim() > 0) {
             const Eigen::Matrix<double, 6, 6> P_S = estimator.calibrationCovariance().block<6, 6>(
                 msckf::kCalibThetaS, msckf::kCalibThetaS);
             tracker.setRig(estimator.rig(), &P_S);
@@ -594,6 +624,39 @@ int main(int argc, char** argv) {
         for (const auto& f : frame.features)
           stereo_features += static_cast<long>(f.stereo);
         const auto t2 = Clock::now();
+
+        // ── Initialisation from a window at rest ─────────────────────────
+        // The tracker runs from the first frame and keeps its tracks; the filter starts at the
+        // last frame of the first window in which neither the image nor the IMU means move.
+        if (!initialized) {
+          const auto init = static_init->addFrame(stereo.timestamp, frame.features);
+          if (!init) {
+            const auto status = static_init->status();
+            const auto& m = static_init->measured();
+            log->debug(
+                "Static initialisation t={:.3f}: {} features, image {:.2f} px, gyro "
+                "spread {:.4f} rad/s, accel spread {:.3f} m/s2, |a| {:.3f}",
+                stereo.timestamp, m.features, m.image_motion, m.gyro_spread, m.accel_spread,
+                m.accel_norm);
+            if (status != last_init_status) {
+              log->info("Static initialisation at t={:.3f}s: {}", stereo.timestamp,
+                        initStatusName(status));
+              last_init_status = status;
+            }
+            return;
+          }
+          estimator.initialize(init->x0, init->P0);
+          initialized = true;
+          const Eigen::Vector3d z = init->x0.T_wb.so3().inverse() * Eigen::Vector3d::UnitZ();
+          log->info(
+              "Static initialisation at t={:.6f}s: gravity axis in body [{:.4f}, {:.4f}, "
+              "{:.4f}], tilt sigma {:.2f} deg, b_g [{:.5f}, {:.5f}, {:.5f}] rad/s",
+              stereo.timestamp, z.x(), z.y(), z.z(), init->tilt_sigma * 180.0 / M_PI,
+              init->x0.b_g.x(), init->x0.b_g.y(), init->x0.b_g.z());
+          sequencer.start(stereo.timestamp, last_imu);
+          prior_source.onFilterTime(stereo.timestamp);
+          return;
+        }
         frame.rectify_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
         frame.track_us = std::chrono::duration<double, std::micro>(t2 - t1).count();
 #ifdef EKF_VIO_WITH_RERUN
@@ -624,6 +687,11 @@ int main(int argc, char** argv) {
 
   const ImuState& s = estimator.state();
   const auto& p_final = s.T_wb.translation();
+  if (!initialized && static_init) {
+    log->error("Never initialised: no window at rest (last reason: {})",
+               initStatusName(static_init->status()));
+    return 1;
+  }
   if (!initialized) {
     log->error("Never initialised: no ground-truth sample within 50 ms of any stereo frame");
     return 1;
