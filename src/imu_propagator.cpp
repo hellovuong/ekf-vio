@@ -24,24 +24,33 @@ struct Deriv {
   Eigen::Vector3d dv;
   ImuMat dPhi;
   ImuMat dQ;
+  ImuGamma dGamma;
 };
 
-Deriv evalDeriv(const Eigen::Vector3d& omega_c, const Eigen::Vector3d& a_c, const PVQ& pvq,
-                const Eigen::Vector3d& omega_lin, const Eigen::Vector3d& s_lin, const ImuMat& Phi,
-                const ImuMat& Q, const ImuMat& gqgt) {
+// One RK4 stage.  u_g = ω_meas − b_g and u_a = a_meas − b_a are the uncorrected
+// readings (inputs of the intrinsics columns); omega_c and a_c the corrected ones.
+struct StageIn {
+  Eigen::Vector3d omega_c, a_c, omega_lin, u_g, u_a;
+};
+
+Deriv evalDeriv(const StageIn& in, const PVQ& pvq, const ImuState& x, const Eigen::Vector3d& s_lin,
+                const Eigen::Vector3d& g, const ImuMat& Phi, const ImuMat& Q,
+                const ImuGamma& Gamma, const ImuMat& gqgt) {
   Deriv d;
   d.dp = pvq.v;
-  d.dv = pvq.R.matrix() * a_c + gravity();
-  const ImuMat F = ImuPropagator::computeF(omega_c, a_c, pvq.R.matrix(), omega_lin, s_lin);
+  d.dv = pvq.R.matrix() * in.a_c + g;
+  const ImuMat F = ImuPropagator::computeF(in.omega_c, in.a_c, pvq.R.matrix(), in.omega_lin,
+                                           s_lin, x.m_g, x.d_a);
   d.dPhi = F * Phi;
   d.dQ = F * Q + Q * F.transpose() + gqgt;
+  d.dGamma = F * Gamma + ImuPropagator::computeB(pvq.R.matrix(), in.u_g, in.u_a);
   return d;
 }
 
 }  // namespace
 
 // ---------------------------------------------------------------------------
-ImuPropagator::ImuPropagator(const NoiseParams& noise) {
+ImuPropagator::ImuPropagator(const NoiseParams& noise) : gravity_(noise.gravity) {
   //  State rows     G slice          Contribution
   //  [3:6,  3:6]   -R * σ_a         σ_a² * R*R^T = σ_a² * I
   //  [6:9,  6:9]   -I  * σ_g        σ_g² * I
@@ -76,19 +85,30 @@ ImuPropagator::Transition ImuPropagator::propagate(ImuState& x, const ImuData& i
   }
 
   // ── Corrected start / end / midpoint IMU readings ───────────────────────
-  const Eigen::Vector3d scale = Eigen::Vector3d::Ones() + x.s_g;
-  const Eigen::Vector3d omega_start =
-      scale.cwiseProduct((has_prev_imu_ ? prev_imu_.gyro : imu.gyro) - x.b_g);
-  const Eigen::Vector3d a_start = (has_prev_imu_ ? prev_imu_.accel : imu.accel) - x.b_a;
-  const Eigen::Vector3d omega_end = scale.cwiseProduct(imu.gyro - x.b_g);
-  const Eigen::Vector3d a_end = imu.accel - x.b_a;
-  const Eigen::Vector3d omega_mid = 0.5 * (omega_start + omega_end);
-  const Eigen::Vector3d a_mid = 0.5 * (a_start + a_end);
-
+  const Eigen::Matrix3d Tg = Eigen::Matrix3d::Identity() + gyroMatrix(x.s_g, x.m_g);
+  const Eigen::Matrix3d Ta = Eigen::Matrix3d::Identity() + accelMatrix(x.d_a);
+  const ImuData& first = has_prev_imu_ ? prev_imu_ : imu;
+  StageIn s1;
+  StageIn s4;
+  s1.u_g = first.gyro - x.b_g;
+  s1.u_a = first.accel - x.b_a;
+  s4.u_g = imu.gyro - x.b_g;
+  s4.u_a = imu.accel - x.b_a;
+  s1.omega_c = Tg * s1.u_g;
+  s1.a_c = Ta * s1.u_a;
+  s4.omega_c = Tg * s4.u_g;
+  s4.a_c = Ta * s4.u_a;
   // Rates for the gyro bias and scale columns of F
-  const Eigen::Vector3d lin_start = (has_prev_imu_ ? prev_imu_.gyro : imu.gyro) - b_lin;
-  const Eigen::Vector3d lin_end = imu.gyro - b_lin;
-  const Eigen::Vector3d lin_mid = 0.5 * (lin_start + lin_end);
+  s1.omega_lin = first.gyro - b_lin;
+  s4.omega_lin = imu.gyro - b_lin;
+  StageIn s2;
+  s2.omega_c = 0.5 * (s1.omega_c + s4.omega_c);
+  s2.a_c = 0.5 * (s1.a_c + s4.a_c);
+  s2.omega_lin = 0.5 * (s1.omega_lin + s4.omega_lin);
+  s2.u_g = 0.5 * (s1.u_g + s4.u_g);
+  s2.u_a = 0.5 * (s1.u_a + s4.u_a);
+  const Eigen::Vector3d& omega_mid = s2.omega_c;
+  const Eigen::Vector3d grav = g();
 
   const PVQ pvq0{.p = x.T_wb.translation(), .v = x.v, .R = x.T_wb.so3()};
 
@@ -98,31 +118,33 @@ ImuPropagator::Transition ImuPropagator::propagate(ImuState& x, const ImuData& i
 
   //   Φ(0) = I  →  Φ(dt) = state transition matrix for this step
   //   Q(0) = 0  →  Q(dt) = discrete-time process noise Q_d for this step
+  //   Γ(0) = 0  →  Γ(dt) = response to the intrinsics errors over this step
   const ImuMat Phi0 = ImuMat::Identity();
   const ImuMat Q0 = ImuMat::Zero();
+  const ImuGamma G0 = ImuGamma::Zero();
 
-  const Deriv d1 = evalDeriv(omega_start, a_start, pvq0, lin_start, s_lin, Phi0, Q0, gqgt_);
+  const Deriv d1 = evalDeriv(s1, pvq0, x, s_lin, grav, Phi0, Q0, G0, gqgt_);
 
   PVQ pvq2;
   pvq2.p = pvq0.p + 0.5 * dt * d1.dp;
   pvq2.v = pvq0.v + 0.5 * dt * d1.dv;
   pvq2.R = R_mid;
-  const Deriv d2 = evalDeriv(omega_mid, a_mid, pvq2, lin_mid, s_lin, Phi0 + 0.5 * dt * d1.dPhi,
-                             Q0 + 0.5 * dt * d1.dQ, gqgt_);
+  const Deriv d2 = evalDeriv(s2, pvq2, x, s_lin, grav, Phi0 + 0.5 * dt * d1.dPhi,
+                             Q0 + 0.5 * dt * d1.dQ, G0 + 0.5 * dt * d1.dGamma, gqgt_);
 
   PVQ pvq3;
   pvq3.p = pvq0.p + 0.5 * dt * d2.dp;
   pvq3.v = pvq0.v + 0.5 * dt * d2.dv;
   pvq3.R = R_mid;
-  const Deriv d3 = evalDeriv(omega_mid, a_mid, pvq3, lin_mid, s_lin, Phi0 + 0.5 * dt * d2.dPhi,
-                             Q0 + 0.5 * dt * d2.dQ, gqgt_);
+  const Deriv d3 = evalDeriv(s2, pvq3, x, s_lin, grav, Phi0 + 0.5 * dt * d2.dPhi,
+                             Q0 + 0.5 * dt * d2.dQ, G0 + 0.5 * dt * d2.dGamma, gqgt_);
 
   PVQ pvq4;
   pvq4.p = pvq0.p + dt * d3.dp;
   pvq4.v = pvq0.v + dt * d3.dv;
   pvq4.R = R_end;
-  const Deriv d4 = evalDeriv(omega_end, a_end, pvq4, lin_end, s_lin, Phi0 + dt * d3.dPhi,
-                             Q0 + dt * d3.dQ, gqgt_);
+  const Deriv d4 = evalDeriv(s4, pvq4, x, s_lin, grav, Phi0 + dt * d3.dPhi, Q0 + dt * d3.dQ,
+                             G0 + dt * d3.dGamma, gqgt_);
 
   constexpr double k1_6 = 1.0 / 6.0;
   x.T_wb.translation() = pvq0.p + dt * k1_6 * (d1.dp + 2.0 * d2.dp + 2.0 * d3.dp + d4.dp);
@@ -133,6 +155,7 @@ ImuPropagator::Transition ImuPropagator::propagate(ImuState& x, const ImuData& i
   tr.Phi = Phi0 + dt * k1_6 * (d1.dPhi + 2.0 * d2.dPhi + 2.0 * d3.dPhi + d4.dPhi);
   tr.Q_d = dt * k1_6 * (d1.dQ + 2.0 * d2.dQ + 2.0 * d3.dQ + d4.dQ);
   tr.Q_d = 0.5 * (tr.Q_d + tr.Q_d.transpose());
+  tr.Gamma = dt * k1_6 * (d1.dGamma + 2.0 * d2.dGamma + 2.0 * d3.dGamma + d4.dGamma);
 
   prev_imu_ = imu;
   has_prev_imu_ = true;
@@ -140,11 +163,11 @@ ImuPropagator::Transition ImuPropagator::propagate(ImuState& x, const ImuData& i
 }
 
 void ImuPropagator::applyFirstEstimates(ImuMat& Phi, const ImuState& x0, const ImuState& x1,
-                                        double dt) {
+                                        double dt, const Eigen::Vector3d& g) {
   const Eigen::Matrix3d R0 = x0.T_wb.rotationMatrix();
-  const Eigen::Vector3d dv = x1.v - x0.v - (gravity() * dt);
+  const Eigen::Vector3d dv = x1.v - x0.v - (g * dt);
   const Eigen::Vector3d dp =
-      x1.T_wb.translation() - x0.T_wb.translation() - (x0.v * dt) - (0.5 * dt * dt * gravity());
+      x1.T_wb.translation() - x0.T_wb.translation() - (x0.v * dt) - (0.5 * dt * dt * g);
   Phi.block<3, 3>(0, 6) = -skew(dp) * R0;
   Phi.block<3, 3>(3, 6) = -skew(dv) * R0;
   Phi.block<3, 3>(6, 6) = x1.T_wb.rotationMatrix().transpose() * R0;
@@ -153,21 +176,71 @@ void ImuPropagator::applyFirstEstimates(ImuMat& Phi, const ImuState& x0, const I
 // ---------------------------------------------------------------------------
 // State order: p(0:3), v(3:6), θ(6:9), b_g(9:12), b_a(12:15), s_g(15:18)
 //   ṗ  = v                 → F[0:3, 3:6]  = I
-//   v̇  = R·a + g           → F[3:6, 6:9]  = −R·[a]×,  F[3:6,12:15] = −R
-//   θ̇  = ω                 → F[6:9, 6:9]  = −[ω]×,    F[6:9, 9:12] = −diag(1+s_lin),
+//   v̇  = R·a + g           → F[3:6, 6:9]  = −R·[a]×,  F[3:6,12:15] = −R (I + D_a)
+//   θ̇  = ω                 → F[6:9, 6:9]  = −[ω]×,    F[6:9, 9:12] = −(I + D_g(s_lin, m_g)),
 //                          F[6:9,15:18] = diag(ω_meas − b_lin)
+// Intrinsics (not in F, in B):  ∂ω/∂m_g = O(u_g),  ∂a/∂d_a = L(u_a)
+//   → B[6:9, 0:6] = O(u_g),  B[3:6, 6:12] = R L(u_a)
 // ---------------------------------------------------------------------------
 ImuMat ImuPropagator::computeF(const Eigen::Vector3d& omega_c, const Eigen::Vector3d& a_c,
                                const Eigen::Matrix3d& R, const Eigen::Vector3d& omega_lin,
-                               const Eigen::Vector3d& s_lin) {
+                               const Eigen::Vector3d& s_lin, const Eigen::Matrix<double, 6, 1>& m_g,
+                               const Eigen::Matrix<double, 6, 1>& d_a) {
   ImuMat F = ImuMat::Zero();
   F.block<3, 3>(0, 3) = Eigen::Matrix3d::Identity();
   F.block<3, 3>(3, 6) = -R * skew(a_c);
-  F.block<3, 3>(3, 12) = -R;
+  F.block<3, 3>(3, 12) = -R * (Eigen::Matrix3d::Identity() + accelMatrix(d_a));
   F.block<3, 3>(6, 6) = -skew(omega_c);
-  F.block<3, 3>(6, 9) = -Eigen::Matrix3d((Eigen::Vector3d::Ones() + s_lin).asDiagonal());
+  F.block<3, 3>(6, 9) = -(Eigen::Matrix3d::Identity() + gyroMatrix(s_lin, m_g));
   F.block<3, 3>(6, 15) = Eigen::Matrix3d(omega_lin.asDiagonal());
   return F;
+}
+
+ImuGamma ImuPropagator::computeB(const Eigen::Matrix3d& R, const Eigen::Vector3d& u_g,
+                                 const Eigen::Vector3d& u_a) {
+  ImuGamma B = ImuGamma::Zero();
+  B.block<3, 6>(6, 0) = offDiagJacobian(u_g);
+  B.block<3, 6>(3, 6) = R * lowerJacobian(u_a);
+  return B;
+}
+
+Eigen::Matrix3d ImuPropagator::gyroMatrix(const Eigen::Vector3d& s_g,
+                                          const Eigen::Matrix<double, 6, 1>& m_g) {
+  Eigen::Matrix3d D;
+  D << s_g(0), m_g(0), m_g(1),  //
+      m_g(2), s_g(1), m_g(3),   //
+      m_g(4), m_g(5), s_g(2);
+  return D;
+}
+
+Eigen::Matrix3d ImuPropagator::accelMatrix(const Eigen::Matrix<double, 6, 1>& d_a) {
+  Eigen::Matrix3d D;
+  D << d_a(0), 0.0, 0.0,      //
+      d_a(1), d_a(2), 0.0,    //
+      d_a(3), d_a(4), d_a(5);
+  return D;
+}
+
+Eigen::Matrix<double, 3, 6> ImuPropagator::offDiagJacobian(const Eigen::Vector3d& u) {
+  Eigen::Matrix<double, 3, 6> O = Eigen::Matrix<double, 3, 6>::Zero();
+  O(0, 0) = u(1);
+  O(0, 1) = u(2);
+  O(1, 2) = u(0);
+  O(1, 3) = u(2);
+  O(2, 4) = u(0);
+  O(2, 5) = u(1);
+  return O;
+}
+
+Eigen::Matrix<double, 3, 6> ImuPropagator::lowerJacobian(const Eigen::Vector3d& u) {
+  Eigen::Matrix<double, 3, 6> L = Eigen::Matrix<double, 3, 6>::Zero();
+  L(0, 0) = u(0);
+  L(1, 1) = u(0);
+  L(1, 2) = u(1);
+  L(2, 3) = u(0);
+  L(2, 4) = u(1);
+  L(2, 5) = u(2);
+  return L;
 }
 
 }  // namespace ekf_vio

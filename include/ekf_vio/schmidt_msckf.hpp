@@ -68,6 +68,9 @@ class SchmidtMsckf {
     CalibMode time_offset = CalibMode::kFixed;        // t_d: image stamp + t_d = IMU time
     CalibMode intrinsics = CalibMode::kFixed;         // fx, fy, cx, cy of both cameras
     CalibMode distortion = CalibMode::kFixed;         // k1..k4 of both (fisheye only)
+    // IMU intrinsics (stage 4): off-diagonal gyro m_g (6) and lower-triangular accel d_a (6).
+    // Their 12 states sit between the IMU block and the camera calibration block.
+    CalibMode imu_intrinsics = CalibMode::kFixed;
     // Prior standard deviations
     double sigma_theta_ci = 5e-3;  // rad
     double sigma_p_ci = 3e-3;      // m
@@ -78,6 +81,10 @@ class SchmidtMsckf {
     double sigma_center = 1.0;        // px
     double sigma_distortion = 2e-3;
     double initial_time_offset = 0.0;  // t_d at the start [s]
+    double sigma_gyro_misalign = 3e-3;   // off-diagonal entries of D_g
+    double sigma_accel_scale = 5e-3;     // diagonal of D_a
+    double sigma_accel_misalign = 3e-3;  // off-diagonal entries of D_a
+    // Any camera calibration block (the 29 measurement states) not fixed
     [[nodiscard]] bool any() const {
       return imu_extrinsics != CalibMode::kFixed || stereo_extrinsics != CalibMode::kFixed ||
              time_offset != CalibMode::kFixed || intrinsics != CalibMode::kFixed ||
@@ -159,7 +166,14 @@ class SchmidtMsckf {
   [[nodiscard]] double priorTimeOffset() const { return params_.calibration.initial_time_offset; }
   // Number of calibration states in P (0 or msckf::kCalibDim) and their first column
   [[nodiscard]] int calibrationDim() const { return static_cast<int>(calib_dim_); }
-  static constexpr Eigen::Index kCalibStart = ERR_DIM;
+  [[nodiscard]] Eigen::Index calibStart() const { return calib_start_; }
+  // IMU intrinsics: 0 or IMU_INTRINSICS_DIM states at columns ERR_DIM.., [m_g, d_a]
+  static constexpr Eigen::Index kImuIntrinsicsStart = ERR_DIM;
+  [[nodiscard]] int imuIntrinsicsDim() const { return static_cast<int>(imu_intr_dim_); }
+  [[nodiscard]] Eigen::MatrixXd imuIntrinsicsCovariance() const {
+    if (imu_intr_dim_ == 0) return Eigen::MatrixXd::Zero(IMU_INTRINSICS_DIM, IMU_INTRINSICS_DIM);
+    return P_.block(kImuIntrinsicsStart, kImuIntrinsicsStart, imu_intr_dim_, imu_intr_dim_);
+  }
   // Covariance of the calibration states (kCalibDim², zero if none are in P), in the order
   // [θ_CI, p_CI, θ_S, p_S, t_d, ξ₀, ξ₁]
   [[nodiscard]] Eigen::MatrixXd calibrationCovariance() const;
@@ -268,7 +282,7 @@ class SchmidtMsckf {
     bool live = false;  // still tracked, so it may become a landmark
   };
   // Nullspace residual of one track, over the calibration and clone columns
-  // (rows × (calib_dim_ + 6N), the columns kCalibStart .. numActive() of P)
+  // (rows × (calib_dim_ + 6N), the columns calib_start_ .. numActive() of P)
   struct TrackResidual {
     Eigen::MatrixXd H_c;
     Eigen::VectorXd r;
@@ -324,8 +338,11 @@ class SchmidtMsckf {
   StereoRig rig_;
   StereoRig rig0_;      // prior mean
   double td_ = 0.0;     // camera-IMU time offset t_d [s]
+  Eigen::Index imu_intr_dim_ = 0;        // IMU intrinsics states in P: 0 or 12
+  Eigen::Index calib_start_ = ERR_DIM;   // first column of the camera calibration block
   Eigen::Index calib_dim_ = 0;           // calibration states in P: 0 or kCalibDim
-  Eigen::Index fixed_dim_ = ERR_DIM;     // IMU block + calibration block
+  Eigen::Index fixed_dim_ = ERR_DIM;     // IMU block + IMU intrinsics + calibration block
+  bool imu_intr_active_ = false;         // IMU intrinsics corrected by updates (estimate mode)
   std::vector<bool> calib_active_;       // per calibration state: corrected by updates
   bool calib_consider_ = false;          // any calibration state in consider mode
   Eigen::Vector3d omega_ = Eigen::Vector3d::Zero();  // mean corrected body rate, last kOmegaWindow

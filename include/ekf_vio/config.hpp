@@ -44,6 +44,7 @@ struct ImuConfig {
   double gyro_walk;        // rad/s²/√Hz
   double accel_walk;       // m/s³/√Hz
   double gyro_scale_walk;  // 1/s/√Hz
+  double gravity = GRAVITY;  // m/s², optional imu.gravity
   double frequency;        // Hz
 };
 
@@ -136,6 +137,10 @@ inline SchmidtMsckf::CalibrationParams loadCalibration(const YAML::Node& n) {
   mode("time_offset", c.time_offset);
   mode("intrinsics", c.intrinsics);
   mode("distortion", c.distortion);
+  mode("imu_intrinsics", c.imu_intrinsics);
+  num("sigma_gyro_misalign", c.sigma_gyro_misalign);
+  num("sigma_accel_scale", c.sigma_accel_scale);
+  num("sigma_accel_misalign", c.sigma_accel_misalign);
   num("sigma_theta_ci", c.sigma_theta_ci);
   num("sigma_p_ci", c.sigma_p_ci);
   num("sigma_theta_s", c.sigma_theta_s);
@@ -170,6 +175,7 @@ inline Config loadConfig(const std::string& path) {
   cfg.imu.gyro_walk = imu["gyro_walk"].as<double>();
   cfg.imu.accel_walk = imu["accel_walk"].as<double>();
   cfg.imu.gyro_scale_walk = imu["gyro_scale_walk"].as<double>();
+  if (imu["gravity"]) cfg.imu.gravity = imu["gravity"].as<double>();
   cfg.imu.frequency = imu["frequency"].as<double>();
 
   // Estimator (Schmidt-MSCKF)
@@ -245,7 +251,8 @@ inline SchmidtMsckf::Params toEstimatorParams(const ImuConfig& imu, const Estima
            .sigma_accel = imu.noise_accel,
            .sigma_gyro_bias = imu.gyro_walk,
            .sigma_accel_bias = imu.accel_walk,
-           .sigma_gyro_scale = imu.gyro_scale_walk};
+           .sigma_gyro_scale = imu.gyro_scale_walk,
+           .gravity = imu.gravity};
   p.sigma_pixel = est.sigma_pixel;
   p.max_keyframes = est.max_keyframes;
   p.keyframe_min_overlap = est.keyframe_min_overlap;

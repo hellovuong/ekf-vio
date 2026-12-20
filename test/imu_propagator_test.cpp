@@ -214,6 +214,101 @@ TEST(ImuPropagatorTest, TransitionMatchesFiniteDifference) {
 }
 
 // ==========================================================================
+// IMU intrinsics (stage 4): with a full gyro matrix and a lower-triangular
+// accelerometer matrix, the 18 columns of Φ and the 12 columns of Γ match
+// finite differences of the nominal path over 1 s.  Large entries, so that a
+// missing (I + D) factor shows.
+// ==========================================================================
+TEST(ImuPropagatorTest, IntrinsicsTransitionMatchesFiniteDifference) {
+  const ekf_vio::sim::SimConfig cfg;
+  ekf_vio::sim::VioSimulator sim(cfg, ekf_vio::sim::defaultCamera(), 11U);
+  const double dt = sim.imuDt();
+  const int steps = 200;
+  std::vector<ImuData> stream;
+  stream.reserve(steps + 1);
+  for (int k = 0; k <= steps; ++k)
+    stream.push_back(sim.imu(k * dt));
+
+  ImuState x0 = sim.truth(0.0);
+  x0.s_g = Eigen::Vector3d(0.02, -0.03, 0.01);
+  x0.m_g << 0.01, -0.02, 0.015, 0.005, -0.01, 0.02;
+  x0.d_a << 0.02, -0.01, -0.03, 0.015, 0.01, 0.025;
+
+  using Gamma = ekf_vio::ImuGamma;
+  auto run = [&](const ImuState& start, ImuMat* Phi_total, Gamma* Gamma_total) {
+    ImuPropagator prop(defaultNoise());
+    ImuState x = start;
+    ImuState scratch = start;
+    prop.propagate(scratch, stream[0], dt);
+    if (Phi_total != nullptr) {
+      Phi_total->setIdentity();
+      Gamma_total->setZero();
+    }
+    for (int k = 1; k <= steps; ++k) {
+      // b_lin, s_lin at the start values: the columns of the perturbed runs are not used
+      const auto tr = prop.propagate(x, stream[static_cast<std::size_t>(k)], dt);
+      if (Phi_total != nullptr) {
+        *Gamma_total = (tr.Phi * *Gamma_total + tr.Gamma).eval();
+        *Phi_total = (tr.Phi * *Phi_total).eval();
+      }
+    }
+    return x;
+  };
+
+  ImuMat Phi;
+  Gamma G;
+  const ImuState x_nom = run(x0, &Phi, &G);
+
+  constexpr double eps = 1e-6;
+  ImuMat Phi_fd;
+  for (int j = 0; j < ERR_DIM; ++j) {
+    ImuVec d = ImuVec::Zero();
+    d(j) = eps;
+    const ImuState xp = run(boxplus(x0, d), nullptr, nullptr);
+    const ImuState xm = run(boxplus(x0, -d), nullptr, nullptr);
+    Phi_fd.col(j) = (boxminus(xp, x_nom) - boxminus(xm, x_nom)) / (2.0 * eps);
+  }
+  Gamma G_fd;
+  for (int j = 0; j < ekf_vio::IMU_INTRINSICS_DIM; ++j) {
+    ImuState xp = x0;
+    ImuState xm = x0;
+    if (j < 6) {
+      xp.m_g(j) += eps;
+      xm.m_g(j) -= eps;
+    } else {
+      xp.d_a(j - 6) += eps;
+      xm.d_a(j - 6) -= eps;
+    }
+    G_fd.col(j) = (boxminus(run(xp, nullptr, nullptr), x_nom) -
+                   boxminus(run(xm, nullptr, nullptr), x_nom)) /
+                  (2.0 * eps);
+  }
+  const double err_phi = (Phi - Phi_fd).cwiseAbs().maxCoeff();
+  const double err_gamma = (G - G_fd).cwiseAbs().maxCoeff();
+  RecordProperty("max_abs_err_phi", std::to_string(err_phi));
+  RecordProperty("max_abs_err_gamma", std::to_string(err_gamma));
+  EXPECT_LT(err_phi, 1e-4) << "Φ:\n" << Phi << "\nΦ_fd:\n" << Phi_fd;
+  EXPECT_LT(err_gamma, 1e-4) << "Γ:\n" << G << "\nΓ_fd:\n" << G_fd;
+  // The columns are not trivially zero
+  EXPECT_GT(G.cwiseAbs().maxCoeff(), 1e-2);
+}
+
+// Gravity magnitude from the parameters: free fall at 9.8077
+TEST(ImuPropagatorTest, GravityMagnitudeFromParameters) {
+  ImuPropagator::NoiseParams n = defaultNoise();
+  n.gravity = 9.8077;
+  ImuPropagator prop(n);
+  ImuState x;
+  ImuData imu{.timestamp = 0.0, .gyro = Eigen::Vector3d::Zero(), .accel = Eigen::Vector3d::Zero()};
+  for (int k = 1; k <= 200; ++k) {
+    imu.timestamp = k * 0.005;
+    prop.propagate(x, imu, 0.005);
+  }
+  EXPECT_NEAR(x.v.z(), -9.8077, 1e-9);
+  EXPECT_NEAR(x.T_wb.translation().z(), -0.5 * 9.8077, 1e-9);
+}
+
+// ==========================================================================
 // Q_d is a valid covariance: symmetric and positive semi-definite, and for a
 // tiny step Q_d ≈ GQGᵀ dt.
 // ==========================================================================

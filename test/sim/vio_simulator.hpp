@@ -25,6 +25,7 @@
 // ===========================================================================
 
 #include "ekf_vio/camera_model.hpp"
+#include "ekf_vio/imu_propagator.hpp"
 #include "ekf_vio/math_utils.hpp"
 #include "ekf_vio/msckf_math.hpp"
 #include "ekf_vio/types.hpp"
@@ -62,6 +63,9 @@ struct SimConfig {
   double sigma_pixel = 1.0;  // px, applied to u_l, v_l, u_r independently
 
   Eigen::Vector3d gyro_scale = Eigen::Vector3d::Zero();  // s_g, constant
+  // IMU intrinsics (see ImuState): off-diagonal gyro and lower-triangular accel entries
+  Eigen::Matrix<double, 6, 1> gyro_misalign = Eigen::Matrix<double, 6, 1>::Zero();
+  Eigen::Matrix<double, 6, 1> accel_matrix = Eigen::Matrix<double, 6, 1>::Zero();
 
   // Landmarks on a cylinder wall: radius, height range, count
   double wall_radius = 6.0;
@@ -162,6 +166,8 @@ class VioSimulator {
     x.b_g = b_g_;
     x.b_a = b_a_;
     x.s_g = cfg_.gyro_scale;
+    x.m_g = cfg_.gyro_misalign;
+    x.d_a = cfg_.accel_matrix;
     return x;
   }
 
@@ -175,9 +181,13 @@ class VioSimulator {
     const Eigen::Vector3d na(n(rng_), n(rng_), n(rng_));
     ImuData m;
     m.timestamp = t;
-    m.gyro = omegaBody(t).cwiseQuotient(Eigen::Vector3d::Ones() + cfg_.gyro_scale) + b_g_ +
-             (ng * cfg_.sigma_gyro / std::sqrt(dt));
-    m.accel = (rotation(t).inverse() * (acceleration(t) - math::gravity())) + b_a_ +
+    // ω = (I + D_g)(ω_m − b_g),  a = (I + D_a)(a_m − b_a)  solved for the readings
+    const Eigen::Matrix3d Tg = Eigen::Matrix3d::Identity() +
+                               ImuPropagator::gyroMatrix(cfg_.gyro_scale, cfg_.gyro_misalign);
+    const Eigen::Matrix3d Ta =
+        Eigen::Matrix3d::Identity() + ImuPropagator::accelMatrix(cfg_.accel_matrix);
+    m.gyro = Tg.lu().solve(omegaBody(t)) + b_g_ + (ng * cfg_.sigma_gyro / std::sqrt(dt));
+    m.accel = Ta.lu().solve(rotation(t).inverse() * (acceleration(t) - math::gravity())) + b_a_ +
               (na * cfg_.sigma_accel / std::sqrt(dt));
     const Eigen::Vector3d wg(n(rng_), n(rng_), n(rng_));
     const Eigen::Vector3d wa(n(rng_), n(rng_), n(rng_));

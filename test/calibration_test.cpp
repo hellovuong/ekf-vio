@@ -247,3 +247,57 @@ TEST(CalibrationTest, ConsiderModeNeverMovesTheMean) {
   // The estimated blocks did move
   EXPECT_NE(a.filter.timeOffset(), 0.0);
 }
+
+// IMU intrinsics (stage 4): injected off-diagonal gyro entries of 3e-3 and accelerometer
+// entries of 5e-3 are recovered under all-axis motion, within 3σ, with σ below half the prior.
+TEST(CalibrationTest, RecoversInjectedImuIntrinsics) {
+  sim::SimConfig cfg;
+  cfg.motion = sim::Motion::kRich;
+  cfg.duration = 60.0;
+  cfg.gyro_misalign << 3e-3, -3e-3, 3e-3, 3e-3, -3e-3, 3e-3;
+  cfg.accel_matrix << 5e-3, -5e-3, 5e-3, 5e-3, -5e-3, -5e-3;
+  SchmidtMsckf::Params p;
+  p.max_landmarks = 0;
+  p.calibration.imu_intrinsics = Mode::kEstimate;
+  // The filter starts from the truth's pose but with zero intrinsics
+  CalibRun a(cfg, nominalRig(), nominalRig(), 0.0, p, 12U);
+  {
+    ekf_vio::ImuState x0 = a.simu.truth(0.0);
+    x0.m_g.setZero();
+    x0.d_a.setZero();
+    a.filter.initialize(x0, ImuMat::Identity() * 1e-8);
+  }
+  EXPECT_EQ(a.filter.imuIntrinsicsDim(), ekf_vio::IMU_INTRINSICS_DIM);
+  EXPECT_EQ(a.filter.calibrationDim(), 0);
+  const Eigen::VectorXd sd0 = a.filter.imuIntrinsicsCovariance().diagonal().cwiseSqrt();
+  a.run(cfg.duration);
+  Eigen::VectorXd truth(ekf_vio::IMU_INTRINSICS_DIM);
+  truth << cfg.gyro_misalign, cfg.accel_matrix;
+  Eigen::VectorXd est(ekf_vio::IMU_INTRINSICS_DIM);
+  est << a.filter.state().m_g, a.filter.state().d_a;
+  const Eigen::VectorXd sd = a.filter.imuIntrinsicsCovariance().diagonal().cwiseSqrt();
+  for (int i = 0; i < ekf_vio::IMU_INTRINSICS_DIM; ++i) {
+    RecordProperty("err" + std::to_string(i), std::to_string(est(i) - truth(i)));
+    RecordProperty("sigma" + std::to_string(i), std::to_string(sd(i)));
+    EXPECT_LT(std::abs(est(i) - truth(i)), 3.0 * sd(i)) << i << " est " << est(i);
+    EXPECT_LT(sd(i), sd0(i) / 2.0) << i;
+  }
+}
+
+// No false information: with no rotation, the off-diagonal gyro entries see a zero rate and
+// cannot be observed (O(u_g) = 0 up to the bias); their variance must keep its prior.
+TEST(CalibrationTest, NoRotationLeavesGyroMisalignmentUnobserved) {
+  sim::SimConfig cfg;
+  cfg.motion = sim::Motion::kConstantVelocity;
+  SchmidtMsckf::Params p;
+  p.max_landmarks = 0;
+  p.calibration.imu_intrinsics = Mode::kEstimate;
+  CalibRun a(cfg, nominalRig(), nominalRig(), 0.0, p, 13U);
+  const Eigen::VectorXd v0 = a.filter.imuIntrinsicsCovariance().diagonal();
+  a.run(20.0);
+  const Eigen::VectorXd v1 = a.filter.imuIntrinsicsCovariance().diagonal();
+  for (int i = 0; i < 6; ++i) {
+    RecordProperty("ratio" + std::to_string(i), std::to_string(v1(i) / v0(i)));
+    EXPECT_GT(v1(i), 0.9 * v0(i)) << i;
+  }
+}

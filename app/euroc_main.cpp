@@ -56,6 +56,9 @@ constexpr std::array<const char*, msckf::kCalibDim> kCalibNames = {
     "th_s_z",  "p_s_x",   "p_s_y",   "p_s_z",  "t_d",    "fx0",    "fy0",    "cx0",
     "cy0",     "k10",     "k20",     "k30",    "k40",    "fx1",    "fy1",    "cx1",
     "cy1",     "k11",     "k21",     "k31",    "k41"};
+// IMU intrinsics: off-diagonal gyro (row, column) then lower-triangular accelerometer
+constexpr std::array<const char*, IMU_INTRINSICS_DIM> kImuIntrinsicsNames = {
+    "mg12", "mg13", "mg21", "mg23", "mg31", "mg32", "da11", "da21", "da22", "da31", "da32", "da33"};
 
 // Calibration estimate with its standard deviations, for comparing sequences and as a start
 // for a later run.  Rotations as rotation vectors of the full rotation (not of the offset).
@@ -92,6 +95,20 @@ void writeCalibration(const std::string& path, const SchmidtMsckf& est) {
   f << "]\n";
   f << "offset: " << vec(off) << "\n";
   f << "sigma: " << vec(sd) << "\n";
+  if (est.imuIntrinsicsDim() > 0) {
+    Eigen::VectorXd k(IMU_INTRINSICS_DIM);
+    k << est.state().m_g, est.state().d_a;
+    f << "# IMU intrinsics: gyro (I + D_g), D_g = diag(gyro scale) + these off-diagonal entries;\n"
+         "# accelerometer (I + D_a), D_a lower triangular\n";
+    f << "gyro_scale: " << vec(est.state().s_g) << "\n";
+    f << "imu_intrinsics_names: [";
+    for (std::size_t i = 0; i < kImuIntrinsicsNames.size(); ++i)
+      f << (i > 0 ? ", " : "") << kImuIntrinsicsNames[i];
+    f << "]\n";
+    f << "imu_intrinsics: " << vec(k) << "\n";
+    f << "imu_intrinsics_sigma: " << vec(est.imuIntrinsicsCovariance().diagonal().cwiseSqrt())
+      << "\n";
+  }
 }
 }  // namespace
 
@@ -235,6 +252,12 @@ int main(int argc, char** argv) {
           state_log << "," << pre << name;
       }
     }
+    if (estimator.imuIntrinsicsDim() > 0) {
+      for (const char* pre : {"c_", "sd_"}) {
+        for (const char* name : kImuIntrinsicsNames)
+          state_log << "," << pre << name;
+      }
+    }
     state_log << "\n";
     track_log << "# t,id,observations,outcome,rms_rejected,u,v,depth,rms,gamma,dof,promoted,"
                  "ru_l,rv_l,ru_r,rv_r\n";
@@ -261,6 +284,15 @@ int main(int argc, char** argv) {
       const Eigen::VectorXd sd = estimator.calibrationCovariance().diagonal().cwiseSqrt();
       for (Eigen::Index k = 0; k < c.size(); ++k)
         state_log << "," << c(k);
+      for (Eigen::Index k = 0; k < sd.size(); ++k)
+        state_log << "," << sd(k);
+    }
+    if (estimator.imuIntrinsicsDim() > 0) {
+      for (int k = 0; k < 6; ++k)
+        state_log << "," << s.m_g(k);
+      for (int k = 0; k < 6; ++k)
+        state_log << "," << s.d_a(k);
+      const Eigen::VectorXd sd = estimator.imuIntrinsicsCovariance().diagonal().cwiseSqrt();
       for (Eigen::Index k = 0; k < sd.size(); ++k)
         state_log << "," << sd(k);
     }
@@ -476,7 +508,7 @@ int main(int argc, char** argv) {
   log->info("Processed {} stereo frames, {} IMU samples", stereo_count, reader.numImu());
   log->info("Final pos: ({:.3f}, {:.3f}, {:.3f})", p_final.x(), p_final.y(), p_final.z());
   log->info("Trajectory saved to euroc_traj.csv");
-  if (estimator.calibrationDim() > 0) {
+  if (estimator.calibrationDim() > 0 || estimator.imuIntrinsicsDim() > 0) {
     const std::string path = log_dir.empty() ? "calibration.yaml" : log_dir + "/calibration.yaml";
     writeCalibration(path, estimator);
     log->info("Calibration saved to {}: t_d = {:.3f} ms", path, estimator.timeOffset() * 1e3);
