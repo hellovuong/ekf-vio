@@ -148,8 +148,17 @@ def read_csv(path):
     return np.array([int(r[0]) for r in rows], dtype=np.int64), [r[1:] for r in rows]
 
 
-def fit_velocity(t, p, half_window=3):
-    """Slope at each sample of a quadratic fitted to its neighbours."""
+VELOCITY_HALF_WINDOW = 3  # mocap samples on each side of the velocity fit (120 Hz: 25 ms)
+
+
+def fit_velocity(t, p, half_window=VELOCITY_HALF_WINDOW):
+    """Slope at each sample of a quadratic fitted to its neighbours.
+
+    Within half_window samples of either end the window is one-sided and the slope is an
+    extrapolation, which amplifies the mocap noise: the first sample of room 3 is about
+    1 mm off and gets 0.18 m/s instead of about 0.02 m/s.  ground_truth_at leaves out
+    those edges.
+    """
     v = np.zeros_like(p)
     for i in range(len(t)):
         lo, hi = max(0, i - half_window), min(len(t), i + half_window + 1)
@@ -183,7 +192,9 @@ def ground_truth_at(stamps, mocap_csv, max_gap):
     hi = np.clip(np.searchsorted(t, tc), 1, len(t) - 1)
     lo = hi - 1
     gap = t[hi] - t[lo]
-    ok = (tc >= t[0]) & (tc <= t[-1]) & (gap <= max_gap)
+    # Only where the velocity fit is centred (see fit_velocity)
+    k = VELOCITY_HALF_WINDOW
+    ok = (tc >= t[k]) & (tc <= t[-1 - k]) & (gap <= max_gap)
     w = ((tc - t[lo]) / gap)[:, None]
     state = np.hstack([(1 - w) * p[lo] + w * p[hi], slerp(q[lo], q[hi], w),
                        (1 - w) * v[lo] + w * v[hi]])
