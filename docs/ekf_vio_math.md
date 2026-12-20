@@ -1547,6 +1547,56 @@ EuRoC (60 s subsets, one run, ATE / RPE trans / RPE rot): V1_01 0.077 m / 2.41 c
 the prior, 0.076 m / 2.37 cm / 0.236° with it; V1_02 0.064 m / 2.23 cm / 0.195° and 0.061 m /
 2.09 cm / 0.174°. With `motion_prior.enabled: false` the output is identical to before.
 
+## 18. Keypoint Distribution
+
+Where the features are matters as much as how many there are. A feature constrains the pose along
+its own ray only, so a frame whose tracks bunch on one textured patch leaves the motion poorly
+determined in the directions that patch does not see (to first order, the information of the update
+is `Σ Hᵢᵀ Hᵢ / σ²` over the features, and features with similar bearings contribute nearly the same
+rows). The previous detector added the strongest FAST corners (threshold 20) only when fewer than
+`max_features / 2` tracks were left, so features gathered on high-contrast texture and the rest of
+the image stayed empty until the count halved.
+
+**Grid detection** (`tracker.grid`). Every frame the image is divided into 24 px cells. FAST runs
+with a low threshold (7), so that weak-texture cells have candidates, outside an 8 px disc around
+every tracked point and inside the fisheye detection mask. Corners are taken best first in two
+passes: first the best corner of every cell without a feature, then further corners up to
+`max_per_cell` = 2 per cell until `max_features`, each at least 8 px from every other point.
+
+**Ranking** by the Shi-Tomasi score, the smaller eigenvalue of the 2×2 gradient matrix
+`G = Σ ∇I ∇Iᵀ` over a 7×7 window, instead of the FAST response. The patch aligner's sub-pixel
+covariance is `σ² G⁻¹`, so `λ_min(G)` bounds its worst-direction error: the score ranks a corner
+by how well it can be tracked, which the FAST response (contrast around a circle) does not.
+
+**Results** (`config/tumvi_room.yaml`, with the motion prior of section 17; six starts each):
+
+| | room1 ATE | room2 ATE | room3 ATE | rooms RPE trans | magistrale 2 ATE | features | Track |
+|---|---|---|---|---|---|---|---|
+| Strongest corners | 0.073 ± 0.007 | 0.063 ± 0.007 | 0.078 ± 0.004 | 0.92 cm | 3.47 ± 0.57 | 200 | 5.9 ms |
+| Grid, FAST 20, FAST response | 0.052 ± 0.006 | 0.051 ± 0.009 | 0.059 ± 0.006 | 0.81 cm | | 150 | |
+| **Grid, FAST 7, Shi-Tomasi (default)** | 0.036 ± 0.004 | 0.044 ± 0.002 | 0.052 ± 0.002 | 0.72 cm | 3.19 ± 0.30 | 275 | 17.2 ms |
+
+Track: room 1, start 0, one run alone. EuRoC (60 s subsets, one run, ATE / RPE trans / RPE rot):
+V1_01 0.076 m / 2.37 cm / 0.236° → 0.051 m / 2.26 cm / 0.233°; V1_02 0.061 m / 2.09 cm / 0.174° →
+0.034 m / 2.00 cm / 0.141°.
+
+**Cost.** Tracking time about triples. It grows mostly in two places, measured on room 1: stereo matching, 4.0 → 7.0 ms, because there are more
+features and more of them have no right match (85 % matched against 96 %), so the curve search
+runs for them every frame; and the essential-matrix RANSAC, 1.4 → 5.8 ms. 70 % of the RANSAC time
+is in 120 frames (of 2,818) where fewer than half the tracks agree and RANSAC runs to its 1,000
+iteration limit, and 106 of those 120 frames follow an auto-exposure step (the image brightness
+changes by about 2×, the top 5 % of frame-to-frame changes), which breaks the brightness constancy
+of the optical flow; weak-texture tracks suffer most. Two fixes were tried and dropped:
+
+- Scaling the previous image by the exposure gain (ratio of median brightness over unsaturated
+  pixels; it fits the steps to 0.6-4 grey levels, against 3-10 for matching mean and spread) cut
+  tracking to 10.9 ms but made the rooms worse (0.045 / 0.049 / 0.059 m), plausibly because
+  8-bit scaling by 0.4 loses gradient resolution and tracks that survive the step carry a bias.
+- Capping RANSAC at 200 iterations saved little time and made room 1 worse (0.039 m).
+
+Stage 3 (predicted left-right matches, left-only retry every few frames) targets the stereo
+time, and a gain-invariant patch aligner (ECC, stage 4) the exposure steps.
+
 ---
 
 *Source references: `src/imu_propagator.cpp`, `src/msckf_math.cpp`, `src/schmidt_msckf.cpp`,

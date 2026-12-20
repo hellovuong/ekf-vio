@@ -24,7 +24,8 @@ namespace ekf_vio {
 StereoTracker::StereoTracker(StereoCamera cam, const Params& p)
     : cam_(std::move(cam)),
       params_(p),
-      fast_detector_(cv::FastFeatureDetector::create(p.fast_threshold)) {}
+      fast_detector_(cv::FastFeatureDetector::create(p.fast_threshold)),
+      grid_detector_(cv::FastFeatureDetector::create(p.grid.fast_threshold)) {}
 
 // ---------------------------------------------------------------------------
 std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat& img_right) {
@@ -172,7 +173,16 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
   auto valid_count = std::ranges::count_if(status_temporal, [](auto s) { return s > 0; });
 
   std::vector<cv::Point2f> new_pts;
-  if (valid_count < params_.max_features / 2) {
+  if (params_.grid.enabled) {
+    std::vector<cv::Point2f> tracked;
+    tracked.reserve(static_cast<std::size_t>(valid_count));
+    for (std::size_t i = 0; i < status_temporal.size(); ++i) {
+      if (status_temporal[i] != 0) tracked.push_back(curr_pts[i]);
+    }
+    detectGrid(img_left, tracked, new_pts);
+    get_logger()->debug("[Tracker] grid detect: {} new features (tracked={})", new_pts.size(),
+                        valid_count);
+  } else if (valid_count < params_.max_features / 2) {
     detectNew(img_left, new_pts);
     get_logger()->debug("[Tracker] detect new: {} new features (tracked={} < threshold={})",
                         new_pts.size(), valid_count, params_.max_features / 2);
@@ -349,6 +359,114 @@ void StereoTracker::detectNew(const cv::Mat& img, std::vector<cv::Point2f>& pts)
 
   for (int i = 0; i < take; ++i) {
     pts.push_back(kps[i].pt);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+namespace {
+// Smaller eigenvalue of the 2×2 gradient matrix G = Σ ∇I ∇Iᵀ over a 7×7 window (Shi-Tomasi).
+// It bounds the sub-pixel error of the patch aligner, whose covariance is σ² G⁻¹.
+float minEigenvalue(const cv::Mat& img, const cv::Point2f& pt) {
+  constexpr int kHalf = 3;
+  const int x = cvRound(pt.x);
+  const int y = cvRound(pt.y);
+  if (x < kHalf + 1 || y < kHalf + 1 || x >= img.cols - kHalf - 1 || y >= img.rows - kHalf - 1) {
+    return 0.0f;
+  }
+  double a = 0.0;
+  double b = 0.0;
+  double c = 0.0;
+  for (int v = y - kHalf; v <= y + kHalf; ++v) {
+    const auto* up = img.ptr<uchar>(v - 1);
+    const auto* row = img.ptr<uchar>(v);
+    const auto* down = img.ptr<uchar>(v + 1);
+    for (int u = x - kHalf; u <= x + kHalf; ++u) {
+      const double ix = 0.5 * (row[u + 1] - row[u - 1]);
+      const double iy = 0.5 * (down[u] - up[u]);
+      a += ix * ix;
+      b += ix * iy;
+      c += iy * iy;
+    }
+  }
+  return static_cast<float>(0.5 * ((a + c) - std::sqrt(((a - c) * (a - c)) + (4.0 * b * b))));
+}
+}  // namespace
+
+// Two passes over the corners, best first: pass 1 takes the best corner of every cell that has
+// no feature yet; pass 2 fills up to max_features with at most max_per_cell per cell.  Every
+// corner keeps min_distance from the tracked points and from the corners already taken.
+void StereoTracker::detectGrid(const cv::Mat& img, const std::vector<cv::Point2f>& tracked,
+                               std::vector<cv::Point2f>& pts) {
+  const auto& gp = params_.grid;
+  const auto n_tracked = static_cast<int>(tracked.size());
+  if (n_tracked >= params_.max_features || gp.cell <= 0) return;
+  const auto need = static_cast<std::size_t>(params_.max_features - n_tracked);
+  const int gw = (img.cols + gp.cell - 1) / gp.cell;
+  const int gh = (img.rows + gp.cell - 1) / gp.cell;
+  const auto cellOf = [&](const cv::Point2f& p) {
+    const int cx = std::clamp(static_cast<int>(p.x) / gp.cell, 0, gw - 1);
+    const int cy = std::clamp(static_cast<int>(p.y) / gp.cell, 0, gh - 1);
+    return (static_cast<std::size_t>(cy) * static_cast<std::size_t>(gw)) +
+           static_cast<std::size_t>(cx);
+  };
+
+  cv::Mat mask = circle_mask_.empty() || circle_mask_.size() != img.size()
+                     ? cv::Mat(cv::Mat::ones(img.size(), CV_8U) * 255)
+                     : circle_mask_.clone();
+  std::vector<int> occupied(static_cast<std::size_t>(gw) * static_cast<std::size_t>(gh), 0);
+  const int radius = static_cast<int>(std::ceil(gp.min_distance));
+  for (const auto& p : tracked) {
+    ++occupied[cellOf(p)];
+    cv::circle(mask, p, radius, 0, -1);
+  }
+
+  std::vector<cv::KeyPoint> kps;
+  grid_detector_->detect(img, kps, mask);
+  if (gp.shi_tomasi) {
+    for (auto& k : kps)
+      k.response = minEigenvalue(img, k.pt);
+  }
+  std::ranges::sort(kps, [](const auto& a, const auto& b) { return a.response > b.response; });
+
+  // Distance test against the corners taken so far, through a coarse bucket grid of size
+  // min_distance so that each test looks at 3×3 buckets only.
+  const double d2_min = gp.min_distance * gp.min_distance;
+  const int bs = std::max(1, radius);
+  const int bw = (img.cols + bs - 1) / bs;
+  const int bh = (img.rows + bs - 1) / bs;
+  std::vector<std::vector<cv::Point2f>> buckets(static_cast<std::size_t>(bw) *
+                                                static_cast<std::size_t>(bh));
+  const auto farEnough = [&](const cv::Point2f& p) {
+    const int bx = static_cast<int>(p.x) / bs;
+    const int by = static_cast<int>(p.y) / bs;
+    for (int y = std::max(0, by - 1); y <= std::min(bh - 1, by + 1); ++y) {
+      for (int x = std::max(0, bx - 1); x <= std::min(bw - 1, bx + 1); ++x) {
+        const std::size_t b = (static_cast<std::size_t>(y) * static_cast<std::size_t>(bw)) +
+                              static_cast<std::size_t>(x);
+        for (const auto& q : buckets[b]) {
+          const cv::Point2f d = p - q;
+          if ((d.x * d.x) + (d.y * d.y) < d2_min) return false;
+        }
+      }
+    }
+    return true;
+  };
+
+  std::vector<uchar> used(kps.size(), 0);
+  for (int pass = 0; pass < 2 && pts.size() < need; ++pass) {
+    for (std::size_t i = 0; i < kps.size() && pts.size() < need; ++i) {
+      if (used[i] != 0 || kps[i].response <= 0.0f) continue;
+      int& n = occupied[cellOf(kps[i].pt)];
+      if ((pass == 0 && n > 0) || n >= gp.max_per_cell) continue;
+      if (!farEnough(kps[i].pt)) continue;
+      used[i] = 1;
+      ++n;
+      pts.push_back(kps[i].pt);
+      const auto bx = static_cast<std::size_t>(static_cast<int>(kps[i].pt.x) / bs);
+      const auto by = static_cast<std::size_t>(static_cast<int>(kps[i].pt.y) / bs);
+      buckets[(by * static_cast<std::size_t>(bw)) + bx].push_back(kps[i].pt);
+    }
   }
 }
 

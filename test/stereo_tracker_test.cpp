@@ -619,3 +619,106 @@ TEST(StereoTrackerPrior, BadPriorFallsBackToTheFullFlow) {
   EXPECT_GT(fallback, 0);
   EXPECT_GE(good, reference - 2);
 }
+
+// ---------------------------------------------------------------------------
+// Grid detection: features spread over weak texture instead of bunching on strong texture
+// ---------------------------------------------------------------------------
+namespace {
+
+// Blurred noise; full contrast in the top-left quadrant, 1/8 of it elsewhere, so FAST at 20
+// fires almost only in the quadrant and FAST at 7 everywhere.
+void makeUnevenTexture(int w, int h, int disparity_px, cv::Mat& left, cv::Mat& right) {
+  cv::Mat noise(h, w, CV_8U);
+  cv::RNG rng(11);
+  rng.fill(noise, cv::RNG::UNIFORM, 0, 255);
+  cv::Mat f;
+  cv::GaussianBlur(noise, f, cv::Size(0, 0), 1.0);
+  f.convertTo(f, CV_32F);
+  const cv::Mat gain(h, w, CV_32F, cv::Scalar(0.125f));
+  gain(cv::Rect(0, 0, w / 2, h / 2)).setTo(1.0f);
+  const cv::Mat out = 128.0f + (f - 128.0f).mul(gain) * 2.0f;
+  out.convertTo(left, CV_8U);
+  right = cv::Mat(h, w, CV_8U, cv::Scalar(128));
+  left.colRange(disparity_px, w).copyTo(right.colRange(0, w - disparity_px));
+}
+
+struct Spread {
+  double cells_used;  // fraction of 24 px cells (right of the disparity strip) with a feature
+  double min_dist;    // smallest distance between two features [px]
+};
+
+Spread spreadOf(const std::vector<ekf_vio::Feature>& features, int w, int h, int x0) {
+  constexpr int kCell = 24;
+  const int gw = (w - x0) / kCell;
+  const int gh = h / kCell;
+  std::vector<int> n(static_cast<std::size_t>(gw) * static_cast<std::size_t>(gh), 0);
+  double dmin = 1e9;
+  for (std::size_t i = 0; i < features.size(); ++i) {
+    const int cx = (static_cast<int>(features[i].u_l) - x0) / kCell;
+    const int cy = static_cast<int>(features[i].v_l) / kCell;
+    if (cx >= 0 && cy >= 0 && cx < gw && cy < gh) {
+      ++n[(static_cast<std::size_t>(cy) * static_cast<std::size_t>(gw)) +
+          static_cast<std::size_t>(cx)];
+    }
+    for (std::size_t j = 0; j < i; ++j) {
+      dmin = std::min(
+          dmin, std::hypot(features[i].u_l - features[j].u_l, features[i].v_l - features[j].v_l));
+    }
+  }
+  const auto used = std::ranges::count_if(n, [](int c) { return c > 0; });
+  return {.cells_used = static_cast<double>(used) / static_cast<double>(n.size()),
+          .min_dist = dmin};
+}
+
+}  // namespace
+
+TEST(StereoTrackerGrid, SpreadsFeaturesOverWeakTexture) {
+  constexpr int kW = 640;
+  constexpr int kH = 480;
+  constexpr int kDisparity = 12;
+  cv::Mat left;
+  cv::Mat right;
+  makeUnevenTexture(kW, kH, kDisparity, left, right);
+
+  ekf_vio::StereoTracker::Params p;
+  p.max_features = 600;  // more than the 26 × 20 cells
+  p.use_lk_stereo = true;
+
+  ekf_vio::StereoTracker strongest(makeCamera(), p);
+  const Spread before = spreadOf(strongest.track(left, right), kW, kH, 2 * kDisparity);
+
+  p.grid.enabled = true;
+  ekf_vio::StereoTracker grid(makeCamera(), p);
+  const auto features = grid.track(left, right);
+  const Spread after = spreadOf(features, kW, kH, 2 * kDisparity);
+
+  EXPECT_LT(before.cells_used, 0.4);  // strongest corners: mostly the bright quadrant
+  EXPECT_GT(after.cells_used, 0.9);
+  EXPECT_GE(after.min_dist, p.grid.min_distance - 1e-3);
+}
+
+TEST(StereoTrackerGrid, RefillsEveryFrameOnlyWhereFeaturesAreMissing) {
+  constexpr int kW = 640;
+  constexpr int kH = 480;
+  cv::Mat left;
+  cv::Mat right;
+  makeUnevenTexture(kW, kH, 12, left, right);
+
+  ekf_vio::StereoTracker::Params p;
+  p.max_features = 600;
+  p.use_lk_stereo = true;
+  p.grid.enabled = true;
+  ekf_vio::StereoTracker tracker(makeCamera(), p);
+  const auto first = tracker.track(left, right);
+  const auto second = tracker.track(left, right);  // same image: everything is tracked
+
+  std::unordered_set<int> first_ids;
+  for (const auto& f : first)
+    first_ids.insert(f.id);
+  const auto kept =
+      std::ranges::count_if(second, [&](const auto& f) { return first_ids.contains(f.id); });
+  EXPECT_GT(static_cast<double>(kept), 0.95 * static_cast<double>(first.size()));
+  // A static image has no new free cells: the second frame adds little
+  EXPECT_LT(tracker.lastStats().detected, static_cast<int>(first.size()) / 10);
+  EXPECT_GE(spreadOf(second, kW, kH, 24).min_dist, p.grid.min_distance - 1e-3);
+}

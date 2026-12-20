@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased: keypoint distribution (frontend stage 2)
+
+- **Grid detection** (`tracker.grid`, on in both shipped configs): every frame the best corner of
+  each empty 24 px cell, from FAST at threshold 7 so weak-texture cells take part, ranked by the
+  Shi-Tomasi score (smaller eigenvalue of the gradient matrix, which bounds the aligner's
+  sub-pixel error), at most 2 per cell and 8 px from every other point. Off: the previous
+  detector (strongest corners when fewer than `max_features / 2` are tracked).
+- **Result** (`docs/ekf_vio_math.md` §18): TUM-VI rooms 1–3, six starts, ATE 0.073 / 0.063 / 0.078
+  → 0.036 / 0.044 / 0.052 m, RPE trans 0.92 → 0.72 cm; magistrale 2 3.47 ± 0.57 → 3.19 ± 0.30 m;
+  EuRoC V1_01 0.076 → 0.051 m, V1_02 0.061 → 0.034 m.
+- **Cost:** tracking time about triples (5.9 → 17.2 ms on room 1: more stereo searches; RANSAC at its iteration limit in
+  frames after auto-exposure steps). Stages 3 and 4 target it.
+
 ## Unreleased: motion prior for the tracker (frontend stage 1)
 
 - **Predicted optical flow.** The runner predicts the left camera's motion from the filter state

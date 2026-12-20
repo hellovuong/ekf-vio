@@ -80,6 +80,7 @@ struct TrackerConfig {
   // and the epipolar-arc gate instead of RANSAC.  See StereoTracker::Params::Prior.
   bool motion_prior = false;  // a config without the block keeps the previous behaviour
   StereoTracker::Params::Prior prior;
+  StereoTracker::Params::Grid grid;
 };
 
 struct InitialCovarianceConfig {
@@ -249,6 +250,15 @@ inline Config loadConfig(const std::string& path) {
     cfg.tracker.epipolar_thresh_px = tr["epipolar_thresh_px"].as<double>();
   if (tr["min_zncc"]) cfg.tracker.min_zncc = tr["min_zncc"].as<double>();
   if (tr["max_detect_theta"]) cfg.tracker.max_detect_theta = tr["max_detect_theta"].as<double>();
+  if (const auto& gd = tr["grid"]) {
+    auto& g = cfg.tracker.grid;
+    if (gd["enabled"]) g.enabled = gd["enabled"].as<bool>();
+    if (gd["cell"]) g.cell = gd["cell"].as<int>();
+    if (gd["fast_threshold"]) g.fast_threshold = gd["fast_threshold"].as<int>();
+    if (gd["max_per_cell"]) g.max_per_cell = gd["max_per_cell"].as<int>();
+    if (gd["min_distance"]) g.min_distance = gd["min_distance"].as<double>();
+    if (gd["shi_tomasi"]) g.shi_tomasi = gd["shi_tomasi"].as<bool>();
+  }
   if (const auto& mp = tr["motion_prior"]) {
     auto& pr = cfg.tracker.prior;
     if (mp["enabled"]) cfg.tracker.motion_prior = mp["enabled"].as<bool>();
@@ -319,6 +329,7 @@ inline StereoTracker::Params toTrackerParams(const TrackerConfig& tc) {
   p.guided.min_zncc = tc.min_zncc;
   p.max_detect_theta = tc.max_detect_theta;
   p.prior = tc.prior;
+  p.grid = tc.grid;
   return p;
 }
 
