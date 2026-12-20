@@ -8,8 +8,10 @@
 #include "ekf_vio/msckf_math.hpp"
 #include "ekf_vio/types.hpp"
 
+#include <array>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -52,9 +54,66 @@ namespace ekf_vio {
 //  Keyframes give the long baseline; the newest frames give a correction at
 //  every frame, also when the camera stands still.  An ordinary frame leaves
 //  together with the next one (a pair), so one more clone may be waiting.
+//
+//  First-estimate contract (FEJ++)
+//  -------------------------------
+//  N spans the four directions that stereo-inertial measurements cannot see: a global
+//  translation (3 columns) and a rotation about gravity (1 column).  With ĝ = e_z, the
+//  gravity axis, and rotations perturbed on the right, the rows of N per state block are
+//
+//    block                    rows of N [δp_glob | yaw]   first estimate x̄, held in
+//    IMU p                    [ I | ĝ×p̄ ]                 imu_.first: the IMU state as last
+//    IMU v                    [ 0 | ĝ×v̄ ]                   predicted, before any update; set
+//    IMU θ                    [ 0 | R̄ᵀĝ ]                   at every predict step
+//    IMU b_g, b_a, s_g        0                           none (see (*))
+//    IMU intrinsics m_g, d_a  0                           none (see (*))
+//    calibration (29)         0                           none: current estimates
+//    clone (p_i, θ_i)         as IMU p, θ at T̄_i          Clone::pose.first, set at cloning
+//                                                         from imu_.first
+//    landmark p_f             [ I | ĝ×p̄_f ]               Landmark::point.first, the triangulated
+//                                                         point the promotion linearised at
+//    track feature p_f        [ I | ĝ×p_f ]               not stored: the local triangulation,
+//                                                         used once and marginalised by the QR
+//
+//  Every Jacobian factor that multiplies a non-zero row of N is evaluated at the first
+//  estimates x̄.  Then, exactly (up to rounding),
+//    Φ_k N(x̄_k) = N(x̄_k+1)   at every predict step (ImuPropagator::applyFirstEstimates),
+//    H N(x̄) = 0               for every stacked update row, after projection and compression,
+//    A N(x̄) = N(x̄')          when a clone or a landmark is added, A the augmentation map,
+//  and removing a state removes its rows of N.  The projection Jacobian J_π, the residual and
+//  the calibration columns use current estimates: J_π multiplies from the left and the
+//  calibration rows of N are zero, so the identities still hold.  A block with a zero row
+//  needs no first estimate.  The test view (linearizationView, setLinearizationRecorder)
+//  exposes x̄ and the matrices of each step so the identities are checked at every step.
+//
+//  (*) Beyond FEJ++: the bias, scale and intrinsics columns of Φ and Γ are evaluated at a
+//  point held for the whole run (ImuPropagator::LinPoint, imu_lin_), which keeps the
+//  constant-rate direction of bias against scale fixed.  It does not enter N.
+//
+//  A new state block needs a row in this table, an entry in StateBlock and a case in
+//  unobservableDirections; that switch has no default, so the compiler asks for the case.
 // ===========================================================================
 class SchmidtMsckf {
  public:
+  // A state value and its first estimate, the linearisation point of every Jacobian factor that
+  // multiplies its rows of N (see the contract above).
+  template <typename T>
+  struct Estimate {
+    T value;
+    T first;
+  };
+
+  // State blocks in the order of P
+  enum class StateBlock : std::uint8_t {
+    kImu,            // p, v, θ, b_g, b_a, s_g (ERR_DIM)
+    kImuIntrinsics,  // m_g, d_a (0 or IMU_INTRINSICS_DIM)
+    kCalibration,    // camera rig and time offset (0 or msckf::kCalibDim)
+    kClone,          // 6 per clone
+    kLandmark,       // 3 per Schmidt landmark
+  };
+  static constexpr std::array<StateBlock, 5> kStateLayout = {
+      StateBlock::kImu, StateBlock::kImuIntrinsics, StateBlock::kCalibration, StateBlock::kClone,
+      StateBlock::kLandmark};
   // Online calibration of the camera rig and the camera-IMU time offset.  Each block has a mode:
   //   kFixed     the config value is a constant (no state; the default, today's behaviour);
   //   kConsider  a state with its prior: its uncertainty enters every innovation covariance,
@@ -132,14 +191,14 @@ class SchmidtMsckf {
   // the image time).
   void update(const std::vector<Feature>& features);
 
-  [[nodiscard]] const ImuState& state() const { return imu_; }
+  [[nodiscard]] const ImuState& state() const { return imu_.value; }
   [[nodiscard]] const Eigen::MatrixXd& covariance() const { return P_; }
   [[nodiscard]] ImuMat imuCovariance() const { return P_.topLeftCorner<ERR_DIM, ERR_DIM>(); }
   [[nodiscard]] int numClones() const { return static_cast<int>(clones_.size()); }
   // Both throw std::out_of_range for an index outside [0, numClones()) or
   // [0, numLandmarks()) (a negative index wraps to a huge one).
   [[nodiscard]] Sophus::SE3d clonePose(int i) const {
-    return clones_.at(static_cast<std::size_t>(i)).T_wb;
+    return clones_.at(static_cast<std::size_t>(i)).pose.value;
   }
   // Frame number of clone i (0 = first frame); increasing in i
   [[nodiscard]] int cloneId(int i) const { return clones_.at(static_cast<std::size_t>(i)).id; }
@@ -153,7 +212,7 @@ class SchmidtMsckf {
   }
   [[nodiscard]] int numLandmarks() const { return static_cast<int>(landmarks_.size()); }
   [[nodiscard]] Eigen::Vector3d landmarkPosition(int j) const {
-    return landmarks_.at(static_cast<std::size_t>(j)).p_w;
+    return landmarks_.at(static_cast<std::size_t>(j)).point.value;
   }
   [[nodiscard]] Eigen::Matrix3d landmarkCovariance(int j) const {
     if (j < 0 || j >= numLandmarks())
@@ -208,6 +267,7 @@ class SchmidtMsckf {
     int landmark_obs = 0;           // landmark observations this frame
     int landmark_obs_accepted = 0;  // passed the χ² gate
     int landmarks_removed = 0;      // lost or rejected this frame
+    int pair_tracks_accepted = 0;   // residuals of pairs of leaving ordinary frames used
   };
   [[nodiscard]] const UpdateStats& lastStats() const { return stats_; }
 
@@ -254,12 +314,49 @@ class SchmidtMsckf {
     return landmark_diagnostics_;
   }
 
+  // ---- Test view of the first-estimate contract ---------------------------
+  // Current values and first estimates of every block with rows in N, and the sizes of the
+  // blocks without, in the order of P.
+  struct LinearizationView {
+    Estimate<ImuState> imu;
+    Eigen::Index imu_intrinsics_dim = 0;
+    Eigen::Index calib_dim = 0;
+    std::vector<Estimate<Sophus::SE3d>> clones;        // window order
+    std::vector<Estimate<Eigen::Vector3d>> landmarks;  // landmark order
+    [[nodiscard]] Eigen::Index dim() const;
+  };
+  [[nodiscard]] LinearizationView linearizationView() const;
+  // N(x̄) at the first estimates of `view`, over the full state (view.dim() × 4); columns:
+  // global translation x, y, z, then yaw about ĝ = e_z.
+  [[nodiscard]] static Eigen::MatrixXd unobservableDirections(const LinearizationView& view);
+
+  // One step of the filter as a linear map of the error state:
+  //   kPredict  M = Φ (n × n), the full transition, IMU intrinsics columns included
+  //   kAugment  M = A (n' × n): the error state after a clone or a landmark is added is
+  //             A δx plus noise independent of δx
+  //   kUpdate   M = H (m × n), the stacked rows of the update after projection and compression
+  //   kRemove   M = the selection (n' × n) that deletes a clone or a landmark
+  // The contract asks  M N(before) = N(after)  for kPredict, kAugment, kRemove and
+  // M N(before) = 0 for kUpdate.
+  struct LinearizationStep {
+    enum class Kind : std::uint8_t { kPredict, kAugment, kUpdate, kRemove };
+    Kind kind = Kind::kPredict;
+    StateBlock block = StateBlock::kImu;  // kAugment, kRemove: the block added or removed
+    bool keyframe = false;                // kRemove of a clone: it was a keyframe
+    Eigen::MatrixXd M;
+    LinearizationView before;
+    LinearizationView after;
+  };
+  using LinearizationRecorder = std::function<void(const LinearizationStep&)>;
+  // For tests only.  Empty (the default): nothing is formed and nothing is called.  The
+  // recorder does not change the estimate.
+  void setLinearizationRecorder(LinearizationRecorder recorder) { recorder_ = std::move(recorder); }
+
  private:
   struct Clone {
-    int id = 0;  // monotonically increasing frame id
-    Sophus::SE3d T_wb;
-    Sophus::SE3d T_fej;  // first estimate, the linearisation point of its Jacobians
-    double time = 0.0;   // [s] since initialize()
+    int id = 0;                   // monotonically increasing frame id
+    Estimate<Sophus::SE3d> pose;  // T_wb; first: the predicted pose at cloning
+    double time = 0.0;            // [s] since initialize()
     bool keyframe = false;
     std::unordered_map<int, Eigen::Vector3d> points;  // feature id → stereo point p_c
   };
@@ -272,8 +369,9 @@ class SchmidtMsckf {
   using Track = std::vector<TrackObs>;
   struct Landmark {
     int feature_id = 0;
-    Eigen::Vector3d p_w;    // fixed: Schmidt states are never corrected
-    Eigen::Vector3d p_fej;  // point its initial Jacobians were evaluated at
+    // value: p_w, fixed (Schmidt states are never corrected); first: the triangulated point
+    // its initial Jacobians were evaluated at
+    Estimate<Eigen::Vector3d> point;
   };
   // What the window management of one frame will do
   struct WindowPlan {
@@ -356,8 +454,8 @@ class SchmidtMsckf {
   Params params_;
   ImuPropagator propagator_;
 
-  ImuState imu_;
-  ImuState imu_fej_;  // IMU state as last predicted, before any update
+  // value: the estimate; first: the IMU state as last predicted, before any update
+  Estimate<ImuState> imu_;
   // First estimates of the bias and intrinsics columns of Φ and Γ (see ImuPropagator::LinPoint)
   ImuPropagator::LinPoint imu_lin_;
   std::deque<Clone> clones_;
@@ -371,6 +469,9 @@ class SchmidtMsckf {
   bool diagnostics_enabled_ = false;
   std::vector<TrackDiagnostic> diagnostics_;
   std::vector<LandmarkDiagnostic> landmark_diagnostics_;
+  LinearizationRecorder recorder_;
+  void record(LinearizationStep::Kind kind, StateBlock block, Eigen::MatrixXd M,
+              LinearizationView before, bool keyframe = false) const;
 };
 
 }  // namespace ekf_vio
