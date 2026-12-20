@@ -97,6 +97,12 @@ class ImuPropagator {
 
   // Forget the buffered previous reading (next step uses zero-order hold).
   void reset() { has_prev_imu_ = false; }
+  // Set the buffered previous reading without a step: the next propagate() interpolates from
+  // it.  For an interval that starts at a known reading (preintegration).
+  void prime(const ImuData& imu) {
+    prev_imu_ = imu;
+    has_prev_imu_ = true;
+  }
 
   // Continuous-time error-state Jacobian F (18×18) at rotation R, for the corrected
   // readings omega_c = (I + D_g)(ω_meas − b_g) and a_c = (I + D_a)(a_meas − b_a).

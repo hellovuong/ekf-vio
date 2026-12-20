@@ -81,6 +81,8 @@ add_library(ekf_vio_core
     src/guided_matcher.cpp
     src/imu_propagator.cpp
     src/static_initializer.cpp
+    src/imu_preintegration.cpp
+    src/dynamic_initializer.cpp
     src/msckf_math.cpp
     src/schmidt_msckf.cpp
     src/stereo_tracker.cpp
@@ -200,6 +202,14 @@ if(BUILD_TESTING)
 
   # Start from rest: estimate, covariance and detection (1000-start Monte Carlo)
   ekf_vio_add_gtest(static_initializer_test)
+
+  # Preintegrated IMU readings: bias Jacobians and covariance (Monte Carlo)
+  ekf_vio_add_gtest(imu_preintegration_test)
+  target_include_directories(imu_preintegration_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test)
+
+  # Start in motion: solver accuracy and covariance on simulated handheld motion
+  ekf_vio_add_gtest(dynamic_initializer_test)
+  target_include_directories(dynamic_initializer_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test)
 
   # Monte Carlo NEES tool on the synthetic simulator (not a test; run by hand)
   add_executable(sim_nees test/sim/sim_nees_main.cpp)

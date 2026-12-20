@@ -1228,7 +1228,104 @@ features of the rest window or is restarted with the filter makes no difference 
 0.025 m against 0.084 ± 0.028 m), nor does restarting it 1 s after a ground-truth start (0.076 ±
 0.020 m).
 
-A start in motion (all TUM-VI sequences) needs the dynamic path, which is not implemented yet.
+A start in motion (all TUM-VI sequences) needs the dynamic path (§11.2).
+
+### 11.2 Start in motion: preintegration and the solver
+
+Not connected to the runner yet: the solver below is tested on simulated motion only. The keyframe
+poses it needs (stereo PnP over the first 2 s) are the next step.
+
+**Preintegrated readings** (`ImuPreintegrator`; Forster et al., RSS 2015). Between two keyframes
+`i`, `j`:
+
+```
+R_j = R_i ΔR
+v_j = v_i + g Δt + R_i Δv
+p_j = p_i + v_i Δt + ½ g Δt² + R_i Δp
+```
+
+`ΔR, Δv, Δp` depend on the readings and the biases only, so a solver that changes `v_i`, `g` or
+`R_i` never integrates again. They are the end state of the filter's own `ImuPropagator` started at
+`(R, v, p) = (I, 0, 0)` with gravity off: the same RK4 on interpolated readings (§3) and the same
+intrinsics model. The paper's discrete step holds each reading for one sample; on a handheld motion
+at 200 Hz that costs 0.30° in 1 s against 7·10⁻⁴° for RK4 (gyro noise: 0.01°). With the chained `Φ`
+and `Q` of that run and the error-state order of §2:
+
+```
+J   = Φ[p v θ ; b_g b_a]     ∂(Δp, Δv, Δθ)/∂(b_g, b_a)
+cov = Q[p v θ ; p v θ]
+ΔR(b) = ΔR Exp(J_θ δb),  Δv(b) = Δv + J_v δb,  Δp(b) = Δp + J_p δb      (δb = b − b̄)
+```
+
+Checked: `J` against central differences of a full re-integration, relative error below 10⁻⁴ per
+block for 0.05 to 0.5 s; `cov` against 5000 noisy runs, diagonal within 10 %, mean NEES 1.0 ± 0.15;
+the first-order bias correction for `|b_g| = 0.037 rad/s`, `|b_a| = 0.11 m/s²` over 0.1 s leaves
+1.6·10⁻⁵ m/s, 40 × below the accel noise of the interval.
+
+**Solver** (`DynamicInitializer`). Input: keyframe poses `(R̃_i, p̃_i)` in the first body frame `b0`
+(metric: stereo) and the preintegrations between them. Unknowns, in `b0`: `v_0 … v_N`, `g`, `b_g`,
+`b_a`. Residuals per pair:
+
+```
+r_R = Log( ΔR(b_g)ᵀ R̃_iᵀ R̃_j )
+r_v = R̃_iᵀ (v_j − v_i − g Δt) − Δv(b)
+r_p = R̃_iᵀ (p̃_j − p̃_i − v_i Δt − ½ g Δt²) − Δp(b)
+```
+
+1. `b_g` from `r_R` alone (three unknowns).
+2. `v_i`, `g` from `r_v`, `r_p`, which are linear in them. `‖g‖` is free here; it must come out
+   within 0.5 m/s² of the known magnitude or the window is refused.
+3. Gauss-Newton on everything with `‖g‖` fixed, `g = Exp(E α) g₀` (`E`: two unit vectors normal to
+   `g₀`), and Gaussian priors on the biases.
+4. World: `z` along `−g`, yaw by the smallest rotation of `b0`, origin at the last keyframe.
+
+**Noise of the residuals.** With `R̃_i = R_i Exp(ε_i)`, `p̃_i = p_i + η_i` (`ε_0 = η_0 = 0`), to first
+order
+
+```
+r_p ← [Δp]× ε_i + R_iᵀ(η_j − η_i),    r_v ← [Δv]× ε_i,    r_R ← ε_j − ΔRᵀ ε_i
+C = blockdiag(cov_i) + G Σ_e Gᵀ        (block tridiagonal: neighbouring pairs share a pose)
+```
+
+The shared pose error matters. Over 0.1 s the IMU contributes 4·10⁻⁵ m to `r_p` and vision 4·10⁻³ m,
+so vision dominates; and the pose errors telescope (the rotation over the whole window is known to
+`√2 σ_θ`, not `√(2N) σ_θ`). With independent pairs (only the diagonal blocks of `C`) the same 400
+simulated starts gave a mean NEES per degree of freedom of 0.02 for `b_g` and 0.09 for the velocity
+(covariance 10 to 50 × too large), and errors 1.6 to 4 × larger (tilt 0.80°, `b_g` 2.1·10⁻³ rad/s).
+`C` is `9N × 9N` (360 rows for 2 s at 20 Hz) and is factored once, densely; one solve takes about
+20 ms.
+
+**P0.** With `K = H⁻¹JᵀC⁻¹`, the error of the estimate is `δz = Kν`, so `Cov(δz) = H⁻¹` and
+`Cov(δz, ε_N) = K G Σ_e[·, ε_N]`. A gravity error `φ = E α̃` in `b0` is the attitude error
+`R_wb0,true = R̂_wb0 Exp(−φ)`, and `R_N,true = R̃_N Exp(−ε_N)`, so in the filter's error state
+
+```
+δv = R_wb0 (δv_N + [v_N]× E α̃)
+δθ = −R̃_Nᵀ E α̃ − ε_N
+```
+
+plus the yaw term `σ_yaw² ẑẑᵀ` as in §11.1.
+
+**What the window can and cannot fix.** Gravity and the accel bias are separated by rotation only.
+In a calm window the bias stays at its prior and the tilt carries `σ_ba / g`, as at rest; the
+covariance says so, and the window is refused only if the predicted tilt σ exceeds 1.5° or the
+velocity σ 0.1 m/s.
+
+Simulated handheld motion (per axis up to 0.5 m/s, 2.8 m/s², ±8° and 0.6 rad/s), vision noise 2 mrad and 3 mm per
+pose, biases drawn from the priors (`σ_ba = 0.1 m/s²`); 400 starts at 2 s, 100 for the other rows:
+
+| Window | Tilt RMS / 95 % | Body velocity RMS | `b_g` RMS | `b_a` RMS | NEES per dof: tilt, v, `b_g`, `b_a` |
+|---|---|---|---|---|---|
+| 1 s | 0.85° / 1.62° | 0.014 m/s | 1.2·10⁻³ rad/s | 0.142 m/s² | 1.08, 1.12, 0.82, 1.09 |
+| 2 s | 0.51° / 0.89° | 0.008 m/s | 5.0·10⁻⁴ rad/s | 0.083 m/s² | 0.99, 0.95, 0.95, 1.00 |
+| 4 s | 0.33° / 0.62° | 0.005 m/s | 2.2·10⁻⁴ rad/s | 0.044 m/s² | 1.12, 0.98, 0.99, 0.94 |
+| 2 s, 3 × the rotation | 0.27° / 0.54° | 0.010 m/s | 5.5·10⁻⁴ rad/s | 0.039 m/s² | 0.90, 1.06, 1.03, 0.94 |
+| 2 s, almost at rest | 0.81° / 1.50° | 0.006 m/s | 5.3·10⁻⁴ rad/s | 0.139 m/s² | 0.92, 1.03, 1.07, 0.99 |
+
+(RMS over three bias axes and two tilt axes: at rest `√2 · 0.58° = 0.83°`.) The errors are compared
+in quantities that do not depend on the unobservable yaw of the world: the tilt, and the velocity in
+the body frame. The vision noise here is independent between keyframes, which real PnP poses against
+a common map are not; that is for the test on TUM-VI to show.
 
 ---
 

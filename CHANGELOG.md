@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased: preintegration and the solver for a start in motion (not connected yet)
+
+- **`ImuPreintegrator`**: preintegrated IMU readings between keyframes (Forster et al., RSS 2015)
+  as the end state of the filter's own RK4 propagator started at identity with gravity off. Bias
+  Jacobians and covariance are blocks of the chained `Φ` and `Q`.
+- **`DynamicInitializer`**: first state and `P0` from stereo keyframe poses and the preintegrations
+  between them: gyro bias, then velocities and gravity (linear), then a refinement with `‖g‖` fixed
+  and bias priors. The residual noise keeps the pose error shared by neighbouring pairs; without it
+  the covariance of the gyro bias and velocity is 10 to 50 × too large.
+- **Not used by the runner yet.** No config or behaviour change; the keyframe poses from the
+  tracker and the test on TUM-VI come next.
+- **Results** (simulation, `docs/ekf_vio_math.md` §11.2): 2 s of handheld motion, 400 starts: tilt
+  0.51° RMS (0.89° at 95 %), body velocity 0.008 m/s, gyro bias 5·10⁻⁴ rad/s; mean NEES per degree
+  of freedom 0.95 to 1.00. 4 s: tilt 0.33°.
+- `ImuPropagator::prime()`, `math::rotationToVertical()` (shared with `StaticInitializer`).
+
 ## Unreleased: start from rest without ground truth
 
 - **`StaticInitializer`** (`initialization.mode: static`): the first state and `P0` from a 1 s

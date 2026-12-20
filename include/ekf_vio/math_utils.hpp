@@ -6,6 +6,8 @@
 #include <Eigen/Dense>
 #include <sophus/se3.hpp>
 
+#include <cmath>
+
 namespace ekf_vio::math {
 
 // ---------------------------------------------------------------------------
@@ -13,6 +15,20 @@ namespace ekf_vio::math {
 // ---------------------------------------------------------------------------
 inline Eigen::Matrix3d skew(const Eigen::Vector3d& v) {
   return Sophus::SO3d::hat(v);
+}
+
+// ---------------------------------------------------------------------------
+// Smallest rotation R with R z = e_z, for a unit vector z: the attitude whose
+// vertical axis, seen from the body, is z.  The rotation axis is horizontal,
+// which fixes the yaw.
+// ---------------------------------------------------------------------------
+inline Sophus::SO3d rotationToVertical(const Eigen::Vector3d& z) {
+  const Eigen::Vector3d axis = z.cross(Eigen::Vector3d::UnitZ());  // ‖axis‖ = sin(angle)
+  const double sin_angle = axis.norm();
+  const double angle = std::atan2(sin_angle, z.z());
+  const Eigen::Vector3d unit =
+      sin_angle > 1e-12 ? Eigen::Vector3d(axis / sin_angle) : Eigen::Vector3d::UnitX();
+  return Sophus::SO3d::exp(angle * unit);
 }
 
 // ---------------------------------------------------------------------------
