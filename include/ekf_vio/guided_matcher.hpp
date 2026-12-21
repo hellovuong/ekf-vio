@@ -50,6 +50,9 @@ struct GuidedMatchParams {
   // to the new frame (λ' = λ / ‖R b + λ t‖), whose curve point is within a pixel or two of the
   // match: the refinement reaches it, and the ZNCC and gate checks still apply.
   bool direct_seed = false;
+  // Refine with ECC (patch_aligner.hpp, invariant to the cameras' gain difference) instead of
+  // Lucas-Kanade; one level, window lk_win.
+  bool ecc = false;
 };
 
 struct GuidedMatch {

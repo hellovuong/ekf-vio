@@ -1682,8 +1682,69 @@ variation across recordings.
 EuRoC keeps RANSAC (`gate: false`): its pinhole images have no fisheye edge, and with the plane
 gate V1_01 / V1_02 are 0.053 / 0.035 m against 0.051 / 0.034 m with RANSAC.
 
+## 20. ECC Patch Alignment
+
+Lucas-Kanade minimises the sum of squared differences `Σ (I(x + d) − T(x))²`, which assumes the
+brightness does not change. TUM-VI's auto-exposure changes it in steps of about 2× (section 18),
+and the two cameras of the pair differ in gain and vignetting. ECC (enhanced correlation
+coefficient, Evangelidis and Psarakis 2008) instead maximises the zero-mean normalised correlation
+
+```
+ρ(p) = t̂ᵀ î(p) / ‖î(p)‖
+```
+
+with `t̂` the zero-mean template scaled to unit norm and `î(p)` the zero-mean patch at `p`. `ρ` does
+not change under `I → a I + b`. Linearising `î(p + Δ) ≈ î + G Δ` (`G` the zero-mean gradients of
+the patch, `n × 2`), the maximum of the linearised `ρ` over `Δ` is
+
+```
+Δ = (GᵀG)⁻¹ Gᵀ (κ t̂ − î),    κ = (‖î‖² − îᵀ P î) / (t̂ᵀ î − t̂ᵀ P î),    P = G (GᵀG)⁻¹ Gᵀ
+```
+
+iterated from the start (`patch_aligner.hpp`, translation only, at most 10 steps of at most 4 px
+in all). It is local, which the motion prior makes sufficient: the start is 0.12 px median and
+1.3 px at the 99th percentile from the answer. The cost per iteration is that of an LK iteration
+on one level. On a synthetic shift with gain 0.45 and offset 40, LK lands 3.6 px off on average,
+ECC 0.06 px (the 8-bit quantisation of the darker image).
+
+ECC can replace LK in the temporal tracking from the predicted pixel (`motion_prior.ecc`; window
+15 px, coarse to fine over the same pyramid levels as the predicted flow, accepted at ZNCC ≥
+`ecc_min_score` = 0.5) and in the left-right refinement (`stereo_ecc`; the matcher's ZNCC and gate
+checks unchanged). A bad prior still falls back to the full LK pyramid (section 17). **Both are
+off in the shipped configs**, for the results below.
+
+**Two flaws, found on a held-out sequence.** The first version (one level, ZNCC ≥ 0.8) made
+TUM-VI corridor 1, a sequence not used for any tuning, 2.5× worse than LK (0.18 → 0.45 m). The
+error was heading drift: −3.6° at the end against −1.8° with LK. It is not ECC's precision (on
+real frame pairs its forward-backward error is 0.02 px against LK's 0.01 px, with no mean bias),
+not exposure steps (ECC on only those frames, or on all but those, is as bad), and not wrong
+tracks (a forward-backward check does not help). Two causes:
+
+- *Basin.* A single level only has the basin of its window. From a start 3 px off, a quarter of
+  the corners on corridor 1 converge to a wrong optimum, biased towards the start (0.16 px on
+  average); one coarser level first brings that to 0.003 px. Rotations shift the prediction
+  error consistently, so this bias turns into a heading bias. (`alignEccPyramid`; corridor 1
+  0.45 → 0.34 m.)
+- *Acceptance.* ZNCC ≥ 0.8 drops faint, blurred points far down a corridor, which constrain the
+  heading most. At 0.5 the heading drift is LK's again (−1.9°); corridor 1 0.34 → 0.25 m (0.7:
+  0.31 m).
+
+**Results** (six starts each; magistrale 2 from frames 44 to 64; corridor 1 held out):
+
+| | room1 | room2 | room3 | magistrale 2 | corridor 1 | EuRoC V1_01 / V1_02 |
+|---|---|---|---|---|---|---|
+| LK (stage 3, default) | 0.043 ± 0.002 | 0.042 ± 0.002 | 0.055 ± 0.003 | 2.49 ± 0.11 | **0.18 ± 0.04** | **0.051 / 0.034** |
+| ECC, one level, ZNCC ≥ 0.8 | 0.034 ± 0.002 | 0.057 ± 0.001 | 0.027 ± 0.001 | 1.99 ± 0.14 | 0.45 ± 0.02 | 0.053 / 0.031 |
+| ECC, coarse to fine, ZNCC ≥ 0.5 | **0.032 ± 0.002** | 0.053 ± 0.001 | **0.028 ± 0.002** | 2.23 ± 0.21 | 0.25 ± 0.05 | 0.056 / 0.045 |
+| ECC stereo only (LK temporal) | 0.044 ± 0.003 | 0.048 ± 0.002 | 0.058 ± 0.003 | 2.35 ± 0.16 | 0.25 ± 0.12 | |
+
+ECC halves the error on rooms 1 and 3 and helps magistrale 2, but is worse on room 2 (error spread
+over the whole run, not a scale error), on corridor 1 (2.5 standard errors) and on EuRoC. Its
+right-match share is higher (94 % against 84 %). Until room 2 and corridor 1 are understood it is
+opt-in. The study's prototype showed the same room 2 loss.
+
 ---
 
 *Source references: `src/imu_propagator.cpp`, `src/msckf_math.cpp`, `src/schmidt_msckf.cpp`,
-`src/camera_model.cpp`, `src/guided_matcher.cpp`, `src/stereo_tracker.cpp`,
+`src/camera_model.cpp`, `src/guided_matcher.cpp`, `src/patch_aligner.cpp`, `src/stereo_tracker.cpp`,
 `include/ekf_vio/sequencer.hpp`, `include/ekf_vio/types.hpp`*

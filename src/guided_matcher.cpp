@@ -3,6 +3,8 @@
 
 #include "ekf_vio/guided_matcher.hpp"
 
+#include "ekf_vio/patch_aligner.hpp"
+
 #include <opencv2/imgproc.hpp>
 #include <opencv2/video/tracking.hpp>
 
@@ -193,7 +195,18 @@ std::vector<GuidedMatch> matchOnce(const cv::Mat& left, const cv::Mat& right, co
   std::vector<uchar> status;
   std::vector<float> err;
   const cv::TermCriteria crit(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 30, 0.01);
-  if (left_pyr != nullptr && right_pyr != nullptr) {
+  if (params.ecc) {
+    EccParams ep;
+    ep.win = params.lk_win;
+    ep.min_score = params.min_zncc - 0.2;  // the ZNCC check below decides
+    status.assign(lk_left.size(), 0);
+    for (std::size_t k = 0; k < lk_left.size(); ++k) {
+      const EccResult r = alignEcc(left, lk_left[k], right, lk_right[k], ep);
+      if (!r.ok) continue;
+      lk_right[k] = r.p;
+      status[k] = 1;
+    }
+  } else if (left_pyr != nullptr && right_pyr != nullptr) {
     cv::calcOpticalFlowPyrLK(*left_pyr, *right_pyr, lk_left, lk_right, status, err,
                              cv::Size(params.lk_win, params.lk_win), params.lk_levels, crit,
                              cv::OPTFLOW_USE_INITIAL_FLOW);
