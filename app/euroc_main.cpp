@@ -310,14 +310,18 @@ int main(int argc, char** argv) {
   long stereo_features = 0;
   bool initialized = false;
   std::optional<StaticInitializer> static_init;
-  if (cfg.initialization.mode == InitializationConfig::Mode::kStatic) {
-    static_init.emplace(
-        toStaticInitializerParams(cfg.initialization, cfg.imu, cfg.initial_covariance));
+  const bool auto_init = cfg.initialization.mode == InitializationConfig::Mode::kAuto;
+  if (cfg.initialization.mode == InitializationConfig::Mode::kStatic || auto_init) {
+    auto static_params =
+        toStaticInitializerParams(cfg.initialization, cfg.imu, cfg.initial_covariance);
+    static_params.focal_px = cam.fx;  // pixels per radian at the image centre, both models
+    static_init.emplace(static_params);
     log->info("Initialisation: from a {:.1f} s window at rest", cfg.initialization.window);
   }
   std::optional<DynamicStart> dynamic_init;
   std::ofstream init_eval;
-  if (cfg.initialization.mode == InitializationConfig::Mode::kDynamic || !init_eval_path.empty()) {
+  if (cfg.initialization.mode == InitializationConfig::Mode::kDynamic || auto_init ||
+      !init_eval_path.empty()) {
     dynamic_init.emplace(toDynamicStartParams(cfg.initialization, cfg.imu, cfg.initial_covariance),
                          estimator.priorRig(), ImuState{});
     log->info("Initialisation: from a {:.1f} s window in motion",
@@ -760,9 +764,11 @@ int main(int argc, char** argv) {
         // ── Initialisation from a window in motion ───────────────────────
         // The frames are collected here; the window is solved in the IMU callback, once the
         // readings have reached the newest frame.
+        // With `mode: auto` both starts watch the same frames and readings, and the filter
+        // starts at the first window either of them accepts.
         if (!initialized && dynamic_init) {
           dynamic_init->addFrame(stereo.timestamp, frame.features);
-          return;
+          if (!static_init || init_eval.is_open()) return;
         }
 
         // ── Initialisation from a window at rest ─────────────────────────
@@ -790,9 +796,11 @@ int main(int argc, char** argv) {
           const Eigen::Vector3d z = init->x0.T_wb.so3().inverse() * Eigen::Vector3d::UnitZ();
           log->info(
               "Static initialisation at t={:.6f}s: gravity axis in body [{:.4f}, {:.4f}, "
-              "{:.4f}], tilt sigma {:.2f} deg, b_g [{:.5f}, {:.5f}, {:.5f}] rad/s",
+              "{:.4f}], tilt sigma {:.2f} deg, b_g [{:.5f}, {:.5f}, {:.5f}] rad/s, median depth "
+              "{:.1f} m, velocity sigma {:.3f} m/s",
               stereo.timestamp, z.x(), z.y(), z.z(), init->tilt_sigma * 180.0 / M_PI,
-              init->x0.b_g.x(), init->x0.b_g.y(), init->x0.b_g.z());
+              init->x0.b_g.x(), init->x0.b_g.y(), init->x0.b_g.z(),
+              static_init->measured().median_depth, static_init->measured().velocity_sigma);
           sequencer.start(stereo.timestamp, last_imu);
           prior_source.onFilterTime(stereo.timestamp);
           return;
@@ -830,6 +838,13 @@ int main(int argc, char** argv) {
   if (init_eval.is_open()) {
     log->info("Start evaluation: {} attempts written", dynamic_attempts);
     return 0;
+  }
+  if (!initialized && dynamic_init && static_init) {
+    log->error(
+        "Never initialised: no window at rest (last reason: {}) and no window in motion "
+        "accepted in {} attempts",
+        initStatusName(static_init->status()), dynamic_attempts);
+    return 1;
   }
   if (!initialized && dynamic_init) {
     log->error("Never initialised: no window in motion was accepted in {} attempts",

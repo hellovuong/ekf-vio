@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased: the start chooses its method (`initialization.mode: auto`)
+
+- **`initialization.mode: auto`**: the start at rest and the start in motion run side by side and
+  the filter starts at the first window either accepts. EuRoC from the first frame: at rest after
+  1 s, trajectory identical to `static`. TUM-VI rooms 1 and 2: in motion, identical to `dynamic`.
+  EuRoC started in flight (18 runs): in motion, ATE 0.052 / 0.036 / 0.053 m against 0.054 / 0.035 /
+  0.068 m from ground truth; rotation RPE 2 to 4 times higher in the first 10 s, equal afterwards.
+  The start in motion also accepts a window at rest (its tilt σ is then the accel-bias prior over
+  g); at rest the order is decided by time, 1 s before 2 s.
+- **Start at rest: velocity σ from the depth of the scene.** The image test passes a sideways
+  velocity up to `Z · max_feature_motion / (f · window)`; the velocity σ is now at least that,
+  with the median stereo depth. Unchanged below 9 m (EuRoC, TUM-VI): 0.02 m/s.
+- **`initialization.dynamic.gyro_bias_sigma`, `accel_bias_sigma`**: bias priors of the start in
+  motion. Unset, they are those of `initial_covariance` as before; `config/euroc.yaml` sets them
+  (0.05 rad/s, 0.2 m/s²) because its `initial_covariance` is written for ground-truth biases.
+- **`evaluate_init.py --imu`** checks the reference against the gyro (rotation over 0.2 s, gyro
+  bias taken from the same comparison) and gives the NEES with the reference's own error added,
+  by speed, and where the two agree within 0.5°; without `--imu`, also away from dropouts of the
+  reference. The large errors of TUM-VI room 2 (up to 2.9°) are errors of the motion-capture
+  orientation: it jumps by up to 3.1° against the gyro there, next to its dropouts, and not in
+  proportion to the rotation. At factor 10, by the tests without selection: tilt 0.72 to 0.85
+  (room 1) and 0.71 to 1.00 (room 2); velocity 0.93 to 1.04 and 1.30 to 1.41.
+- **Limits**: the velocity σ of the start in motion is up to 20 % small on room 2 at speeds above
+  0.6 m/s, unless the reference velocity has a noise of its own. On EuRoC its covariance is too
+  small (speed error over the predicted σ: at least 1.3 to 2.1); `pixel_sigma_scale` is calibrated
+  on TUM-VI only, and 20 does not improve the EuRoC trajectories.
+
 ## Unreleased: start in motion without ground truth (`initialization.mode: dynamic`)
 
 - **`initialization.mode: dynamic`**: the filter starts from the first 2 s of tracked frames and IMU
@@ -28,9 +55,9 @@
   1.12 (velocity); room 2 (not used to choose `pixel_sigma_scale`) 92 %, 0.34° / 0.83°, 0.019 m/s,
   NEES 1.35 and 2.31. ATE over six starts against a ground-truth start: room 1 0.043 against
   0.043 m, room 2 0.041 against 0.041 m.
-- **Limits**: the vision noise is scaled by a factor (10) calibrated on room 1. It fits 95 % of the
-  windows; 2 to 5 % are gross errors (up to 2.9° of tilt) that pass every check. Rooms 3 to 6, EuRoC
-  and a start with little motion are not tested. An attempt takes 0.3 s.
+- **Limits**: the vision noise is scaled by a factor (10) calibrated on room 1 and confirmed on
+  room 2 where the reference can be trusted (below). Rooms 3 to 6, EuRoC and a start with little
+  motion are not tested. An attempt takes 0.3 s.
 - `math::rotationToVertical()` (shared with `StaticInitializer`).
 
 ## Unreleased: ECC patch alignment, opt-in (frontend stage 4)

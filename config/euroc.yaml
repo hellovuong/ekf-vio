@@ -108,6 +108,8 @@ initial_covariance:
 # ground_truth: first state from the dataset's ground truth, P0 from initial_covariance.
 # static:       first state and P0 from a window at rest (docs/ekf_vio_math.md §11.1).
 #               Position, yaw and gyro-scale variances still come from initial_covariance.
+# dynamic:      from the first 2 s in motion (§11.3).
+# auto:         static and dynamic side by side; the first window either accepts (§11.4).
 initialization:
   mode: ground_truth
   static:
@@ -118,6 +120,11 @@ initialization:
     max_gyro_spread:    0.02  # rad/s, σ of the 0.1 s means (at rest ≤ 0.013, moving ≥ 0.03)
     max_accel_spread:   0.15  # m/s², σ of the 0.1 s means (at rest ≤ 0.12)
     max_gravity_error:  0.5   # m/s², |mean accel norm − g|
-    velocity_sigma:     0.02  # m/s, velocity the image test leaves open
+    velocity_sigma:     0.02  # m/s, velocity the image test leaves open, at least (more when
+                              # the scene is beyond 9 m, §11.4)
     accel_bias_sigma:   0.2   # m/s², prior of the accel bias: the turn-on bias spread of the
                               # ADIS16448 (20 mg). Sets the tilt σ (1.17°)
+  dynamic:                    # modes dynamic and auto (docs/ekf_vio_math.md §11.3)
+    gyro_bias_sigma:    0.05  # rad/s, prior of the gyro bias: the turn-on bias spread of the
+                              # ADIS16448 (3 deg/s). The sequences have up to 0.08
+    accel_bias_sigma:   0.2   # m/s², as for the start at rest

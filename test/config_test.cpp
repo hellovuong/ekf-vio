@@ -82,6 +82,8 @@ TEST(ConfigTest, InitializationMode) {
   EXPECT_DOUBLE_EQ(p.yaw_var, cfg.initial_covariance.orientation);
 
   root["initialization"]["mode"] = "dynamic";
+  root["initialization"]["dynamic"].remove("gyro_bias_sigma");  // unset: initial_covariance
+  root["initialization"]["dynamic"].remove("accel_bias_sigma");
   root["initialization"]["dynamic"]["window"] = 3.0;
   root["initialization"]["dynamic"]["pixel_sigma_scale"] = 4.0;
   std::ofstream(path) << root;
@@ -94,6 +96,20 @@ TEST(ConfigTest, InitializationMode) {
   EXPECT_DOUBLE_EQ(d.noise.gravity, dyn.imu.gravity);
   EXPECT_DOUBLE_EQ(d.joint.accel_bias_sigma, std::sqrt(dyn.initial_covariance.accel_bias));
   EXPECT_NEAR(d.joint.max_tilt_sigma, 1.5 * M_PI / 180.0, 1e-12);
+
+  // Bias priors of the start in motion: its own when given, else those of initial_covariance
+  EXPECT_DOUBLE_EQ(d.joint.gyro_bias_sigma, std::sqrt(dyn.initial_covariance.gyro_bias));
+  root["initialization"]["mode"] = "auto";
+  root["initialization"]["dynamic"]["gyro_bias_sigma"] = 0.1;
+  root["initialization"]["dynamic"]["accel_bias_sigma"] = 0.2;
+  std::ofstream(path) << root;
+  const ekf_vio::Config both = ekf_vio::loadConfig(path.string());
+  EXPECT_EQ(both.initialization.mode, Mode::kAuto);
+  const auto b =
+      ekf_vio::toDynamicStartParams(both.initialization, both.imu, both.initial_covariance);
+  EXPECT_DOUBLE_EQ(b.joint.gyro_bias_sigma, 0.1);
+  EXPECT_DOUBLE_EQ(b.joint.accel_bias_sigma, 0.2);
+  EXPECT_DOUBLE_EQ(b.solver.accel_bias_sigma, 0.2);
 
   root["initialization"]["mode"] = "moving";
   std::ofstream(path) << root;

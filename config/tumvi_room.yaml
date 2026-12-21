@@ -144,7 +144,9 @@ calibration:
 # ── First state of the filter ─────────────────────────────────
 # ground_truth: from the sequence's ground truth (default).
 # dynamic:      from the first 2 s in motion, without ground truth (ekf_vio_math.md 11.3).
-#               The bias priors are those of initial_covariance.
+#               The bias priors are those of initial_covariance unless
+#               dynamic.gyro_bias_sigma and dynamic.accel_bias_sigma are set.
+# auto:         static and dynamic side by side; the first window either accepts (11.4).
 initialization:
   mode: ground_truth
   dynamic:

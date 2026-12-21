@@ -23,6 +23,10 @@ namespace ekf_vio {
 //    b_g = ω̄                               (exact for any gyro scale and misalignment)
 //    v   = 0,  b_a = b_a0
 //
+//  "At rest" is what the image test can tell: a sideways velocity v moves a feature at depth Z
+//  by f v T / Z pixels over the window T, so the test with threshold m px leaves
+//  |v| ≤ Z m / (f T) open.  That, with the median stereo depth, is the least σ of v.
+//
 //  Covariance, with R_true = R̂ Exp(δθ) and Z = [ẑ]×: the accelerometer equation gives
 //  Z δθ = −(δb_a + n̄_a)/g, so the tilt error is a function of the accel-bias error,
 //
@@ -56,11 +60,15 @@ class StaticInitializer {
     double max_gravity_error = 0.5;   // m/s², |‖ā‖ − g|
     double max_feature_motion = 1.0;  // px, median displacement of the tracked features
     int min_features = 10;            // features tracked through the window
-    double velocity_sigma = 0.02;     // m/s, residual velocity the image test leaves open
-    double accel_bias_sigma = 0.1;    // m/s², prior σ of the accel bias, per axis
-    double gravity = GRAVITY;         // m/s²
-    double sigma_gyro = 1.6968e-4;    // rad/s/√Hz, lower bound of C_g
-    double sigma_accel = 2.0000e-3;   // m/s²/√Hz, lower bound of C_a
+    double velocity_sigma = 0.02;     // m/s, residual velocity the image test leaves open, at least
+    // The image test passes a sideways velocity up to  Z · max_feature_motion / (f · window)
+    // for features at depth Z, so the velocity σ is at least that, with Z the median stereo
+    // depth of the last frame (0.02 m/s is what it comes to at 9 m for f = 458 px).  0: off.
+    double focal_px = 0.0;
+    double accel_bias_sigma = 0.1;   // m/s², prior σ of the accel bias, per axis
+    double gravity = GRAVITY;        // m/s²
+    double sigma_gyro = 1.6968e-4;   // rad/s/√Hz, lower bound of C_g
+    double sigma_accel = 2.0000e-3;  // m/s²/√Hz, lower bound of C_a
     // Variances of the states the window does not observe: position and yaw (gauge) and
     // gyro scale.
     double position_var = 1.0e-6;
@@ -97,23 +105,27 @@ class StaticInitializer {
   [[nodiscard]] Status status() const { return status_; }
   // What the last window measured (for logs and for choosing the thresholds)
   struct Measured {
-    int features = 0;           // tracked from the first to the last frame of the window
-    double image_motion = 0.0;  // px, largest median displacement (window and frame to frame)
-    double gyro_spread = 0.0;   // rad/s, largest σ of the sub-window means
-    double accel_spread = 0.0;  // m/s²
-    double accel_norm = 0.0;    // m/s², ‖ā‖
+    int features = 0;             // tracked from the first to the last frame of the window
+    double image_motion = 0.0;    // px, largest median displacement (window and frame to frame)
+    double gyro_spread = 0.0;     // rad/s, largest σ of the sub-window means
+    double accel_spread = 0.0;    // m/s²
+    double accel_norm = 0.0;      // m/s², ‖ā‖
+    double median_depth = 0.0;    // m, of the features with a stereo depth (0: none)
+    double velocity_sigma = 0.0;  // m/s, as used for P0
   };
   [[nodiscard]] const Measured& measured() const { return measured_; }
 
   // The estimate from the means of a window that is known to be at rest.  C_a and C_g are the
   // covariances of the means.
   [[nodiscard]] Result solve(const Eigen::Vector3d& accel_mean, const Eigen::Vector3d& gyro_mean,
-                             const Eigen::Matrix3d& C_a, const Eigen::Matrix3d& C_g) const;
+                             const Eigen::Matrix3d& C_a, const Eigen::Matrix3d& C_g,
+                             double velocity_sigma = -1.0) const;  // negative: Params
 
  private:
   struct Frame {
     double stamp;
     std::unordered_map<int, Eigen::Vector2d> px;
+    double median_depth = 0.0;
   };
   // Median displacement of the features two frames share (−1 with none) and their number
   [[nodiscard]] static double medianMotion(const Frame& a, const Frame& b, int* common = nullptr);

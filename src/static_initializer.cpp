@@ -51,6 +51,14 @@ std::optional<StaticInitializer::Result> StaticInitializer::addFrame(
   frame.px.reserve(features.size());
   for (const auto& f : features)
     frame.px.emplace(f.id, Eigen::Vector2d(f.u_l, f.v_l));
+  std::vector<double> depths;
+  for (const auto& f : features)
+    if (f.stereo && f.p_c.z() > 0.0) depths.push_back(f.p_c.z());
+  if (!depths.empty()) {
+    const auto mid = depths.begin() + static_cast<std::ptrdiff_t>(depths.size() / 2);
+    std::nth_element(depths.begin(), mid, depths.end());
+    frame.median_depth = *mid;
+  }
   frames_.push_back(std::move(frame));
   // The window is [stamp − window, stamp]; keep one frame at or before its start
   const double t0 = stamp - params_.window;
@@ -126,7 +134,15 @@ std::optional<StaticInitializer::Result> StaticInitializer::addFrame(
   const Eigen::Matrix3d C_g =
       (w_var / static_cast<double>(k)).cwiseMax(w_floor).asDiagonal().toDenseMatrix();
 
-  Result r = solve(a_mean, w_mean, C_a, C_g);
+  // What the image test leaves open of the velocity, from the depth of what it looked at
+  measured_.median_depth = frames_.back().median_depth;
+  measured_.velocity_sigma = params_.velocity_sigma;
+  if (params_.focal_px > 0.0 && measured_.median_depth > 0.0) {
+    measured_.velocity_sigma =
+        std::max(params_.velocity_sigma, measured_.median_depth * params_.max_feature_motion /
+                                             (params_.focal_px * params_.window));
+  }
+  Result r = solve(a_mean, w_mean, C_a, C_g, measured_.velocity_sigma);
   r.stamp = stamp;
   status_ = Status::kAccepted;
   return r;
@@ -135,7 +151,9 @@ std::optional<StaticInitializer::Result> StaticInitializer::addFrame(
 StaticInitializer::Result StaticInitializer::solve(const Eigen::Vector3d& accel_mean,
                                                    const Eigen::Vector3d& gyro_mean,
                                                    const Eigen::Matrix3d& C_a,
-                                                   const Eigen::Matrix3d& C_g) const {
+                                                   const Eigen::Matrix3d& C_g,
+                                                   double velocity_sigma) const {
+  if (velocity_sigma < 0.0) velocity_sigma = params_.velocity_sigma;
   Result r;
   r.x0 = prior_;
   const Eigen::Matrix3d Ta = Eigen::Matrix3d::Identity() + ImuPropagator::accelMatrix(prior_.d_a);
@@ -156,7 +174,7 @@ StaticInitializer::Result StaticInitializer::solve(const Eigen::Vector3d& accel_
   const Eigen::Matrix3d J = Z * Ta / g;
   ImuMat P = ImuMat::Zero();
   P.block<3, 3>(0, 0) = I3 * params_.position_var;
-  P.block<3, 3>(3, 3) = I3 * (params_.velocity_sigma * params_.velocity_sigma);
+  P.block<3, 3>(3, 3) = I3 * (velocity_sigma * velocity_sigma);
   // Yaw is the rotation about ẑ in the body frame: its variance does not touch the tilt
   P.block<3, 3>(6, 6) = J * (P_ba + C_a) * J.transpose() + params_.yaw_var * z * z.transpose();
   P.block<3, 3>(6, 12) = J * P_ba;

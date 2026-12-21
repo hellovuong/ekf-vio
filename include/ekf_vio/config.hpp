@@ -105,6 +105,7 @@ struct InitializationConfig {
     kGroundTruth,  // state from the dataset's ground truth, P0 from initial_covariance
     kStatic,       // state and P0 from a window at rest (StaticInitializer)
     kDynamic,      // state and P0 from a window in motion (DynamicStart)
+    kAuto,         // both of the above side by side; the first window either accepts
   };
   Mode mode = Mode::kGroundTruth;
   // Rest window (mode static); see StaticInitializer::Params
@@ -116,14 +117,18 @@ struct InitializationConfig {
   int min_features = 10;
   double velocity_sigma = 0.02;
   double accel_bias_sigma = 0.1;
-  // Window in motion (mode dynamic); see DynamicStart::Params.  The bias priors are those of
-  // initial_covariance.
+  // Window in motion (mode dynamic); see DynamicStart::Params.
   struct Dynamic {
     double window = 2.0;              // s
     int retry_every = 4;              // frames between attempts
     double max_tilt_sigma_deg = 1.5;  // largest predicted tilt σ
     double max_velocity_sigma = 0.1;  // m/s, largest predicted velocity σ
     double pixel_sigma_scale = 10.0;  // vision noise of the joint adjustment over the measured
+    // Priors of the biases, per axis: what is known of the sensor before it moves.  Unset
+    // (negative): those of initial_covariance, which a config written for a start from ground
+    // truth makes far too tight for a real start.
+    double gyro_bias_sigma = -1.0;   // rad/s
+    double accel_bias_sigma = -1.0;  // m/s²
   };
   Dynamic dynamic;
 };
@@ -318,9 +323,12 @@ inline Config loadConfig(const std::string& path) {
         ic2.mode = InitializationConfig::Mode::kStatic;
       } else if (mode == "dynamic") {
         ic2.mode = InitializationConfig::Mode::kDynamic;
+      } else if (mode == "auto") {
+        ic2.mode = InitializationConfig::Mode::kAuto;
       } else {
         throw std::runtime_error(
-            path + ": initialization.mode must be ground_truth, static or dynamic, got " + mode);
+            path + ": initialization.mode must be ground_truth, static, dynamic or auto, got " +
+            mode);
       }
     }
     if (const auto& st = in["static"]) {
@@ -340,6 +348,8 @@ inline Config loadConfig(const std::string& path) {
       if (dy["max_tilt_sigma_deg"]) d.max_tilt_sigma_deg = dy["max_tilt_sigma_deg"].as<double>();
       if (dy["max_velocity_sigma"]) d.max_velocity_sigma = dy["max_velocity_sigma"].as<double>();
       if (dy["pixel_sigma_scale"]) d.pixel_sigma_scale = dy["pixel_sigma_scale"].as<double>();
+      if (dy["gyro_bias_sigma"]) d.gyro_bias_sigma = dy["gyro_bias_sigma"].as<double>();
+      if (dy["accel_bias_sigma"]) d.accel_bias_sigma = dy["accel_bias_sigma"].as<double>();
     }
   }
 
@@ -429,8 +439,10 @@ inline DynamicStart::Params toDynamicStartParams(const InitializationConfig& in,
              .sigma_gyro_scale = imu.gyro_scale_walk,
              .gravity = imu.gravity};
   p.solver.gravity = imu.gravity;
-  p.solver.gyro_bias_sigma = std::sqrt(ic.gyro_bias);
-  p.solver.accel_bias_sigma = std::sqrt(ic.accel_bias);
+  p.solver.gyro_bias_sigma =
+      in.dynamic.gyro_bias_sigma > 0.0 ? in.dynamic.gyro_bias_sigma : std::sqrt(ic.gyro_bias);
+  p.solver.accel_bias_sigma =
+      in.dynamic.accel_bias_sigma > 0.0 ? in.dynamic.accel_bias_sigma : std::sqrt(ic.accel_bias);
   p.solver.max_tilt_sigma = in.dynamic.max_tilt_sigma_deg * std::numbers::pi / 180.0;
   p.solver.max_velocity_sigma = in.dynamic.max_velocity_sigma;
   p.pixel_sigma_scale = in.dynamic.pixel_sigma_scale;
