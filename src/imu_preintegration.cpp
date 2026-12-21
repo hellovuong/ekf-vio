@@ -40,7 +40,7 @@ void ImuPreintegrator::start(const ImuData& first) {
   Phi_.setIdentity();
   Q_.setZero();
   last_t_ = first.timestamp;
-  propagator_.prime(first);
+  propagator_.setPreviousReading(first);
   out_ = ImuPreintegration{};
   out_.b_g = bias_.b_g;
   out_.b_a = bias_.b_a;

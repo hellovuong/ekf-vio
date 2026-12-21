@@ -1543,12 +1543,318 @@ one frame later, which shows how much single runs there vary.
   over room 3 starts 2–10, local runs: 0.0079° against 0.0010° with 3 rows). Modelling the correlation (`σ²[[I, C], [C, I]]`, `ρ` = 0.4 / 0.7)
   lowered the yaw NEES in 5 of 6 rooms but gave mixed ATE and a worse magistrale 2, so it is not
   used.
-- **Edge tracks on fisheye input** (section 15).
+- **Edge tracks on fisheye input** (section 15). They also keep the epipolar-arc gate of the
+  motion prior off (section 17).
 - **Single runs on magistrale 2** vary by more than 1 m of ATE between nearly identical
   configurations, so ranking small changes there needs several runs.
+
+## 17. Motion Prior for the Tracker
+
+The filter knows the camera motion between two frames before the second image is tracked. The
+runner (`tracker.motion_prior`) gives it to the tracker, which starts the optical flow of each
+feature at its predicted pixel. Study and measurements behind the design:
+[frontend study](https://claude.ai/artifact/CqgVnCGgexBjSkzjmvJdHB).
+
+**Relative motion.** With `T_wb0` the body pose at the previous frame's exposure (its pose after
+the update, or a prediction if the filter has not reached that frame yet) and `T_wb1` a mean-only
+propagation of the current state to the new exposure `t + t̂_d` over the buffered IMU readings
+(same RK4 integrator, biases and IMU intrinsics of the state, no covariance,
+`ImuMeanPredictor`), the left camera moves by
+
+```
+T_c1c0 = T_ci T_wb1⁻¹ T_wb0 T_ci⁻¹ = (R, t)
+```
+
+**Predicted pixel.** A feature on the unit ray `b` of its previous pixel, at inverse range `λ`
+(from its last stereo match), is `b/λ` in the previous camera. Its new pixel, with the projection's
+scale invariance, is
+
+```
+û = π₀(R b + λ t)
+```
+
+A track without a range uses the median `λ` of the frame; with no range at all, `λ = 0`
+(rotation only). `λ` changes to `λ / ‖R b + λ t‖` in the new frame.
+
+**Error of the prediction**, to first order, with `f` the focal length:
+
+```
+δû ≈ J_π (−[R b]× δθ + λ δt + t δλ),     ‖J_π‖ ≈ f
+```
+
+Over a 50 ms TUM-VI frame interval the terms are: gyro bias error 10⁻³ rad/s → 0.01 px; time offset
+error 1 ms at 20 rad/s² → 0.2 px; velocity error 5 cm/s at 2 m → 0.2 px; 10 % range error at 2 m
+and 1 m/s → 0.5 px. Leaving out the translation, as rotation-only predictors do, costs 4.8 px in the
+same case. Measured on room 1 (526,000 tracks): the distance from the starting guess to the flow's
+result is 13.1 px median and 33.8 px at the 99th percentile from the previous pixel, 3.0 / 10.9 px
+with the gyro rotation alone, 0.12 / 1.33 px with `π₀(R b + λ t)`.
+
+**Flow.** Each pyramid level doubles the reach of Lucas-Kanade. From the prediction the flow
+uses a 15 px window and one level above the base (`lk_win_size`, `lk_max_level` of
+`motion_prior`) instead of 21 px and three. The pyramid of each image is built once and kept as the
+previous one for the next frame.
+
+**Bad prior.** From the prediction the flow reaches about `win/2 · 2^levels` ≈ 14 px. A prior that
+is off by more (a velocity error of ~1.5 m/s or a rotation error of ~0.07 rad at `f` = 190,
+`λ` = 1 m⁻¹, 50 ms) starts it outside that reach, where on texture it still converges, to the
+wrong place: the flow status does not show it, the outlier test does. If fewer than
+`min_tracked_ratio` of the previous points survive the flow and the outlier test, all points are
+tracked again from their previous pixels with the full window and pyramid and tested with
+RANSAC, and the result with more inliers is kept, so a diverging filter cannot take the front end
+down with it (`lk_fallback` in the tracker's statistics; a synthetic 0.1 rad error keeps as many
+correct tracks as no prior). On TUM-VI the test also fires in the few frames after an
+auto-exposure step (about 2× in brightness), where most tracks are lost with or without the
+prior. There the two flows land on the same pixels where both converge, so before the second
+RANSAC the fallback checks that: if at least half of the points tracked by both agree to 1 px, the
+prior is sound and its result stays.
+
+**Bookkeeping** (`MotionPriorSource`). The filter runs behind the tracker: a frame waits in the
+sequencer until the IMU covers its exposure. When a frame is tracked the filter has either updated
+with the previous tracked frame (its posterior pose there is `T_wb0`, and the current state, at
+or after that exposure, is predicted on to the new one), or not reached the previous frame yet
+(the state is predicted to it, then on), or passed it without an update (the frame was dropped as
+late: no prior). Both poses come from the same estimate, so the relative motion is IMU integration
+only. The prediction integrates the mean only (`ImuPropagator::propagateMean`, the nominal part of
+the same RK4 step without Φ, Q_d and Γ).
+
+**Epipolar-arc gate (optional, `gate: true`).** A static point seen along `b` must appear in the
+new frame on the arc of directions
+
+```
+a(λ) = (R b + λ t) / ‖R b + λ t‖,     λ ∈ [0, 1/r_min]
+```
+
+A track is kept if `f d ≤ gate_px + f (λ σ_t + |ω| σ_td)`, with `d` the angle of its new ray from
+the arc (the out-of-plane angle where the ray projects onto the arc, the angle to the nearer end
+otherwise), `σ_t` the translation error allowed for the prediction and `|ω| σ_td` the rotation
+error of a time-offset error `σ_td` at the frame's mean rate `|ω| = ‖log R‖ / Δt` (2 rad/s and 1 ms:
+2 mrad, 0.4 px at `f` = 190, 0.9 px at `f` = 458). Gyro bias (σ_bg Δt ≈ 5·10⁻⁵ rad) and scale errors
+are smaller and left out. Constant `σ_t`, `σ_td` are a simplification; the filter's covariance
+(`σ_t ≈ √P_vv Δt`) would be the better source, to try when the gate is enabled. A frame in which fewer than
+`min_inlier_ratio` of the tracks pass uses RANSAC instead. Unlike RANSAC the gate bounds the range,
+has no degenerate case under pure rotation (a synthetic turn: RANSAC passes 4 % wrong tracks, the
+gate none) and costs 0.03 ms instead of 1.6 ms. It is **off by default**: it is uniform in angle,
+and on raw magistrale 2 it keeps fisheye edge tracks that the RANSAC threshold on `x/z` drops
+(section 15). There the error grew from 3.19 to 4.06 m (six starts, ±0.5 m spread), while
+prediction with RANSAC gave 3.47 m.
+
+**Results** (`config/tumvi_room.yaml`; rooms: mean ± standard deviation over six starts;
+magistrale 2: six starts from its first ground-truth frame; RPE over 10 frames):
+
+| | room1 ATE | room2 ATE | room3 ATE | rooms RPE trans | magistrale 2 ATE | Track (room1) |
+|---|---|---|---|---|---|---|
+| No prior | 0.081 ± 0.024 | 0.059 ± 0.007 | 0.099 ± 0.013 | 1.05 cm | 3.19 ± 0.48 | 6.6 ms |
+| **Prior, RANSAC (default)** | 0.071 ± 0.006 | 0.063 ± 0.007 | 0.076 ± 0.004 | 0.91 cm | 3.47 ± 0.57 | 5.8 ms |
+| Prior and gate | 0.070 ± 0.005 | 0.053 ± 0.014 | 0.074 ± 0.003 | 0.84 cm | 4.06 ± 0.54 | 4.7 ms |
+
+EuRoC (60 s subsets, one run, ATE / RPE trans / RPE rot): V1_01 0.077 m / 2.41 cm / 0.239° without
+the prior, 0.076 m / 2.37 cm / 0.236° with it; V1_02 0.064 m / 2.23 cm / 0.195° and 0.061 m /
+2.09 cm / 0.174°. With `motion_prior.enabled: false` the output is identical to before.
+
+## 18. Keypoint Distribution
+
+Where the features are matters as much as how many there are. A feature constrains the pose along
+its own ray only, so a frame whose tracks bunch on one textured patch leaves the motion poorly
+determined in the directions that patch does not see (to first order, the information of the update
+is `Σ Hᵢᵀ Hᵢ / σ²` over the features, and features with similar bearings contribute nearly the same
+rows). The previous detector added the strongest FAST corners (threshold 20) only when fewer than
+`max_features / 2` tracks were left, so features gathered on high-contrast texture and the rest of
+the image stayed empty until the count halved.
+
+**Grid detection** (`tracker.grid`). Every frame the image is divided into 24 px cells. FAST runs
+with a low threshold (7), so that weak-texture cells have candidates, outside an 8 px disc around
+every tracked point and inside the fisheye detection mask. Corners are taken best first in two
+passes: first the best corner of every cell without a feature, then further corners up to
+`max_per_cell` = 2 per cell until `max_features`, each at least 8 px from every other point.
+
+**Ranking** by the Shi-Tomasi score, the smaller eigenvalue of the 2×2 gradient matrix
+`G = Σ ∇I ∇Iᵀ` over a 7×7 window, instead of the FAST response. The patch aligner's sub-pixel
+covariance is `σ² G⁻¹`, so `λ_min(G)` bounds its worst-direction error: the score ranks a corner
+by how well it can be tracked, which the FAST response (contrast around a circle) does not.
+
+**Results** (`config/tumvi_room.yaml`, with the motion prior of section 17; six starts each):
+
+| | room1 ATE | room2 ATE | room3 ATE | rooms RPE trans | magistrale 2 ATE | features | Track |
+|---|---|---|---|---|---|---|---|
+| Strongest corners | 0.073 ± 0.007 | 0.063 ± 0.007 | 0.078 ± 0.004 | 0.92 cm | 3.47 ± 0.57 | 200 | 5.9 ms |
+| Grid, FAST 20, FAST response | 0.052 ± 0.006 | 0.051 ± 0.009 | 0.059 ± 0.006 | 0.81 cm | | 150 | |
+| **Grid, FAST 7, Shi-Tomasi (default)** | 0.036 ± 0.004 | 0.044 ± 0.002 | 0.052 ± 0.002 | 0.72 cm | 3.19 ± 0.30 | 275 | 17.2 ms |
+
+Track: room 1, start 0, one run alone. EuRoC (60 s subsets, one run, ATE / RPE trans / RPE rot):
+V1_01 0.076 m / 2.37 cm / 0.236° → 0.051 m / 2.26 cm / 0.233°; V1_02 0.061 m / 2.09 cm / 0.174° →
+0.034 m / 2.00 cm / 0.141°.
+
+**Cost.** Tracking time about triples. It grows mostly in two places, measured on room 1: stereo matching, 4.0 → 7.0 ms, because there are more
+features and more of them have no right match (85 % matched against 96 %), so the curve search
+runs for them every frame; and the essential-matrix RANSAC, 1.4 → 5.8 ms. 70 % of the RANSAC time
+is in 120 frames (of 2,818) where fewer than half the tracks agree and RANSAC runs to its 1,000
+iteration limit, and 106 of those 120 frames follow an auto-exposure step (the image brightness
+changes by about 2×, the top 5 % of frame-to-frame changes), which breaks the brightness constancy
+of the optical flow; weak-texture tracks suffer most. Two fixes were tried and dropped:
+
+- Scaling the previous image by the exposure gain (ratio of median brightness over unsaturated
+  pixels; it fits the steps to 0.6-4 grey levels, against 3-10 for matching mean and spread) cut
+  tracking to 10.9 ms but made the rooms worse (0.045 / 0.049 / 0.059 m), plausibly because
+  8-bit scaling by 0.4 loses gradient resolution and tracks that survive the step carry a bias.
+- Capping RANSAC at 200 iterations saved little time and made room 1 worse (0.039 m).
+
+Stage 3 (predicted left-right matches, left-only retry every few frames) targets the stereo
+time, and a gain-invariant patch aligner (ECC, stage 4) the exposure steps.
+
+## 19. Predicted Stereo Matches and an Edge-weighted Gate
+
+Stage 2 tripled the tracking time (section 18). On room 1 the time went to the left-right search
+(6.8 ms) and the essential-matrix RANSAC with its bad-prior check (8.4 ms).
+
+**Predicted range.** With the motion prior, a tracked feature with inverse range `λ` along its ray
+`b` is at `(R b + λ t)/λ` in the new frame, so its inverse range there is
+
+```
+λ' = λ / ‖R b + λ t‖
+```
+
+and that, not last frame's `λ`, seeds its left-right match.
+
+**Direct refinement** (`stereo_direct_seed`). The match of a seeded feature starts at the curve
+point `c(λ') = π₁(R_S b' + λ' p_S)` and goes straight to the 2-D refinement, without the ZNCC
+search along ±30 % of `λ`. A range error `δλ` moves the start by about `f ‖p_S‖ δλ` ≈ 190 · 0.1 m
+· δλ, under a pixel for `δλ` < 0.05 m⁻¹, well inside the refinement's reach; the ZNCC and
+curve-distance checks still apply. If the direct refinement fails (a wrong or drifted seed), the
+same call searches the seed's ±30 % window as before, so a bad seed cannot keep a track left-only
+for good; this costs time only on failures. Seeds are moved only when the prior was trusted: not
+after a bad-prior fallback (section 17) and not when the gate itself fell back to RANSAC.
+
+**Left-only retry** (`stereo_retry_interval`). A tracked feature without a right match has no
+seed and searches the whole curve (hundreds of ZNCC samples). It now does so every 5th frame and
+stays a left-only observation in between; new corners always search. A match beyond 30 m
+(`λ` < 1/30 m⁻¹, under a pixel of disparity) stores no seed, so it too joins this schedule. The
+pyramids of both images are built once per frame and shared with the refinement.
+
+**Edge-weighted gate** (`motion_prior.gate_plane`). The angle gate of section 17 is uniform over
+the sphere. With `gate_plane` its whole threshold, the allowance for the prior's errors included,
+is divided by `1/c²`, `c = max(min(cos θ₀, cos θ₁), 0.2)`, θ the angle of each ray from the
+optical axis:
+
+```
+keep  ⇔  f·d ≤ c² · (gate_px + f (λ σ_t + |ω| σ_td))
+```
+
+This is **not** a RANSAC equivalent. On the normalised plane `(x/z, y/z)` an angle at θ grows by
+`1/cos²θ` radially but `1/cos θ` tangentially, and RANSAC's Sampson distance is measured across
+the epipolar line, which under forward motion is mostly the tangential direction. So at the 69°
+detection limit this gate is up to `1/cos θ` ≈ 2.8× tighter than RANSAC, and tighter still for
+the allowance terms, which RANSAC has no counterpart for. It is a deliberate down-weighting of
+edge tracks, which carry the largest systematic error (section 15). Rays with `c` < 0.2 (beyond
+78.5°, only tracks that drifted out past `max_detect_theta`) get the tightest threshold; they are
+tested, not passed. The gate costs 0.05 ms instead of RANSAC's search and works from the prior's
+motion instead of a 5-point hypothesis from the noisy tracks.
+
+**Ablation of the edge scaling** (six starts each; magistrale 2 from frames 44 to 64; corridor 1 is
+held out: it was not used to choose anything):
+
+| Gate | room1 | room2 | room3 | magistrale 2 | corridor 1 |
+|---|---|---|---|---|---|
+| RANSAC (stage 2, main) | 0.036 ± 0.004 | 0.044 ± 0.002 | 0.052 ± 0.002 | 3.19 ± 0.30 | 0.22 ± 0.13 |
+| **c², allowance scaled (default)** | 0.043 ± 0.002 | 0.042 ± 0.002 | 0.055 ± 0.003 | **2.49 ± 0.11** | **0.18 ± 0.04** |
+| c², allowance unscaled | 0.041 ± 0.005 | 0.045 ± 0.003 | 0.047 ± 0.001 | 2.99 ± 0.12 | 0.27 ± 0.10 |
+| exact plane scale `‖J_π(b₁) n̂⊥‖`, allowance scaled | 0.036 ± 0.005 | 0.043 ± 0.003 | 0.054 ± 0.002 | 3.41 ± 0.13 | 0.25 ± 0.05 |
+| exact plane scale, allowance unscaled | 0.040 ± 0.004 | 0.047 ± 0.003 | 0.050 ± 0.003 | 3.55 ± 0.22 | 0.28 ± 0.08 |
+| angle gate, rays beyond 69° dropped | 0.055 ± 0.005 | 0.050 ± 0.003 | 0.070 ± 0.001 | 2.33 ± 0.08 | 0.24 ± 0.05 |
+
+The exact normalised-plane scale, the one that does match RANSAC, gains nothing on magistrale 2:
+the gain comes from tightening at the edge, and the more it tightens (allowance scaled, or a hard
+θ cap) the better magistrale 2 gets. The hard cap costs the rooms most; `c²` with the allowance
+scaled is the best compromise and the only variant better than RANSAC on held-out corridor 1:
+0.18 ± 0.04 m against 0.24 ± 0.05 m for the same code with RANSAC (`gate: false`), 2.3 standard
+errors. The gate falls back to RANSAC in about 1 % of magistrale
+2's frames (97 to 101 of 10,750 per start).
+
+**Results** (`config/tumvi_room.yaml`, six starts each; Track: room 1, start 0, one run alone):
+
+| | room1 ATE | room2 ATE | room3 ATE | rooms RPE trans | magistrale 2 ATE | Track |
+|---|---|---|---|---|---|---|
+| Stage 2 (grid, RANSAC) | 0.036 ± 0.004 | 0.044 ± 0.002 | 0.052 ± 0.002 | 0.72 cm | 3.19 ± 0.30 | 17.2 ms |
+| + predicted stereo, retry 5 | 0.036 ± 0.003 | 0.047 ± 0.004 | 0.053 ± 0.004 | 0.72 cm | 3.40 ± 0.20 | 14.5 ms |
+| + angle gate | 0.045 ± 0.003 | 0.045 ± 0.002 | 0.048 ± 0.002 | 0.72 cm | 3.69 ± 0.18 | |
+| **+ edge-weighted gate (default)** | 0.043 ± 0.002 | 0.042 ± 0.002 | 0.055 ± 0.003 | 0.69 cm | **2.49 ± 0.11** | 12.4 ms |
+
+Predicted stereo and the retry alone do not improve accuracy (magistrale 2 3.19 → 3.40, 1.4
+standard errors, noise); they are for speed. The accuracy gain is the gate's. All starts come
+from one recording per sequence, so the spreads measure sensitivity to the start frame, not
+variation across recordings.
+
+EuRoC keeps RANSAC (`gate: false`): its pinhole images have no fisheye edge, and with the plane
+gate V1_01 / V1_02 are 0.053 / 0.035 m against 0.051 / 0.034 m with RANSAC.
+
+## 20. ECC Patch Alignment
+
+Lucas-Kanade minimises the sum of squared differences `Σ (I(x + d) − T(x))²`, which assumes the
+brightness does not change. TUM-VI's auto-exposure changes it in steps of about 2× (section 18),
+and the two cameras of the pair differ in gain and vignetting. ECC (enhanced correlation
+coefficient, Evangelidis and Psarakis 2008) instead maximises the zero-mean normalised correlation
+
+```
+ρ(p) = t̂ᵀ î(p) / ‖î(p)‖
+```
+
+with `t̂` the zero-mean template scaled to unit norm and `î(p)` the zero-mean patch at `p`. `ρ` does
+not change under `I → a I + b`. Linearising `î(p + Δ) ≈ î + G Δ` (`G` the zero-mean gradients of
+the patch, `n × 2`), the maximum of the linearised `ρ` over `Δ` is
+
+```
+Δ = (GᵀG)⁻¹ Gᵀ (κ t̂ − î),    κ = (‖î‖² − îᵀ P î) / (t̂ᵀ î − t̂ᵀ P î),    P = G (GᵀG)⁻¹ Gᵀ
+```
+
+iterated from the start (`patch_aligner.hpp`, translation only, at most 10 steps of at most 4 px
+in all). It is local, which the motion prior makes sufficient: the start is 0.12 px median and
+1.3 px at the 99th percentile from the answer. The cost per iteration is that of an LK iteration
+on one level. On a synthetic shift with gain 0.45 and offset 40, LK lands 3.6 px off on average,
+ECC 0.06 px (the 8-bit quantisation of the darker image).
+
+ECC can replace LK in the temporal tracking from the predicted pixel (`motion_prior.ecc`; window
+15 px, coarse to fine over the same pyramid levels as the predicted flow, accepted at ZNCC ≥
+`ecc_min_score` = 0.5) and in the left-right refinement (`stereo_ecc`; the matcher's ZNCC and gate
+checks unchanged). A bad prior still falls back to the full LK pyramid (section 17). **Both are off
+(opt-in) in the shipped configs**, for the results below.
+
+**Two flaws, found on a held-out sequence.** The first version (one level, ZNCC ≥ 0.8) made
+TUM-VI corridor 1, a sequence not used for any tuning, 2.5× worse than LK (0.18 → 0.45 m). The
+error was heading drift: −3.6° at the end against −1.8° with LK. It is not ECC's precision (on
+real frame pairs its forward-backward error is 0.02 px against LK's 0.01 px, with no mean bias),
+not exposure steps (ECC on only those frames, or on all but those, is as bad), and not wrong
+tracks (a forward-backward check does not help). Two causes:
+
+- *Basin.* A single level only has the basin of its window. From a start 3 px off, a quarter of
+  the corners on corridor 1 converge to a wrong optimum, biased towards the start (0.16 px on
+  average); one coarser level first brings that to 0.003 px. Rotations shift the prediction
+  error consistently, so this bias turns into a heading bias. (`alignEccPyramid`; corridor 1
+  0.45 → 0.34 m.)
+- *Acceptance.* ZNCC ≥ 0.8 drops faint, blurred points far down a corridor, which constrain the
+  heading most. At 0.5 the heading drift is LK's again (−1.9°); corridor 1 0.34 → 0.25 m (0.7:
+  0.31 m).
+
+**Results** (six starts each; magistrale 2 from frames 44 to 64; corridor 1 held out):
+
+| | room1 | room2 | room3 | magistrale 2 | corridor 1 | EuRoC V1_01 / V1_02 |
+|---|---|---|---|---|---|---|
+| **LK (stage 3, default)** | 0.043 ± 0.002 | 0.042 ± 0.002 | 0.055 ± 0.003 | 2.49 ± 0.11 | **0.18 ± 0.04** | **0.051 / 0.034** |
+| ECC, one level, ZNCC ≥ 0.8 | 0.034 ± 0.002 | 0.057 ± 0.001 | 0.027 ± 0.001 | 1.99 ± 0.14 | 0.45 ± 0.02 | 0.053 / 0.031 |
+| ECC, coarse to fine, ZNCC ≥ 0.5 | 0.032 ± 0.002 | 0.053 ± 0.001 | 0.028 ± 0.002 | 2.23 ± 0.21 | 0.25 ± 0.05 | 0.056 / 0.045 |
+| + review fixes (opt-in) | 0.033 ± 0.002 | 0.054 ± 0.001 | 0.029 ± 0.001 | 2.46 ± 0.24 | 0.27 ± 0.06 | |
+| ECC stereo only (LK temporal) | 0.044 ± 0.003 | 0.048 ± 0.002 | 0.058 ± 0.003 | 2.35 ± 0.16 | 0.25 ± 0.12 | |
+
+The review fixes (stereo ECC coarse to fine as well; a coarse level moves the start only if it
+matches at ZNCC ≥ `ecc_min_score`; patches near the border extended by replication instead of
+dropped) are correctness fixes; their effect is within noise on the rooms and corridor 1, and
+magistrale 2's 0.23 m loss is 1.8 standard errors. ECC halves the error on rooms 1 and 3, is level
+with LK on magistrale 2, and is worse on room 2 (error spread
+over the whole run, not a scale error), on corridor 1 (0.27 against 0.18 m) and on EuRoC. Its
+right-match share is higher (92 % against 84 %). With only rooms 1 and 3 clearly better and room 2,
+corridor 1 and EuRoC worse, it is opt-in until room 2 and corridor 1 are understood (the study's
+prototype showed the same room 2 loss).
 
 ---
 
 *Source references: `src/imu_propagator.cpp`, `src/msckf_math.cpp`, `src/schmidt_msckf.cpp`,
-`src/camera_model.cpp`, `src/guided_matcher.cpp`, `src/stereo_tracker.cpp`,
+`src/camera_model.cpp`, `src/guided_matcher.cpp`, `src/patch_aligner.cpp`, `src/stereo_tracker.cpp`,
 `include/ekf_vio/sequencer.hpp`, `include/ekf_vio/types.hpp`*

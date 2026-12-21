@@ -17,7 +17,91 @@
 - **Results** (simulation, `docs/ekf_vio_math.md` §11.2): 2 s of handheld motion, 400 starts: tilt
   0.51° RMS (0.89° at 95 %), body velocity 0.008 m/s, gyro bias 5·10⁻⁴ rad/s; mean NEES per degree
   of freedom 0.95 to 1.00. 4 s: tilt 0.33°.
-- `ImuPropagator::prime()`, `math::rotationToVertical()` (shared with `StaticInitializer`).
+- `math::rotationToVertical()` (shared with `StaticInitializer`).
+
+## Unreleased: ECC patch alignment, opt-in (frontend stage 4)
+
+- **`alignEcc` / `alignEccPyramid`** (`patch_aligner.hpp`): enhanced correlation coefficient
+  alignment of a patch, translation only, invariant to gain and offset, coarse to fine over the
+  optical-flow pyramid. Under a synthetic 0.45× gain change it stays within 0.06 px where
+  Lucas-Kanade drifts 3.6 px.
+- Usable from the predicted pixel in temporal tracking (`tracker.motion_prior.ecc`, accepted at
+  `ecc_min_score`, 0.5) and in the left-right refinement (`tracker.stereo_ecc`). **Off (opt-in) in
+  the shipped configs**: the default output is unchanged.
+- **Trade-off** (`docs/ekf_vio_math.md` §20, six starts each): ECC is better on TUM-VI rooms 1
+  and 3 (0.043 → 0.033, 0.055 → 0.029 m), level on magistrale 2 (2.49 → 2.46 m), and worse on
+  room 2 (0.042 → 0.054 m), held-out corridor 1 (0.18 → 0.27 m) and EuRoC V1_01 / V1_02 (0.051 /
+  0.034 → 0.056 / 0.045 m).
+- Stereo ECC is coarse to fine too; a coarse level moves the start only if it matches; patches near
+  the border are extended by replication instead of dropped.
+- Two flaws found on corridor 1 and fixed before that measurement: single-level ECC converged to a
+  wrong optimum from starts 3 px or more off (biased towards the start), and a ZNCC threshold of
+  0.8 dropped faint distant points that hold the heading; together they doubled the yaw drift
+  (corridor 1 0.45 m).
+
+## Unreleased: predicted stereo matches and an edge-weighted gate (frontend stage 3)
+
+- **Predicted range seeds**: a tracked feature's inverse range is moved to the new frame,
+  `λ' = λ / ‖R b + λ t‖`, before it seeds the left-right match.
+- **Direct refinement** (`tracker.stereo_direct_seed`): a seeded match starts the 2-D
+  refinement at its curve point without the ZNCC search; if that fails it searches the seed's
+  ±30 % window in the same call. Seeds are moved only when the prior was trusted (no bad-prior
+  or gate fallback). Pyramids of both images are built once per frame and shared
+  (`matchLeftToRight` takes them optionally).
+- **Left-only retry** (`tracker.stereo_retry_interval`): a track without a right match searches
+  the whole curve every n-th frame (5 on TUM-VI) instead of every frame.
+- **Edge-weighted gate** (`tracker.motion_prior.gate_plane`): the epipolar-arc gate's whole
+  threshold is multiplied by `c²`, `c = max(min cos θ of the two rays, 0.2)`. This down-weights
+  fisheye edge tracks and is tighter than RANSAC there (not an equivalent of it); rays beyond
+  78.5° are tested with the tightest threshold. On TUM-VI the gate (`gate: true`) now replaces
+  RANSAC; EuRoC keeps RANSAC. `StereoTracker::TrackStats` gains `stereo_skipped`.
+- **Result** (`docs/ekf_vio_math.md` §19, with an ablation of the edge scaling): TUM-VI magistrale 2
+  3.19 ± 0.30 → 2.49 ± 0.11 m, held-out corridor 1 0.22 ± 0.13 → 0.18 ± 0.04 m, rooms 1–3
+  0.036 / 0.044 / 0.052 → 0.043 / 0.042 / 0.055 m, RPE trans 0.72 → 0.69 cm; tracking on room 1
+  17.2 → 12.4 ms. EuRoC unchanged.
+
+## Unreleased: keypoint distribution (frontend stage 2)
+
+- **Grid detection** (`tracker.grid`, on in both shipped configs): every frame the best corner of
+  each empty 24 px cell, from FAST at threshold 7 so weak-texture cells take part, ranked by the
+  Shi-Tomasi score (smaller eigenvalue of the gradient matrix, which bounds the aligner's
+  sub-pixel error), at most 2 per cell and 8 px from every other point. Off: the previous
+  detector (strongest corners when fewer than `max_features / 2` are tracked).
+- **Result** (`docs/ekf_vio_math.md` §18): TUM-VI rooms 1–3, six starts, ATE 0.073 / 0.063 / 0.078
+  → 0.036 / 0.044 / 0.052 m, RPE trans 0.92 → 0.72 cm; magistrale 2 3.47 ± 0.57 → 3.19 ± 0.30 m;
+  EuRoC V1_01 0.076 → 0.051 m, V1_02 0.061 → 0.034 m.
+- **Cost:** tracking time about triples (5.9 → 17.2 ms on room 1: more stereo searches; RANSAC at its iteration limit in
+  frames after auto-exposure steps). Stages 3 and 4 target it.
+
+## Unreleased: motion prior for the tracker (frontend stage 1)
+
+- **Predicted optical flow.** The runner predicts the left camera's motion from the filter state
+  and the IMU readings up to the new exposure (`ImuMeanPredictor`, `cameraMotion`) and calls
+  `StereoTracker::setMotionPrior` before each frame. Each feature's flow starts at
+  `π(R b + λ t)` (its ray `b`, inverse range `λ`), 0.12 px median from where it lands against
+  13 px from the previous pixel, so it runs with a 15 px window and one pyramid level above the
+  base. The current image's pyramid is built once and reused as the previous one.
+- **Epipolar-arc gate** (`tracker.motion_prior.gate`, off by default): rejects tracks by the angle
+  of their new ray from the arc `(R b + λ t)/‖·‖`, `λ ∈ [0, 1/r_min]`, instead of the
+  essential-matrix RANSAC, with a RANSAC fallback for a frame where fewer than half pass. Off
+  because on magistrale 2 it keeps fisheye edge tracks that RANSAC drops (3.19 → 4.06 m).
+- **Result** (`docs/ekf_vio_math.md` §17): TUM-VI rooms 1–3, mean of six starts, ATE 0.081 / 0.059 /
+  0.099 → 0.071 / 0.063 / 0.076 m, RPE trans 1.05 → 0.91 cm, spread over starts down in rooms 1 and
+  3; tracker 6.6 → 5.8 ms per frame. EuRoC V1_01 and V1_02 slightly better on every metric.
+  `tracker.motion_prior.enabled: false` reproduces the previous output exactly.
+- **Bad prior fallback** (`tracker.motion_prior.min_tracked_ratio`): when fewer than half of the
+  previous points survive the predicted flow and the outlier test, all points are tracked again
+  without the prediction (full window and pyramid) and tested with RANSAC, and the result with
+  more inliers is kept, so the front end does not depend on the filter's health. Counted in the
+  run summary.
+- **Gate width** gains the rotation error of a time-offset error, `f |ω| σ_td`
+  (`gate_sigma_td`, 1 ms).
+- **`MotionPriorSource`** (library) keeps the bookkeeping of which frame the filter state belongs
+  to, with unit tests for the updated, lagging and dropped-frame cases; the runner only forwards
+  events to it. `ImuPropagator::propagateMean` integrates the mean without Φ, Q_d and Γ.
+- **Behaviour changes.** A point that optical flow places outside the image is now lost, with or
+  without the prior (OpenCV keeps points up to one window outside). A config without a
+  `tracker.motion_prior` block keeps the prior off; both shipped configs turn it on.
 
 ## Unreleased: start from rest without ground truth
 

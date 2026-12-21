@@ -46,6 +46,13 @@ struct GuidedMatchParams {
   double min_gate_px = 1.0;
   double gate_sigmas = 3.0;
   double seed_window = 0.3;  // with a seed: search λ within ±30 % of it (and at least ±2 px)
+  // With a seed: start the refinement at c(seed) without the ZNCC search.  For seeds predicted
+  // to the new frame (λ' = λ / ‖R b + λ t‖), whose curve point is within a pixel or two of the
+  // match: the refinement reaches it, and the ZNCC and gate checks still apply.
+  bool direct_seed = false;
+  // Refine with ECC (patch_aligner.hpp, invariant to the cameras' gain difference) instead of
+  // Lucas-Kanade; one level, window lk_win.
+  bool ecc = false;
 };
 
 struct GuidedMatch {
@@ -55,6 +62,7 @@ struct GuidedMatch {
   double zncc = -1.0;
   double curve_dist = 0.0;  // signed distance from the curve [px]
   double gate = 0.0;        // gate used [px]
+  bool direct = false;      // refined straight from its seed (direct_seed), without a search
 };
 
 // Samples of c(λ) for λ from lo to hi, consecutive pixels at most max_step px apart.
@@ -65,12 +73,16 @@ std::vector<std::pair<double, Eigen::Vector2d>> sampleEpipolarCurve(const Stereo
                                                                     double max_step = 1.0);
 
 // Match every left pixel.  seeds[i] < 0: no seed.  P_S (6×6, [θ_S, p_S]) may be null (gate =
-// min_gate_px).  left and right are 8-bit grayscale.
+// min_gate_px).  left and right are 8-bit grayscale.  left_pyr and right_pyr, if given, are
+// their optical-flow pyramids (cv::buildOpticalFlowPyramid, at least lk_levels levels above the
+// base, window at least lk_win), built once per frame instead of in every call.
 std::vector<GuidedMatch> matchLeftToRight(const cv::Mat& left, const cv::Mat& right,
                                           const StereoRig& rig,
                                           const std::vector<Eigen::Vector2d>& left_px,
                                           const std::vector<double>& seeds,
                                           const Eigen::Matrix<double, 6, 6>* P_S,
-                                          const GuidedMatchParams& params = {});
+                                          const GuidedMatchParams& params = {},
+                                          const std::vector<cv::Mat>* left_pyr = nullptr,
+                                          const std::vector<cv::Mat>* right_pyr = nullptr);
 
 }  // namespace ekf_vio

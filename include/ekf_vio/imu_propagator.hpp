@@ -83,6 +83,10 @@ class ImuPropagator {
   // LinPoint); lin must stay the same for the whole run.
   Transition propagate(ImuState& x, const ImuData& imu, double dt, const LinPoint& lin);
 
+  // The nominal-state part of propagate() alone (same RK4 stages, same result to rounding):
+  // no Φ, Q_d or Γ.  For predictions that need the mean only.
+  void propagateMean(ImuState& x, const ImuData& imu, double dt);
+
   // First-estimates form of the θ column of Φ for a step x0 → x1:
   //   Φ_θθ = R1ᵀ R0
   //   Φ_vθ = −[v1 − v0 − g dt]× R0
@@ -97,10 +101,9 @@ class ImuPropagator {
 
   // Forget the buffered previous reading (next step uses zero-order hold).
   void reset() { has_prev_imu_ = false; }
-  // Set the buffered previous reading without a step: the next propagate() interpolates from
-  // it.  For an interval that starts at a known reading (preintegration).
-  void prime(const ImuData& imu) {
-    prev_imu_ = imu;
+  // Use `m` as the reading at the start of the next step (its timestamp is the start time).
+  void setPreviousReading(const ImuData& m) {
+    prev_imu_ = m;
     has_prev_imu_ = true;
   }
 

@@ -76,6 +76,15 @@ struct TrackerConfig {
   double epipolar_thresh_px = 3.0;
   double min_zncc = 0.8;           // fisheye left-to-right matcher (stage 5)
   double max_detect_theta = 1.45;  // fisheye: detect within this angle of the axis [rad]
+  // Motion prior from the filter (optional block tracker.motion_prior): predicted optical flow
+  // and the epipolar-arc gate instead of RANSAC.  See StereoTracker::Params::Prior.
+  bool motion_prior = false;  // a config without the block keeps the previous behaviour
+  StereoTracker::Params::Prior prior;
+  StereoTracker::Params::Grid grid;
+  int stereo_retry_interval = 1;  // fisheye: full stereo search of a rangeless track every n frames
+  bool stereo_direct_seed = false;
+  bool stereo_ecc = false;  // fisheye: ECC instead of LK in the left-right refinement
+                            // refine from the seed's curve point, no ZNCC search
 };
 
 struct InitialCovarianceConfig {
@@ -244,7 +253,37 @@ inline Config loadConfig(const std::string& path) {
   if (tr["epipolar_thresh_px"])
     cfg.tracker.epipolar_thresh_px = tr["epipolar_thresh_px"].as<double>();
   if (tr["min_zncc"]) cfg.tracker.min_zncc = tr["min_zncc"].as<double>();
+  if (tr["stereo_retry_interval"])
+    cfg.tracker.stereo_retry_interval = tr["stereo_retry_interval"].as<int>();
+  if (tr["stereo_ecc"]) cfg.tracker.stereo_ecc = tr["stereo_ecc"].as<bool>();
+  if (tr["stereo_direct_seed"])
+    cfg.tracker.stereo_direct_seed = tr["stereo_direct_seed"].as<bool>();
   if (tr["max_detect_theta"]) cfg.tracker.max_detect_theta = tr["max_detect_theta"].as<double>();
+  if (const auto& gd = tr["grid"]) {
+    auto& g = cfg.tracker.grid;
+    if (gd["enabled"]) g.enabled = gd["enabled"].as<bool>();
+    if (gd["cell"]) g.cell = gd["cell"].as<int>();
+    if (gd["fast_threshold"]) g.fast_threshold = gd["fast_threshold"].as<int>();
+    if (gd["max_per_cell"]) g.max_per_cell = gd["max_per_cell"].as<int>();
+    if (gd["min_distance"]) g.min_distance = gd["min_distance"].as<double>();
+    if (gd["shi_tomasi"]) g.shi_tomasi = gd["shi_tomasi"].as<bool>();
+  }
+  if (const auto& mp = tr["motion_prior"]) {
+    auto& pr = cfg.tracker.prior;
+    if (mp["enabled"]) cfg.tracker.motion_prior = mp["enabled"].as<bool>();
+    if (mp["lk_win_size"]) pr.lk_win_size = mp["lk_win_size"].as<int>();
+    if (mp["lk_max_level"]) pr.lk_max_level = mp["lk_max_level"].as<int>();
+    if (mp["gate"]) pr.gate = mp["gate"].as<bool>();
+    if (mp["gate_px"]) pr.gate_px = mp["gate_px"].as<double>();
+    if (mp["gate_sigma_t"]) pr.gate_sigma_t = mp["gate_sigma_t"].as<double>();
+    if (mp["gate_sigma_td"]) pr.gate_sigma_td = mp["gate_sigma_td"].as<double>();
+    if (mp["gate_plane"]) pr.gate_plane = mp["gate_plane"].as<bool>();
+    if (mp["ecc"]) pr.ecc = mp["ecc"].as<bool>();
+    if (mp["ecc_min_score"]) pr.ecc_min_score = mp["ecc_min_score"].as<double>();
+    if (mp["min_tracked_ratio"]) pr.min_tracked_ratio = mp["min_tracked_ratio"].as<double>();
+    if (mp["min_range"]) pr.min_range = mp["min_range"].as<double>();
+    if (mp["min_inlier_ratio"]) pr.min_inlier_ratio = mp["min_inlier_ratio"].as<double>();
+  }
 
   // Initial covariance
   const auto& ic = root["initial_covariance"];
@@ -300,7 +339,12 @@ inline StereoTracker::Params toTrackerParams(const TrackerConfig& tc) {
   p.ransac_thresh_px = tc.ransac_thresh_px;
   p.epipolar_thresh_px = tc.epipolar_thresh_px;
   p.guided.min_zncc = tc.min_zncc;
+  p.guided.direct_seed = tc.stereo_direct_seed;
+  p.guided.ecc = tc.stereo_ecc;
+  p.stereo_retry_interval = tc.stereo_retry_interval;
   p.max_detect_theta = tc.max_detect_theta;
+  p.prior = tc.prior;
+  p.grid = tc.grid;
   return p;
 }
 
