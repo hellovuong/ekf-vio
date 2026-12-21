@@ -1,22 +1,30 @@
 # Changelog
 
-## Unreleased: preintegration and the solver for a start in motion (not connected yet)
+## Unreleased: start in motion without ground truth (`initialization.mode: dynamic`)
 
-- **`ImuPreintegrator`**: preintegrated IMU readings between keyframes (Forster et al., RSS 2015)
-  as the end state of the filter's own RK4 propagator started at identity with gravity off. Bias
+- **`initialization.mode: dynamic`**: the filter starts from the first 2 s of tracked frames and IMU
+  readings in motion (`DynamicStart`). Default unchanged: the shipped configs keep `ground_truth`.
+- **`ImuPreintegrator`**: preintegrated IMU readings between frames (Forster et al., RSS 2015) as
+  the end state of the filter's own RK4 propagator started at identity with gravity off. Bias
   Jacobians and covariance are blocks of the chained `Φ` and `Q`.
-- **`DynamicInitializer`**: first state and `P0` from stereo keyframe poses and the preintegrations
-  between them: gyro bias, then velocities and gravity (linear), then a refinement with `‖g‖` fixed
-  and bias priors. The residual noise keeps the pose error shared by neighbouring pairs; without it
-  the covariance of the gyro bias and velocity is 10 to 50 × too large.
-- **Acceptance**: gravity magnitude after the linear step, predicted tilt and velocity σ, and the
-  fit (`χ²` per degree of freedom ≤ 1.5; 0.99 on average in simulation). Empty intervals and
-  non-finite input are refused.
-- **Not used by the runner yet.** No config or behaviour change; the keyframe poses from the
-  tracker and the test on TUM-VI come next.
-- **Results** (simulation, `docs/ekf_vio_math.md` §11.2): 2 s of handheld motion, 400 starts: tilt
-  0.51° RMS (0.89° at 95 %), body velocity 0.008 m/s, gyro bias 5·10⁻⁴ rad/s; mean NEES per degree
-  of freedom 0.95 to 1.00. 4 s: tilt 0.33°.
+- **`StereoWindow`**: frame poses of the window from the stereo tracks alone (bundle adjustment,
+  outlier pixels removed), with their covariance.
+- **`DynamicInitializer`**: gyro bias, velocities and gravity (linear), then a refinement with `‖g‖`
+  fixed and bias priors, with the poses held at their vision values. The residual noise keeps the
+  pose errors shared between frames. Refuses a wrong gravity magnitude, a poor fit (`χ²`), empty
+  intervals and non-finite input.
+- **`VisualInertialWindow`**: poses, velocities, gravity, biases and landmarks adjusted together,
+  started from the two above; gives the state and `P0`. Needed on real data: vision-only rotations
+  drift 13 mrad over a 2 s window of TUM-VI room 1, the gyro 5 mrad.
+- **`euroc_runner --init-eval <csv>`** attempts a start every 0.2 s over a sequence without running
+  the filter; **`scripts/evaluate_init.py`** compares the attempts with ground truth.
+- **Results** (`docs/ekf_vio_math.md` §11.2, §11.3). Simulation: both solvers consistent (NEES per
+  degree of freedom 0.95 to 1.37). TUM-VI against motion capture, 696 and 711 attempts: room 1
+  90 % accepted, tilt 0.35° median / 0.92° at 95 %, velocity 0.024 m/s median; room 2 (not used to
+  choose `pixel_sigma_scale`) 93 %, 0.36° / 0.88°, 0.019 m/s. ATE over six starts against a
+  ground-truth start: room 1 0.045 against 0.043 m, room 2 0.042 against 0.041 m.
+- **Limits**: the vision noise is scaled by a factor (8) calibrated on room 1; rooms 3 to 6, EuRoC
+  and a start with little motion are not tested. An attempt takes 0.3 s.
 - `math::rotationToVertical()` (shared with `StaticInitializer`).
 
 ## Unreleased: ECC patch alignment, opt-in (frontend stage 4)

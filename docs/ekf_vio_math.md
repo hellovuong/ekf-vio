@@ -1232,8 +1232,8 @@ A start in motion (all TUM-VI sequences) needs the dynamic path (§11.2).
 
 ### 11.2 Start in motion: preintegration and the solver
 
-Not connected to the runner yet: the solver below is tested on simulated motion only. The keyframe
-poses it needs (stereo PnP over the first 2 s) are the next step.
+This section is the solver with the poses given; §11.3 is where the poses come from, the joint
+adjustment that the runner uses, and the results on TUM-VI.
 
 **Preintegrated readings** (`ImuPreintegrator`; Forster et al., RSS 2015). Between two keyframes
 `i`, `j`:
@@ -1331,8 +1331,93 @@ pose, biases drawn from the priors (`σ_ba = 0.1 m/s²`); 400 starts at 2 s, 100
 
 (RMS over three bias axes and two tilt axes: at rest `√2 · 0.58° = 0.83°`.) The errors are compared
 in quantities that do not depend on the unobservable yaw of the world: the tilt, and the velocity in
-the body frame. The vision noise here is independent between keyframes, which real PnP poses against
-a common map are not; that is for the test on TUM-VI to show.
+the body frame. The vision noise here is independent between keyframes. Real poses share their
+landmarks, so `solve()` also takes the full pose covariance (§11.3).
+
+### 11.3 Start in motion on real data (`initialization.mode: dynamic`)
+
+`DynamicStart` keeps the last 2 s of tracked frames and IMU readings. Once the window is full,
+every 4th frame, as soon as the IMU readings have reached that frame:
+
+1. **`StereoWindow`**: the pose of every frame relative to the first from the tracks alone. A bundle
+   adjustment over the window (left-camera poses and landmarks in the first camera frame, left and
+   right pixel residuals through the rig's camera models, Huber, landmarks eliminated,
+   Levenberg-Marquardt). Pixel pairs above 3 × the measured noise are removed and the adjustment is
+   repeated, twice. The pose covariance is `S⁻¹` of the reduced system times the variance factor
+   `σ̂² = cost / (residuals − unknowns)`, so the pixel noise is measured and not a parameter.
+2. **`ImuPreintegrator`** between consecutive frames (§11.2), ends interpolated to the frame stamps.
+3. **`DynamicInitializer`** (§11.2) with those poses and their full covariance
+   (`C = blockdiag(cov_i) + G Σ_e Gᵀ` with `Σ_e` from step 1, mapped to body poses by
+   `ε = R_ic φ`, `η = R_ic(δt − R_i [p_ci]× φ)`). It refuses gross cases by the gravity magnitude
+   and gives the start values of
+4. **`VisualInertialWindow`**: body poses, velocities, gravity direction, biases and landmarks in one
+   problem, with the IMU residuals of §11.2 weighted by the preintegration covariance alone and the
+   pixel residuals of step 1. `P0` is the inverse of the reduced Hessian mapped as in §11.2, with
+   the rotation error of the last pose now a state: `δθ = φ_N − R_Nᵀ E α̃`.
+
+On simulation steps 3 and 4 are two implementations of the same estimate and agree: 60 starts,
+tilt 0.225° RMS and velocity 0.0029 m/s for both, NEES per degree of freedom 1.07 to 1.37, pose
+covariance of step 1 against the pose errors 0.97, variance factor 0.359 for 0.3 px noise on a
+0.5 px scale (expected 0.360).
+
+**TUM-VI rooms, against motion capture.** `euroc_runner --init-eval` attempts a start every 0.2 s
+over the whole sequence without running the filter; `scripts/evaluate_init.py` compares the tilt
+and the body-frame velocity with the ground truth. The rooms are demanding: the median window
+turns by 1.07 rad and moves 1.27 m in 2 s.
+
+What the first version (steps 1 to 3 only, white pixel noise) gave on room 1, 696 attempts:
+
+| | Result |
+|---|---|
+| Accepted by the fit check (χ² ≤ 1.5) | 87 of 696; median χ² per degree of freedom 2.8 |
+| Tilt of the accepted | 0.69° median, 2.19° at 95 %, predicted σ 0.16° |
+| Same solver with motion-capture poses in place of vision | 0.29° median, 1.04° at 95 % |
+| Rotation of the last frame, vision against the gyro | 21 mrad median, 264 mrad at 90 % |
+| Same, gyro against motion capture (bias not removed) | 5.0 mrad median, 9.5 mrad at 90 % |
+
+So the IMU and the solver were sound and the vision-only rotation was the weak part: it drifts
+2 % of the rotation and has gross failures, and its covariance (white pixel noise) is 3 to 5 times
+too small. A camera-IMU time offset is not the cause: shifting the frame stamps by ±5 ms makes
+the tilt error 0.95° and the velocity error 0.07 m/s, with the minimum at 0. Removing outlier
+pixels (step 1) cut the 90 % rotation error from 264 to 52 mrad and the median to 13 mrad. The
+joint adjustment (step 4) lets the gyro carry the rotation.
+
+The pixel noise of step 4 is the noise measured in step 1 times `pixel_sigma_scale`. With white
+noise of the measured size (factor 1) the predicted σ are still 5 to 6 times too small. The factor
+was chosen on room 1 and checked on room 2, which had no part in the choice (ratio: RMS of
+error / predicted σ per degree of freedom, 1 when consistent):
+
+| Factor | Room 1: tilt median / 95 %, ratio | Room 1: velocity median, ratio | Room 2: tilt median / 95 %, ratio | Room 2: velocity median, ratio |
+|---|---|---|---|---|
+| 1 | 0.47° / 1.46°, 5.9 | 0.023 m/s, 4.5 | 0.42° / 1.12°, 6.0 | 0.019 m/s, 5.5 |
+| 6 | 0.40° / 1.02°, 1.33 | 0.025 m/s, 1.10 | 0.39° / 0.98°, 1.46 | 0.020 m/s, 1.23 |
+| **8** | 0.35° / 0.92°, 1.01 | 0.024 m/s, 0.83 | 0.36° / 0.88°, 1.14 | 0.019 m/s, 0.94 |
+| 12 | 0.31° / 0.76°, 0.69 | 0.023 m/s, 0.58 | 0.33° / 0.82°, 0.82 | 0.019 m/s, 0.65 |
+
+With the default (8): room 1, 627 of 696 attempts accepted (43 without visual poses, 15 refused at the
+start values of step 3, 11 not converged); room 2, 662 of 711. An attempt takes 0.32 s (median).
+The factor is large. Tracked features drift, so their errors are
+correlated over the frames, the right pixel is matched from the left one (§16), and the camera
+and IMU models have errors of their own (§13.3, §14). The factor stands for all of that; it is a
+calibration on two sequences of one device, not a derived value.
+
+Trajectory error, mean over six start frames, dynamic start against a ground-truth start at the
+same time (the dynamic start needs 2 s, so the ground-truth runs skip 39 more frames):
+
+| | Ground-truth start | Dynamic start |
+|---|---|---|
+| room 1 ATE | 0.043 ± 0.005 m | 0.045 ± 0.004 m |
+| room 2 ATE | 0.041 ± 0.001 m | 0.042 ± 0.003 m |
+| room 1 RPE | 0.0069 m / 0.372° | 0.0068 m / 0.373° |
+| room 2 RPE | 0.0071 m / 0.503° | 0.0070 m / 0.508° |
+
+**Open.** The velocity error does not fall with the factor (0.019 to 0.025 m/s median); with
+motion-capture poses it was 0.009 m/s, so 0.02 m/s is what the vision geometry costs. The gyro bias
+scatters by 0.003 rad/s between windows of one sequence, far more than its true change. The IMU
+part of χ² is 0 to 2 decimals after the joint fit (the IMU is weighted far above the pixels), so
+`max_imu_chi2_per_dof` refuses nothing in practice; what refuses a window is step 1, the gravity
+magnitude and the convergence. Rooms 3 to 6, the EuRoC sequences and a start with little motion
+have not been run.
 
 ---
 

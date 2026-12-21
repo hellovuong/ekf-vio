@@ -31,8 +31,8 @@ DynamicInitializer::DynamicInitializer(const Params& params, ImuState prior)
     : params_(params), prior_(std::move(prior)) {}
 
 DynamicInitializer::Result DynamicInitializer::solve(
-    const std::vector<Keyframe>& keyframes,
-    const std::vector<ImuPreintegration>& preintegrations) const {
+    const std::vector<Keyframe>& keyframes, const std::vector<ImuPreintegration>& preintegrations,
+    const Eigen::MatrixXd* pose_cov) const {
   Result out;
   const auto n_kf = static_cast<Eigen::Index>(keyframes.size());
   const Eigen::Index n_pairs = n_kf - 1;
@@ -150,16 +150,31 @@ DynamicInitializer::Result DynamicInitializer::solve(
     G.block<3, 3>(r + 6, 6 * (i + 1)).setIdentity();
     G.block<3, 3>(r, (6 * (i + 1)) + 3) = Rt;
   }
-  Eigen::VectorXd sigma_e(6 * n_kf);
-  for (Eigen::Index i = 0; i < n_kf; ++i)
-    sigma_e.segment<6>(6 * i) << st2, st2, st2, sp2, sp2, sp2;
-  const Eigen::MatrixXd GS = G * sigma_e.asDiagonal();  // Cov(residual noise, pose noise)
-  // G Σ_e Gᵀ: keyframe k touches the residuals of pairs k−1 and k only
-  for (Eigen::Index k = 1; k < n_kf; ++k) {
-    const Eigen::Index r0 = 9 * (k - 1);
-    const Eigen::Index rows = k < n_pairs ? 18 : 9;
-    C.block(r0, r0, rows, rows).noalias() +=
-        GS.block(r0, 6 * k, rows, 6) * G.block(r0, 6 * k, rows, 6).transpose();
+  // Σ_e of all keyframes (the first one is exact) and Cov(residual noise, pose noise) = G Σ_e
+  Eigen::MatrixXd GS;
+  Eigen::Matrix3d cov_eps_last = st2 * Eigen::Matrix3d::Identity();
+  if (pose_cov != nullptr) {
+    const Eigen::Index m = 6 * n_pairs;
+    if (pose_cov->rows() != m || pose_cov->cols() != m || !pose_cov->allFinite()) {
+      out.status = Status::kBadInput;
+      return out;
+    }
+    GS = Eigen::MatrixXd::Zero(nr, 6 * n_kf);
+    GS.rightCols(m).noalias() = G.rightCols(m) * (*pose_cov);
+    C.noalias() += GS * G.transpose();
+    cov_eps_last = pose_cov->block<3, 3>(m - 6, m - 6);
+  } else {
+    Eigen::VectorXd sigma_e(6 * n_kf);
+    for (Eigen::Index i = 0; i < n_kf; ++i)
+      sigma_e.segment<6>(6 * i) << st2, st2, st2, sp2, sp2, sp2;
+    GS = G * sigma_e.asDiagonal();
+    // G Σ_e Gᵀ: keyframe k touches the residuals of pairs k−1 and k only
+    for (Eigen::Index k = 1; k < n_kf; ++k) {
+      const Eigen::Index r0 = 9 * (k - 1);
+      const Eigen::Index rows = k < n_pairs ? 18 : 9;
+      C.block(r0, r0, rows, rows).noalias() +=
+          GS.block(r0, 6 * k, rows, 6) * G.block(r0, 6 * k, rows, 6).transpose();
+    }
   }
   const Eigen::LLT<Eigen::MatrixXd> C_llt(C);
   if (C_llt.info() != Eigen::Success) {
@@ -236,6 +251,9 @@ DynamicInitializer::Result DynamicInitializer::solve(
   const Eigen::Vector3d v_N = v.tail<3>();
 
   out.R_w_b0 = R_w_b0;
+  out.gravity_b0 = g;
+  for (Eigen::Index i = 0; i < n_kf; ++i)
+    out.velocities_b0.emplace_back(v.segment<3>(3 * i));
   out.stamp = keyframes.back().stamp;
   out.x0 = prior_;
   out.x0.T_wb = Sophus::SE3d(R_w_b0 * T_N.so3(), Eigen::Vector3d::Zero());
@@ -251,7 +269,7 @@ DynamicInitializer::Result DynamicInitializer::solve(
   S.topLeftCorner<11, 11>() = Sigma.bottomRightCorner<11, 11>();
   S.topRightCorner<11, 3>() = X.bottomRows<11>();
   S.bottomLeftCorner<3, 11>() = X.bottomRows<11>().transpose();
-  S.bottomRightCorner<3, 3>() = st2 * Eigen::Matrix3d::Identity();
+  S.bottomRightCorner<3, 3>() = cov_eps_last;
   Eigen::Matrix<double, 12, 14> T = Eigen::Matrix<double, 12, 14>::Zero();
   T.block<3, 3>(0, 0) = R_w_b0.matrix();
   T.block<3, 2>(0, 3) = R_w_b0.matrix() * skew(v_N) * E;

@@ -84,6 +84,9 @@ add_library(ekf_vio_core
     src/static_initializer.cpp
     src/imu_preintegration.cpp
     src/dynamic_initializer.cpp
+    src/stereo_window.cpp
+    src/vi_window.cpp
+    src/dynamic_start.cpp
     src/patch_aligner.cpp
     src/msckf_math.cpp
     src/schmidt_msckf.cpp
@@ -214,6 +217,10 @@ if(BUILD_TESTING)
   # Start in motion: solver accuracy and covariance on simulated handheld motion
   ekf_vio_add_gtest(dynamic_initializer_test)
   target_include_directories(dynamic_initializer_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test)
+
+  # Window bundle adjustment: poses and their covariance, and the chain into the solver
+  ekf_vio_add_gtest(stereo_window_test)
+  target_include_directories(stereo_window_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test)
 
   # Monte Carlo NEES tool on the synthetic simulator (not a test; run by hand)
   add_executable(sim_nees test/sim/sim_nees_main.cpp)

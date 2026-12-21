@@ -6,6 +6,9 @@
 #include "ekf_vio/imu_propagator.hpp"
 #include "ekf_vio/types.hpp"
 
+#include <optional>
+#include <span>
+
 namespace ekf_vio {
 
 // ===========================================================================
@@ -69,6 +72,13 @@ class ImuPreintegrator {
   // Reading at time t between two readings (linear interpolation), for interval ends that
   // fall between IMU samples.
   [[nodiscard]] static ImuData interpolate(const ImuData& a, const ImuData& b, double t);
+
+  // The interval [t0, t1] from time-ordered readings: the ends are interpolated, the readings
+  // in between are used as they are.  No value if the readings do not cover the interval or
+  // leave a gap longer than `max_gap` inside it.
+  [[nodiscard]] std::optional<ImuPreintegration> between(std::span<const ImuData> readings,
+                                                         double t0, double t1,
+                                                         double max_gap = 0.05);
 
  private:
   ImuPropagator propagator_;

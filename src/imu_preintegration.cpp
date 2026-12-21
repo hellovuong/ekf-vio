@@ -3,6 +3,7 @@
 
 #include "ekf_vio/imu_preintegration.hpp"
 
+#include <algorithm>
 #include <utility>
 
 namespace ekf_vio {
@@ -68,6 +69,29 @@ ImuData ImuPreintegrator::interpolate(const ImuData& a, const ImuData& b, double
   return {.timestamp = t,
           .gyro = ((1.0 - w) * a.gyro) + (w * b.gyro),
           .accel = ((1.0 - w) * a.accel) + (w * b.accel)};
+}
+
+std::optional<ImuPreintegration> ImuPreintegrator::between(std::span<const ImuData> readings,
+                                                           double t0, double t1, double max_gap) {
+  if (readings.size() < 2 || !(t1 > t0)) return std::nullopt;
+  if (readings.front().timestamp > t0 || readings.back().timestamp < t1) return std::nullopt;
+  // First reading after t0
+  auto it = std::ranges::upper_bound(readings, t0, {}, &ImuData::timestamp);
+  if (it == readings.begin() || it == readings.end()) return std::nullopt;
+  const ImuData* prev = &*(it - 1);
+  start(interpolate(*prev, *it, t0));
+  double last = t0;
+  for (; it != readings.end() && it->timestamp < t1; ++it) {
+    if (it->timestamp - prev->timestamp > max_gap) return std::nullopt;
+    if (it->timestamp > last) {
+      add(*it);
+      last = it->timestamp;
+    }
+    prev = &*it;
+  }
+  if (it == readings.end() || it->timestamp - prev->timestamp > max_gap) return std::nullopt;
+  add(interpolate(*prev, *it, t1));
+  return out_;
 }
 
 }  // namespace ekf_vio

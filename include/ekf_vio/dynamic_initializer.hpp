@@ -93,6 +93,9 @@ class DynamicInitializer {
     double gravity_norm = 0.0;    // ‖g‖ of step 2
     double tilt_sigma = 0.0;      // rad, largest predicted tilt σ
     double velocity_sigma = 0.0;  // m/s, largest predicted σ of the last velocity
+    // The whole window in b0, for a joint refinement (VisualInertialWindow)
+    std::vector<Eigen::Vector3d> velocities_b0;            // v_0 … v_N
+    Eigen::Vector3d gravity_b0 = Eigen::Vector3d::Zero();  // after the refinement, ‖g‖ fixed
     Eigen::Vector3d b_g_step1 = Eigen::Vector3d::Zero();
     Eigen::Vector3d gravity_step2 = Eigen::Vector3d::Zero();  // in b0
   };
@@ -102,8 +105,14 @@ class DynamicInitializer {
   explicit DynamicInitializer(const Params& params, ImuState prior = ImuState{});
 
   // keyframes.size() == preintegrations.size() + 1; preintegrations[i] spans keyframes i, i+1.
+  //
+  // `pose_cov`, when given, is the covariance of the keyframe pose errors of keyframes 1..N
+  // in the order (ε_1, η_1, …, ε_N, η_N), 6N × 6N, with R̃_i = R_i Exp(ε_i), p̃_i = p_i + η_i
+  // (StereoWindow::toBody).  It replaces sigma_theta and sigma_p in the residual noise, which
+  // then holds the correlation between the frames that share landmarks.
   [[nodiscard]] Result solve(const std::vector<Keyframe>& keyframes,
-                             const std::vector<ImuPreintegration>& preintegrations) const;
+                             const std::vector<ImuPreintegration>& preintegrations,
+                             const Eigen::MatrixXd* pose_cov = nullptr) const;
 
  private:
   Params params_;
