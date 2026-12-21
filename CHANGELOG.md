@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased: the start chooses its method (`initialization.mode: auto`)
+
+- **`initialization.mode: auto`**: the start at rest and the start in motion run side by side and
+  the filter starts at the first window either accepts. EuRoC from the first frame: at rest after
+  1 s, trajectory identical to `static`. TUM-VI rooms 1 and 2: in motion, identical to `dynamic`.
+  EuRoC started in flight (18 runs): in motion, ATE 0.056 / 0.035 / 0.058 m against 0.054 / 0.035 /
+  0.068 m from ground truth; rotation RPE up to 2.3 times higher.
+- **`initialization.dynamic.gyro_bias_sigma`, `accel_bias_sigma`**: bias priors of the start in
+  motion. Unset, they are those of `initial_covariance` as before; `config/euroc.yaml` sets them
+  (0.1 rad/s, 0.2 m/s²) because its `initial_covariance` is written for ground-truth biases.
+- **`evaluate_init.py --imu`** checks the reference against the gyro (rotation over 0.2 s, gyro
+  bias taken from the same comparison) and repeats the NEES where they agree within 0.5°. The
+  large errors of TUM-VI room 2 (up to 2.9°) are errors of the motion-capture orientation, which
+  jumps by up to 3.1° against the gyro there; consecutive attempts agree to 0.1° across them.
+  Without those attempts, NEES at factor 10: room 1 0.83 (tilt) / 0.91 (velocity), room 2
+  0.72 / 1.02. A check between consecutive attempts was measured and not built.
+- **Limits**: on EuRoC the covariance of the start in motion is too small (speed error over the
+  predicted σ: 1.3 to 2.1); `pixel_sigma_scale` is calibrated on TUM-VI only.
+
 ## Unreleased: start in motion without ground truth (`initialization.mode: dynamic`)
 
 - **`initialization.mode: dynamic`**: the filter starts from the first 2 s of tracked frames and IMU
@@ -31,11 +50,6 @@
 - **Limits**: the vision noise is scaled by a factor (10) calibrated on room 1 and confirmed on
   room 2 where the reference can be trusted (below). Rooms 3 to 6, EuRoC and a start with little
   motion are not tested. An attempt takes 0.3 s.
-- **`evaluate_init.py --imu`** checks the reference against the gyro (rotation over 0.2 s) and
-  repeats the NEES where they agree within 0.5°. The large errors of room 2 (up to 2.9°) are
-  errors of the motion-capture orientation, which jumps by up to 3.1° against the gyro there;
-  consecutive attempts agree to 0.1° across them. Without those attempts, NEES at factor 10:
-  room 1 0.83 (tilt) / 0.91 (velocity), room 2 0.70 / 1.02.
 - `math::rotationToVertical()` (shared with `StaticInitializer`).
 
 ## Unreleased: ECC patch alignment, opt-in (frontend stage 4)

@@ -1440,25 +1440,25 @@ three attempts 0.2 s apart.
    after exclude.
 2. *The reference disagrees with the gyro there.* The rotation of the reference over 0.2 s is
    compared with the integrated gyro readings, which are good to a few hundredths of a degree over
-   that time (a bias of 0.003 rad/s gives 0.03°). The disagreement is 0.26° (room 1) and 0.29°
+   that time (their bias is taken from the same comparison and removed). The disagreement is 0.26° (room 1) and 0.30°
    (room 2) in the median and reaches 1.25° and 3.12°; a time offset between the two is excluded
    (on room 2 the median is smallest at 0 ms and doubles at ±10 ms). The five largest tilt errors of room 2
-   are 2.89°, 2.71°, 1.64°, 1.41°, 1.34°, where the reference is off by 3.12°, 2.51°, 1.88°,
-   1.98°, 1.96°.
+   are 2.89°, 2.71°, 1.64°, 1.41°, 1.34°, where the reference is off by 3.12°, 2.52°, 1.88°,
+   1.97°, 1.96°.
 
 `evaluate_init.py --imu` makes the second test and repeats the NEES where the reference agrees
-with the gyro within 0.5° (540 of 610 attempts on room 1, 431 of 576 on room 2). The test uses
+with the gyro within 0.5° (538 of 610 attempts on room 1, 433 of 576 on room 2). The test uses
 the reference and the IMU only, not the estimate:
 
 | Factor | Room 1: NEES tilt / velocity | Room 2: NEES tilt / velocity | Room 2: tilt median / 95 % / max |
 |---|---|---|---|
-| 8 | 1.32 / 1.38 | 1.10 / 1.53 | 0.33° / 0.70° / 1.38° |
-| **10** | 0.83 / 0.91 | 0.70 / 1.02 | 0.31° / 0.65° / 1.18° |
-| 12 | 0.57 / 0.64 | 0.49 / 0.73 | 0.30° / 0.60° / 1.04° |
+| 8 | 1.31 / 1.38 | 1.13 / 1.53 | 0.33° / 0.70° / 1.38° |
+| **10** | 0.83 / 0.90 | 0.72 / 1.02 | 0.31° / 0.65° / 1.18° |
+| 12 | 0.57 / 0.64 | 0.50 / 0.73 | 0.30° / 0.60° / 1.12° |
 
 The intervals for these counts are 0.75 to 1.25 and 0.80 to 1.20 (room 1), 0.73 to 1.27 and 0.78
 to 1.22 (room 2). At factor 10 room 1 is inside both, and room 2, which had no part in the
-choice, is inside for the velocity and just below for the tilt (0.70: slightly cautious). At 8
+choice, is inside for the velocity and just below for the tilt (0.72: slightly cautious). At 8
 both rooms are above. The remaining reference noise (about 0.1° per axis, from the median
 disagreement) is 6 % of the predicted variance and is not subtracted. Windows with fast motion
 are where a motion-capture reference is worst and also where a start is hardest, so leaving them
@@ -1506,6 +1506,58 @@ what the vision geometry costs. The gyro bias scatters by 0.003 rad/s between wi
 sequence, far more than its true change. With the factor at 10 the fit test only refuses gross
 disagreement (about 6 times the usual, in amplitude). Rooms 3 to 6, the EuRoC sequences and a start
 with little motion have not been run.
+
+### 11.4 Choosing the start (`initialization.mode: auto`)
+
+Both starts run side by side on the same frames and readings, and the filter starts at the first
+window either of them accepts. Nothing is decided beforehand; each start refuses what it cannot
+do, and the two sets of refusals are complementary:
+
+| | Start at rest (§11.1) | Start in motion (§11.3) |
+|---|---|---|
+| Needs | 1 s without image motion (median below 1 px) and with steady IMU means | 2 s with enough motion: predicted tilt σ ≤ 1.5°, velocity σ ≤ 0.1 m/s |
+| Refuses | any motion, also at constant velocity (the image test) | too little motion, pictures and IMU that disagree, an adjustment that did not converge |
+| Earliest | 1 s | 2 s |
+
+A platform at rest is taken by the first after 1 s, before the window of the second is full. A
+platform that moves never passes the image test, and is taken by the second after 2 s. Either
+result is a state with its own covariance, so taking the earlier one costs no accuracy by the
+filter's own account; where that account is itself in doubt is listed under "Open".
+
+The start in motion has its own bias priors (`initialization.dynamic.gyro_bias_sigma`,
+`accel_bias_sigma`). Without them it takes those of `initial_covariance`, which a config written
+for a start from ground truth sets to the accuracy of the ground-truth biases (EuRoC: 0.001 rad/s
+and 0.01 m/s², against true biases of 0.08 rad/s and above 0.1 m/s²).
+
+**What it chose.**
+
+| Data | Chosen | Check |
+|---|---|---|
+| EuRoC V1_01, V1_02, V2_01 from the first frame (at rest, rotors on) | at rest, after 1.05 s, 1.00 s, 1.00 s | V1_01 trajectory byte-identical to `mode: static` |
+| The same, started 300 to 800 frames in (in flight), 18 runs | in motion, 16 at the first attempt, 2 at the fifth | table below |
+| TUM-VI rooms 1 and 2 (handheld, never at rest) | in motion, at the first attempt | trajectories byte-identical to `mode: dynamic` |
+
+EuRoC started in flight, mean over six start frames, against a start from ground truth at the
+same frames (the automatic start is 2 s later):
+
+| | ATE, ground truth | ATE, auto | RPE rotation, ground truth | RPE rotation, auto |
+|---|---|---|---|---|
+| V1_01 | 0.054 ± 0.004 m | 0.056 ± 0.005 m | 0.22° | 0.26° |
+| V1_02 | 0.035 ± 0.003 m | 0.035 ± 0.002 m | 0.16° | 0.23° |
+| V2_01 | 0.068 ± 0.016 m | 0.058 ± 0.012 m | 0.14° | 0.33° |
+
+The position error is the same within its spread. The rotation error per 10 frames is higher,
+by up to a factor of 2.3 on V2_01: the filter starts with a larger attitude error than the ground
+truth gives it and takes time to remove it.
+
+**Open.** The start in motion is calibrated on TUM-VI (§11.3) and only run, not calibrated, on
+EuRoC. There its covariance is too small. The reference attitude of EuRoC cannot show by how much
+(§11.1: it is off by 2.4° on V1_01, which also enters the body-frame velocity), so the test is the
+speed `‖v‖`, which needs no attitude: the error is 0.009 to 0.014 m/s (median), and its RMS over
+the largest predicted velocity σ is 2.1, 1.3 and 2.1 on the three sequences (TUM-VI room 1: 0.8).
+A `pixel_sigma_scale` of about twice the TUM-VI value would cover that; it has not been tried. A
+start that is at rest for less than 1 s and then moves slowly is refused by both until the motion
+is enough; no data here has that case.
 
 ---
 

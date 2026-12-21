@@ -23,7 +23,8 @@ velocity to the velocity covariance.
 
 With --imu the reference itself is checked: its rotation from 0.2 s before to 0.2 s after each
 attempt is compared with the integrated gyro readings, which are good to a few hundredths of a
-degree over that time (a bias of 0.003 rad/s gives 0.03 deg).  Where the two differ by more
+degree over that time once their bias, taken from the same comparison, is removed.  Where
+the two differ by more
 than --max-reference-deviation the reference is wrong, and the NEES is also given without
 those attempts.  The test uses the reference and the IMU only, not the estimate.
 
@@ -58,40 +59,62 @@ def exp_so3(w):
     return np.eye(3) + np.sin(angle) * K + (1.0 - np.cos(angle)) * K @ K
 
 
-def log_angle(R):
-    return np.arccos(np.clip(0.5 * (np.trace(R) - 1.0), -1.0, 1.0))
+def log_so3(R):
+    angle = np.arccos(np.clip(0.5 * (np.trace(R) - 1.0), -1.0, 1.0))
+    axis = np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]])
+    return 0.5 * axis if angle < 1e-9 else angle / (2.0 * np.sin(angle)) * axis
 
 
 class ReferenceCheck:
-    """Rotation of the reference between two of its samples against the integrated gyro."""
+    """Rotation of the reference between two of its samples against the integrated gyro.
+
+    The gyro bias is taken from the same comparison: over a span dt the bias b turns the
+    integrated rotation by b dt, so the median of (reference - gyro) / dt over the sequence is
+    b, per axis.  (EuRoC: 0.08 rad/s, 0.9 deg over 0.2 s; left in, it would hide everything.)
+    """
 
     def __init__(self, imu_path, gt_t, gt_q, span, max_dt):
         imu = np.loadtxt(imu_path, delimiter=",", skiprows=1)
         self.t, self.w = imu[:, 0] * 1e-9, imu[:, 1:4]
         self.gt_t, self.gt_q, self.span, self.max_dt = gt_t, gt_q, span, max_dt
+        self.bias = np.zeros(3)
+        rates = []
+        for i in range(0, len(gt_t), max(1, len(gt_t) // 400)):
+            d = self.difference(i, 1.0)
+            if d is not None:
+                rates.append(d[0] / d[1])
+        if len(rates) >= 20:
+            self.bias = np.median(np.array(rates), axis=0)
 
     def gyro_rotation(self, t0, t1):
         ts = np.linspace(t0, t1, max(2, int(round((t1 - t0) / 0.0025))) + 1)
-        w = np.stack([np.interp(ts, self.t, self.w[:, k]) for k in range(3)], axis=1)
+        w = np.stack([np.interp(ts, self.t, self.w[:, k]) for k in range(3)], axis=1) - self.bias
         R = np.eye(3)
         for i in range(len(ts) - 1):
             R = R @ exp_so3(0.5 * (w[i] + w[i + 1]) * (ts[i + 1] - ts[i]))
         return R
 
+    def difference(self, i, sign):
+        """(rotation vector gyro -> reference, dt) from sample i over the span, or None."""
+        target = self.gt_t[i] + sign * self.span
+        j = int(np.argmin(np.abs(self.gt_t - target)))
+        if abs(self.gt_t[j] - target) > self.max_dt:
+            return None
+        a, b = min(i, j), max(i, j)
+        if self.gt_t[a] < self.t[0] or self.gt_t[b] > self.t[-1]:
+            return None
+        d_ref = rotation(*self.gt_q[a]).T @ rotation(*self.gt_q[b])
+        d_gyro = self.gyro_rotation(self.gt_t[a], self.gt_t[b])
+        # d_gyro Exp(-b dt) = d_ref to first order, so Log(d_ref^T d_gyro) = b dt
+        return log_so3(d_ref.T @ d_gyro), self.gt_t[b] - self.gt_t[a]
+
     def deviation(self, i):
         """Largest disagreement [deg] over the spans before and after reference sample i."""
         worst = np.nan
         for sign in (-1.0, 1.0):
-            target = self.gt_t[i] + sign * self.span
-            j = int(np.argmin(np.abs(self.gt_t - target)))
-            if abs(self.gt_t[j] - target) > self.max_dt:
-                continue
-            a, b = min(i, j), max(i, j)
-            if self.gt_t[a] < self.t[0] or self.gt_t[b] > self.t[-1]:
-                continue
-            d_ref = rotation(*self.gt_q[a]).T @ rotation(*self.gt_q[b])
-            d_gyro = self.gyro_rotation(self.gt_t[a], self.gt_t[b])
-            worst = np.nanmax([worst, np.degrees(log_angle(d_gyro.T @ d_ref))])
+            d = self.difference(i, sign)
+            if d is not None:
+                worst = np.nanmax([worst, np.degrees(np.linalg.norm(d[0]))])
         return worst
 
 
@@ -139,7 +162,7 @@ def load(init_path, gt_path, max_dt, gt_velocity_sigma, imu_path=None, span=0.2)
                          *(float(r[k]) for k in ("bgx", "bgy", "bgz", "bax", "bay", "baz")),
                          nees_tilt, nees_v, float(r["fit_per_dof"]), t,
                          check.deviation(i) if check else 0.0))
-    return np.array(rows), counts
+    return np.array(rows), counts, (check.bias if check else np.zeros(3))
 
 
 def main() -> int:
@@ -157,7 +180,7 @@ def main() -> int:
                         help="reference against gyro over 0.2 s [deg] (default: 0.5)")
     args = parser.parse_args()
 
-    rows, counts = load(args.init, args.gt, args.max_dt, args.gt_velocity_sigma, args.imu)
+    rows, counts, bias = load(args.init, args.gt, args.max_dt, args.gt_velocity_sigma, args.imu)
     total = sum(counts.values())
     print(f"attempts: {total}  " + ", ".join(f"{k}: {v}" for k, v in sorted(counts.items())))
     if len(rows) == 0:
@@ -183,6 +206,7 @@ def main() -> int:
     if args.imu:
         dev = rows[:, 15]
         good = dev <= args.max_reference_deviation  # False where it could not be checked
+        print("gyro bias from the reference: [{:.4f} {:.4f} {:.4f}] rad/s".format(*bias))
         print(f"reference against the gyro over 0.2 s: median {np.nanmedian(dev):.2f}  "
               f"90% {np.nanpercentile(dev, 90):.2f}  max {np.nanmax(dev):.2f} deg;  "
               f"within {args.max_reference_deviation} deg: {good.sum()} of {len(rows)}")
