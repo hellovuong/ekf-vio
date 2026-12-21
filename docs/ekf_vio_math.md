@@ -1735,15 +1735,19 @@ tracks (a forward-backward check does not help). Two causes:
 |---|---|---|---|---|---|---|
 | LK (stage 3; EuRoC default) | 0.043 ± 0.002 | 0.042 ± 0.002 | 0.055 ± 0.003 | 2.49 ± 0.11 | **0.18 ± 0.04** | **0.051 / 0.034** |
 | ECC, one level, ZNCC ≥ 0.8 | 0.034 ± 0.002 | 0.057 ± 0.001 | 0.027 ± 0.001 | 1.99 ± 0.14 | 0.45 ± 0.02 | 0.053 / 0.031 |
-| **ECC, coarse to fine, ZNCC ≥ 0.5 (TUM-VI default)** | **0.032 ± 0.002** | 0.053 ± 0.001 | **0.028 ± 0.002** | 2.23 ± 0.21 | 0.25 ± 0.05 | 0.056 / 0.045 |
+| ECC, coarse to fine, ZNCC ≥ 0.5 | 0.032 ± 0.002 | 0.053 ± 0.001 | 0.028 ± 0.002 | 2.23 ± 0.21 | 0.25 ± 0.05 | 0.056 / 0.045 |
+| **+ review fixes (TUM-VI default)** | **0.033 ± 0.002** | 0.054 ± 0.001 | **0.029 ± 0.001** | 2.46 ± 0.24 | 0.27 ± 0.06 | |
 | ECC stereo only (LK temporal) | 0.044 ± 0.003 | 0.048 ± 0.002 | 0.058 ± 0.003 | 2.35 ± 0.16 | 0.25 ± 0.12 | |
 
-ECC halves the error on rooms 1 and 3 and helps magistrale 2, but is worse on room 2 (error spread
-over the whole run, not a scale error), on corridor 1 (2.5 standard errors) and on EuRoC. Its
-right-match share is higher (94 % against 84 %). It is on for TUM-VI, whose auto-exposure steps it
-was made for, taking the gain on three of five sequences against the loss on two; room 2 and
-corridor 1 remain open (the study's prototype showed the same room 2 loss). EuRoC, where it only
-loses, keeps LK.
+The review fixes (stereo ECC coarse to fine as well; a coarse level moves the start only if it
+matches at ZNCC ≥ `ecc_min_score`; patches near the border extended by replication instead of
+dropped) are correctness fixes; their effect is within noise on the rooms and corridor 1, and
+magistrale 2's 0.23 m loss is 1.8 standard errors. ECC halves the error on rooms 1 and 3, is level
+with LK on magistrale 2, and is worse on room 2 (error spread
+over the whole run, not a scale error), on corridor 1 (0.27 against 0.18 m) and on EuRoC. Its
+right-match share is higher (92 % against 84 %). It is on for TUM-VI, whose auto-exposure steps it
+was made for, by decision in the project thread; room 2 and corridor 1 remain open (the study's
+prototype showed the same room 2 loss). EuRoC, where it only loses, keeps LK.
 
 ---
 

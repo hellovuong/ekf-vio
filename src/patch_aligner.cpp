@@ -11,10 +11,10 @@ namespace ekf_vio {
 
 namespace {
 
-bool inside(const cv::Mat& img, const cv::Point2f& p, int half) {
-  return p.x >= static_cast<float>(half + 1) && p.y >= static_cast<float>(half + 1) &&
-         p.x <= static_cast<float>(img.cols - half - 2) &&
-         p.y <= static_cast<float>(img.rows - half - 2);
+// The centre at least one pixel inside the image (bilinear sampling)
+bool inside(const cv::Mat& img, const cv::Point2f& p) {
+  return p.x >= 1.0F && p.y >= 1.0F && p.x <= static_cast<float>(img.cols - 2) &&
+         p.y <= static_cast<float>(img.rows - 2);
 }
 
 }  // namespace
@@ -24,8 +24,9 @@ EccResult alignEcc(const cv::Mat& ref, const cv::Point2f& p_ref, const cv::Mat& 
   EccResult r;
   r.p = start;
   const int win = params.win | 1;
-  const int half = win / 2;
-  if (!inside(ref, p_ref, half)) return r;
+  // Near the border getRectSubPix replicates the edge pixels, so only the centre must be inside
+  // (as for Lucas-Kanade); a margin of the window would drop every track within 9 px of it
+  if (!inside(ref, p_ref)) return r;
 
   // Zero-mean template with unit norm
   cv::Mat t;
@@ -39,7 +40,7 @@ EccResult alignEcc(const cv::Mat& ref, const cv::Point2f& p_ref, const cv::Mat& 
   cv::Mat big;  // target patch with a one-pixel border for the central differences
   cv::Point2f p = start;
   for (int it = 0; it < params.max_iters; ++it) {
-    if (!inside(img, p, half + 1)) return r;
+    if (!inside(img, p)) return r;
     cv::getRectSubPix(img, cv::Size(win + 2, win + 2), p, big, CV_32F);
     // Means of the patch and of its gradients, for the zero-mean forms
     double mi = 0.0;
@@ -113,7 +114,7 @@ EccResult alignEcc(const cv::Mat& ref, const cv::Point2f& p_ref, const cv::Mat& 
     if ((dx * dx) + (dy * dy) < params.eps * params.eps) break;
   }
   // Score at the final position
-  if (!inside(img, p, half)) return r;
+  if (!inside(img, p)) return r;
   cv::Mat b;
   cv::getRectSubPix(img, cv::Size(win, win), p, b, CV_32F);
   b -= cv::mean(b)[0];
@@ -131,8 +132,9 @@ EccResult alignEccPyramid(const std::vector<cv::Mat>& ref_levels, const cv::Poin
   const std::size_t levels = std::min(ref_levels.size(), img_levels.size());
   if (levels == 0) return {};
   cv::Point2f p = start;
-  EccParams coarse = params;
-  coarse.min_score = -1.0;  // only the full-resolution result is judged
+  // A coarse result moves the start only if it matches (ZNCC ≥ min_score); otherwise a false
+  // peak at low resolution would throw a good prediction away
+  const EccParams& coarse = params;
   for (std::size_t k = levels - 1; k > 0; --k) {
     const auto s = static_cast<float>(1.0 / static_cast<double>(1U << k));
     const EccResult r = alignEcc(ref_levels[k], p_ref * s, img_levels[k], p * s, coarse);

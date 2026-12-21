@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <utility>
 
 namespace ekf_vio {
 
@@ -200,8 +201,20 @@ std::vector<GuidedMatch> matchOnce(const cv::Mat& left, const cv::Mat& right, co
     ep.win = params.lk_win;
     ep.min_score = params.min_zncc - 0.2;  // the ZNCC check below decides
     status.assign(lk_left.size(), 0);
+    // Coarse to fine over the shared pyramids' image levels (even indices: built with
+    // derivatives), as in temporal tracking; one level only without them
+    std::vector<cv::Mat> left_levels{left};
+    std::vector<cv::Mat> right_levels{right};
+    if (left_pyr != nullptr && right_pyr != nullptr) {
+      for (std::size_t lvl = 1; std::cmp_less_equal(lvl, params.lk_levels) &&
+                                (2 * lvl) < left_pyr->size() && (2 * lvl) < right_pyr->size();
+           ++lvl) {
+        left_levels.push_back((*left_pyr)[2 * lvl]);
+        right_levels.push_back((*right_pyr)[2 * lvl]);
+      }
+    }
     for (std::size_t k = 0; k < lk_left.size(); ++k) {
-      const EccResult r = alignEcc(left, lk_left[k], right, lk_right[k], ep);
+      const EccResult r = alignEccPyramid(left_levels, lk_left[k], right_levels, lk_right[k], ep);
       if (!r.ok) continue;
       lk_right[k] = r.p;
       status[k] = 1;

@@ -10,9 +10,11 @@
   `ecc_min_score`, 0.5) and in the left-right refinement (`tracker.stereo_ecc`). **On in the
   TUM-VI config, off (opt-in) in the EuRoC config.**
 - **Trade-off** (`docs/ekf_vio_math.md` §20, six starts each): ECC is better on TUM-VI rooms 1
-  and 3 (0.043 → 0.032, 0.055 → 0.028 m) and magistrale 2 (2.49 → 2.23 m), but worse on room 2
-  (0.042 → 0.053 m), held-out corridor 1 (0.18 → 0.25 m) and EuRoC V1_01 / V1_02 (0.051 / 0.034 →
-  0.056 / 0.045 m).
+  and 3 (0.043 → 0.033, 0.055 → 0.029 m), level on magistrale 2 (2.49 → 2.46 m), and worse on
+  room 2 (0.042 → 0.054 m), held-out corridor 1 (0.18 → 0.27 m) and EuRoC V1_01 / V1_02 (0.051 /
+  0.034 → 0.056 / 0.045 m).
+- Stereo ECC is coarse to fine too; a coarse level moves the start only if it matches; patches near
+  the border are extended by replication instead of dropped.
 - Two flaws found on corridor 1 and fixed before that measurement: single-level ECC converged to a
   wrong optimum from starts 3 px or more off (biased towards the start), and a ZNCC threshold of
   0.8 dropped faint distant points that hold the heading; together they doubled the yaw drift

@@ -138,3 +138,18 @@ TEST(PatchAligner, CoarseToFineReachesFurtherStarts) {
   EXPECT_GT(good_pyramid, static_cast<int>(0.75 * static_cast<double>(pts.size())));
   EXPECT_GT(2 * good_pyramid, 3 * good_single);
 }
+
+// Near the border the patch is extended by replication: a corner 3 px from the edge is still
+// aligned (as Lucas-Kanade would), not dropped for the window's margin.
+TEST(PatchAligner, AlignsNearTheBorder) {
+  const cv::Mat ref = texture(13);
+  const cv::Point2f d(0.6f, 0.4f);
+  const cv::Mat img = shifted(ref, d, 1.0, 0.0);
+  int ok = 0;
+  for (const float y : {40.0f, 80.0f, 120.0f, 160.0f, 200.0f}) {
+    const cv::Point2f p(3.0f, y);
+    const auto r = ekf_vio::alignEcc(ref, p, img, p);
+    ok += static_cast<int>(r.ok && cv::norm(r.p - (p + d)) < 0.3);
+  }
+  EXPECT_GE(ok, 4);
+}
