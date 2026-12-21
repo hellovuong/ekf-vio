@@ -79,6 +79,8 @@ tracker:
     lk_max_level:     1         # pyramid levels above the base when it starts there
     gate:             false     # true: the gate below replaces the essential-matrix RANSAC
     gate_plane:       true      # edge weighting of the gate; no effect while gate is false
+    ecc:              false     # opt-in: track from the prediction by ECC (gain-invariant) (§20)
+    ecc_min_score:    0.5       # ZNCC an ECC track needs; stricter drops faint distant points
     gate_px:          1.0       # outlier gate: angle from the predicted epipolar arc, in px at f
                                 # (with gate_plane, times cos²θ: tighter at the edge)
     gate_sigma_t:     0.003     # m, translation error of the prediction: gate + f λ σ_t

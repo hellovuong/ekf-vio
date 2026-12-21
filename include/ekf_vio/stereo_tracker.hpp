@@ -70,6 +70,12 @@ class StereoTracker {
       // full window and pyramid (lk_win_size, lk_max_level above) and tested with RANSAC; the
       // result with more inliers is kept.
       double min_tracked_ratio = 0.5;
+      // ECC (gain- and offset-invariant, patch_aligner.hpp) from the predicted pixel instead of
+      // Lucas-Kanade, coarse to fine over the same levels (lk_max_level above), window
+      // lk_win_size; accepted at ZNCC ≥ ecc_min_score.  A strict score drops faint, distant
+      // points that hold the heading: 0.8 doubled the yaw drift on TUM-VI corridor 1 (§20).
+      bool ecc = false;
+      double ecc_min_score = 0.5;
     } prior;
 
     // Grid detection: every frame, the best corner of each empty cell, so tracks stay spread

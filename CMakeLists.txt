@@ -82,6 +82,7 @@ add_library(ekf_vio_core
     src/imu_propagator.cpp
     src/motion_prior.cpp
     src/static_initializer.cpp
+    src/patch_aligner.cpp
     src/msckf_math.cpp
     src/schmidt_msckf.cpp
     src/stereo_tracker.cpp
@@ -177,6 +178,7 @@ if(BUILD_TESTING)
   ekf_vio_add_gtest(camera_model_test)
   ekf_vio_add_gtest(guided_matcher_test)
   ekf_vio_add_gtest(motion_prior_test)
+  ekf_vio_add_gtest(patch_aligner_test)
   ekf_vio_add_gtest(euroc_reader_test)
   ekf_vio_add_gtest(config_test)
   target_compile_definitions(config_test PRIVATE

@@ -5,6 +5,7 @@
 
 #include "ekf_vio/logging.hpp"
 #include "ekf_vio/motion_prior.hpp"
+#include "ekf_vio/patch_aligner.hpp"
 
 #include <spdlog/common.h>
 
@@ -64,10 +65,37 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
       // Start at the predicted pixel: a small window and one level above the base reach it
       predictWithPrior(cam, *prior, curr_pts, lambdas, moved_range);
       const int win = params_.prior.lk_win_size;
-      cv::calcOpticalFlowPyrLK(prev_pyramid_, cur_pyramid_, prev_pts_, curr_pts, status_temporal,
-                               err, cv::Size(win, win),
-                               std::min(params_.prior.lk_max_level, params_.lk_max_level), criteria,
-                               cv::OPTFLOW_USE_INITIAL_FLOW);
+      if (params_.prior.ecc) {
+        // ECC from the predicted pixel: invariant to the exposure change between the frames
+        EccParams ep;
+        ep.win = win;
+        ep.min_score = params_.prior.ecc_min_score;
+        status_temporal.assign(prev_pts_.size(), 0);
+        // Image levels of the pyramids (built with derivatives: images at even indices), as
+        // many as the predicted flow uses
+        std::vector<cv::Mat> prev_levels;
+        std::vector<cv::Mat> cur_levels;
+        const std::size_t n_levels =
+            static_cast<std::size_t>(std::min(params_.prior.lk_max_level, params_.lk_max_level)) +
+            1;
+        for (std::size_t k = 0;
+             k < n_levels && (2 * k) < prev_pyramid_.size() && (2 * k) < cur_pyramid_.size(); ++k) {
+          prev_levels.push_back(prev_pyramid_[2 * k]);
+          cur_levels.push_back(cur_pyramid_[2 * k]);
+        }
+        for (std::size_t i = 0; i < prev_pts_.size(); ++i) {
+          const EccResult r =
+              alignEccPyramid(prev_levels, prev_pts_[i], cur_levels, curr_pts[i], ep);
+          if (!r.ok) continue;
+          curr_pts[i] = r.p;
+          status_temporal[i] = 1;
+        }
+      } else {
+        cv::calcOpticalFlowPyrLK(prev_pyramid_, cur_pyramid_, prev_pts_, curr_pts, status_temporal,
+                                 err, cv::Size(win, win),
+                                 std::min(params_.prior.lk_max_level, params_.lk_max_level),
+                                 criteria, cv::OPTFLOW_USE_INITIAL_FLOW);
+      }
     } else {
       cv::calcOpticalFlowPyrLK(prev_pyramid_, cur_pyramid_, prev_pts_, curr_pts, status_temporal,
                                err, cv::Size(params_.lk_win_size, params_.lk_win_size),
