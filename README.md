@@ -298,8 +298,8 @@ The `StereoTracker` uses:
      again every `stereo_retry_interval` frames.
 4. **Outlier rejection**: essential-matrix RANSAC (on normalised rays for the fisheye), or, with
    the motion prior, a gate on the angle between a track's new ray and the epipolar arc that the
-   predicted motion allows (`motion_prior.gate`), measured like RANSAC on the normalised plane
-   (`gate_plane`, tighter at the fisheye edge). TUM-VI uses the gate, EuRoC RANSAC. See the
+   predicted motion allows (`motion_prior.gate`), tightened by cos²θ towards the fisheye edge
+   (`gate_plane`, which down-weights edge tracks). TUM-VI uses the gate, EuRoC RANSAC. See the
    [Mathematical Reference](docs/ekf_vio_math.md), sections 17-19
 5. **Triangulation** for 3-D initialisation (rectified formula, or the matcher's range on the ray)
 

@@ -80,7 +80,8 @@ tracker:
   min_zncc:             0.8   # lowest ZNCC of an accepted left-right match
   stereo_direct_seed:   true  # a track with a range: refine from its predicted curve point,
                               # no ZNCC search (docs/ekf_vio_math.md §19)
-  stereo_retry_interval: 5    # a track without a right match searches the curve every 5 frames
+  stereo_retry_interval: 5    # a track without a right match (or one beyond 30 m) searches the
+                              # whole curve every 5 frames
   max_detect_theta:     1.2   # rad: detect within 69° of the axis (better than 57° and 83° on the rooms)
   grid:                       # keypoint distribution (docs/ekf_vio_math.md §18)
     enabled:          true      # every frame, best corner of each empty cell (off: strongest
@@ -95,8 +96,10 @@ tracker:
     lk_win_size:      15        # optical flow window when it starts at the predicted pixel (px)
     lk_max_level:     1         # pyramid levels above the base when it starts there
     gate:             true      # true: the gate below replaces the essential-matrix RANSAC
-    gate_plane:       true      # measure as RANSAC does on x/z: tighter at the fisheye edge
+    gate_plane:       true      # whole threshold times cos²θ: down-weights fisheye edge tracks,
+                                # tighter than RANSAC there (docs/ekf_vio_math.md §19)
     gate_px:          1.0       # outlier gate: angle from the predicted epipolar arc, in px at f
+                                # at the image centre (times cos²θ with gate_plane)
     gate_sigma_t:     0.003     # m, translation error of the prediction: gate + f λ σ_t
     gate_sigma_td:    0.001     # s, time-offset error, as rotation error: gate + f |ω| σ_td
     min_inlier_ratio: 0.5       # fewer tracks pass the gate: essential-matrix RANSAC this frame

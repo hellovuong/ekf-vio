@@ -1597,7 +1597,7 @@ of the optical flow; weak-texture tracks suffer most. Two fixes were tried and d
 Stage 3 (predicted left-right matches, left-only retry every few frames) targets the stereo
 time, and a gain-invariant patch aligner (ECC, stage 4) the exposure steps.
 
-## 19. Predicted Stereo Matches and a RANSAC-like Gate
+## 19. Predicted Stereo Matches and an Edge-weighted Gate
 
 Stage 2 tripled the tracking time (section 18). On room 1 the time went to the left-right search
 (6.8 ms) and the essential-matrix RANSAC with its bad-prior check (8.4 ms).
@@ -1615,22 +1615,55 @@ and that, not last frame's `λ`, seeds its left-right match.
 point `c(λ') = π₁(R_S b' + λ' p_S)` and goes straight to the 2-D refinement, without the ZNCC
 search along ±30 % of `λ`. A range error `δλ` moves the start by about `f ‖p_S‖ δλ` ≈ 190 · 0.1 m
 · δλ, under a pixel for `δλ` < 0.05 m⁻¹, well inside the refinement's reach; the ZNCC and
-curve-distance checks still apply (a synthetic seed 3× off is rejected, never accepted at the
-wrong pixel).
+curve-distance checks still apply. If the direct refinement fails (a wrong or drifted seed), the
+same call searches the seed's ±30 % window as before, so a bad seed cannot keep a track left-only
+for good; this costs time only on failures. Seeds are moved only when the prior was trusted: not
+after a bad-prior fallback (section 17) and not when the gate itself fell back to RANSAC.
 
 **Left-only retry** (`stereo_retry_interval`). A tracked feature without a right match has no
 seed and searches the whole curve (hundreds of ZNCC samples). It now does so every 5th frame and
-stays a left-only observation in between; new corners always search. The pyramids of both images
-are built once per frame and shared with the refinement.
+stays a left-only observation in between; new corners always search. A match beyond 30 m
+(`λ` < 1/30 m⁻¹, under a pixel of disparity) stores no seed, so it too joins this schedule. The
+pyramids of both images are built once per frame and shared with the refinement.
 
-**Gate on the normalised plane** (`motion_prior.gate_plane`). The angle gate of section 17 lost
-on magistrale 2 because it is uniform in angle, while RANSAC works on normalised coordinates
-`(x/z, y/z)`, where an angle `δ` at `θ` from the optical axis becomes `δ / cos²θ` (radially), so its
-threshold is in effect `cos²θ` tighter at the fisheye edge, where tracks carry a systematic error
-(section 15). Dividing the gate's angle by `cos²θ` (the smaller `cos θ` of the two rays) gives the
-gate the same edge behaviour; rays with `z` < 0.2 of the unit ray, which RANSAC cannot normalise
-and keeps, the gate keeps too. It then costs 0.05 ms instead of RANSAC's search, and works from
-the prior's motion instead of a 5-point hypothesis from the noisy tracks.
+**Edge-weighted gate** (`motion_prior.gate_plane`). The angle gate of section 17 is uniform over
+the sphere. With `gate_plane` its whole threshold, the allowance for the prior's errors included,
+is divided by `1/c²`, `c = max(min(cos θ₀, cos θ₁), 0.2)`, θ the angle of each ray from the
+optical axis:
+
+```
+keep  ⇔  f·d ≤ c² · (gate_px + f (λ σ_t + |ω| σ_td))
+```
+
+This is **not** a RANSAC equivalent. On the normalised plane `(x/z, y/z)` an angle at θ grows by
+`1/cos²θ` radially but `1/cos θ` tangentially, and RANSAC's Sampson distance is measured across
+the epipolar line, which under forward motion is mostly the tangential direction. So at the 69°
+detection limit this gate is up to `1/cos θ` ≈ 2.8× tighter than RANSAC, and tighter still for
+the allowance terms, which RANSAC has no counterpart for. It is a deliberate down-weighting of
+edge tracks, which carry the largest systematic error (section 15). Rays with `c` < 0.2 (beyond
+78.5°, only tracks that drifted out past `max_detect_theta`) get the tightest threshold; they are
+tested, not passed. The gate costs 0.05 ms instead of RANSAC's search and works from the prior's
+motion instead of a 5-point hypothesis from the noisy tracks.
+
+**Ablation of the edge scaling** (six starts each; magistrale 2 from frames 44 to 64; corridor 1 is
+held out: it was not used to choose anything):
+
+| Gate | room1 | room2 | room3 | magistrale 2 | corridor 1 |
+|---|---|---|---|---|---|
+| RANSAC (stage 2, main) | 0.036 ± 0.004 | 0.044 ± 0.002 | 0.052 ± 0.002 | 3.19 ± 0.30 | 0.22 ± 0.13 |
+| **c², allowance scaled (default)** | 0.043 ± 0.002 | 0.042 ± 0.002 | 0.055 ± 0.003 | **2.49 ± 0.11** | **0.18 ± 0.04** |
+| c², allowance unscaled | 0.041 ± 0.005 | 0.045 ± 0.003 | 0.047 ± 0.001 | 2.99 ± 0.12 | 0.27 ± 0.10 |
+| exact plane scale `‖J_π(b₁) n̂⊥‖`, allowance scaled | 0.036 ± 0.005 | 0.043 ± 0.003 | 0.054 ± 0.002 | 3.41 ± 0.13 | 0.25 ± 0.05 |
+| exact plane scale, allowance unscaled | 0.040 ± 0.004 | 0.047 ± 0.003 | 0.050 ± 0.003 | 3.55 ± 0.22 | 0.28 ± 0.08 |
+| angle gate, rays beyond 69° dropped | 0.055 ± 0.005 | 0.050 ± 0.003 | 0.070 ± 0.001 | 2.33 ± 0.08 | 0.24 ± 0.05 |
+
+The exact normalised-plane scale, the one that does match RANSAC, gains nothing on magistrale 2:
+the gain comes from tightening at the edge, and the more it tightens (allowance scaled, or a hard
+θ cap) the better magistrale 2 gets. The hard cap costs the rooms most; `c²` with the allowance
+scaled is the best compromise and the only variant better than RANSAC on held-out corridor 1:
+0.18 ± 0.04 m against 0.24 ± 0.05 m for the same code with RANSAC (`gate: false`), 2.3 standard
+errors. The gate falls back to RANSAC in about 1 % of magistrale
+2's frames (97 to 101 of 10,750 per start).
 
 **Results** (`config/tumvi_room.yaml`, six starts each; Track: room 1, start 0, one run alone):
 
@@ -1639,7 +1672,12 @@ the prior's motion instead of a 5-point hypothesis from the noisy tracks.
 | Stage 2 (grid, RANSAC) | 0.036 ± 0.004 | 0.044 ± 0.002 | 0.052 ± 0.002 | 0.72 cm | 3.19 ± 0.30 | 17.2 ms |
 | + predicted stereo, retry 5 | 0.036 ± 0.003 | 0.047 ± 0.004 | 0.053 ± 0.004 | 0.72 cm | 3.40 ± 0.20 | 14.5 ms |
 | + angle gate | 0.045 ± 0.003 | 0.045 ± 0.002 | 0.048 ± 0.002 | 0.72 cm | 3.69 ± 0.18 | |
-| **+ plane gate (default)** | 0.040 ± 0.004 | 0.040 ± 0.003 | 0.056 ± 0.002 | 0.69 cm | **2.59 ± 0.17** | 12.0 ms |
+| **+ edge-weighted gate (default)** | 0.043 ± 0.002 | 0.042 ± 0.002 | 0.055 ± 0.003 | 0.69 cm | **2.49 ± 0.11** | 12.4 ms |
+
+Predicted stereo and the retry alone do not improve accuracy (magistrale 2 3.19 → 3.40, 1.4
+standard errors, noise); they are for speed. The accuracy gain is the gate's. All starts come
+from one recording per sequence, so the spreads measure sensitivity to the start frame, not
+variation across recordings.
 
 EuRoC keeps RANSAC (`gate: false`): its pinhole images have no fisheye edge, and with the plane
 gate V1_01 / V1_02 are 0.053 / 0.035 m against 0.051 / 0.034 m with RANSAC.

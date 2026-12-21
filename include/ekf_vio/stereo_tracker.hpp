@@ -62,8 +62,8 @@ class StereoTracker {
       double gate_sigma_td = 0.001;   // s, time-offset error: rotation error |ω| σ_td, + f |ω| σ_td
       double min_range = 0.3;         // m, nearest point the gate allows
       double min_inlier_ratio = 0.5;  // fewer tracks pass: RANSAC for this frame instead
-      // Measure the distance from the arc as RANSAC does on normalised coordinates: the angle
-      // divided by cos²θ (θ from the optical axis), so the gate tightens at the fisheye edge.
+      // Edge weighting: the whole threshold times c², c = max(min cos θ of the two rays, 0.2)
+      // (edgeScale).  Down-weights fisheye edge tracks; tighter than RANSAC there (math doc §19).
       bool gate_plane = false;
       // Fewer tracks than this share of the previous ones survive the predicted flow and the
       // outlier test (a bad prior): all are tracked again from their previous pixels with the
@@ -117,6 +117,7 @@ class StereoTracker {
     bool prior_used = false;     // optical flow started at the motion prior's prediction
     bool gate_fallback = false;  // too few tracks passed the prior's gate: RANSAC was used
     int lk_fallback = 0;         // bad prior: tracks kept by the flow without it (0: not needed)
+    int stereo_skipped = 0;      // tracks without a range not searched this frame (retry interval)
   };
   [[nodiscard]] const TrackStats& lastStats() const { return stats_; }
 
@@ -202,8 +203,6 @@ class StereoTracker {
   // Triangulate from stereo (assuming rectified cameras)
   [[nodiscard]] Eigen::Vector3d triangulate(double u_l, double v_l, double u_r) const;
 
-  // Predicted left pixels of prev_pts_ under the motion prior (prev pixel where it fails), and
-  // the inverse range used for each (median of the known ones if a track has none)
   // Predicted pixels of the previous points, the inverse range used for each (its own, else the
   // frame's median) and, for points with their own range, that range moved to the new frame.
   void predictWithPrior(const CameraModel& cam, const Sophus::SE3d& T,

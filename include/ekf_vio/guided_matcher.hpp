@@ -59,6 +59,7 @@ struct GuidedMatch {
   double zncc = -1.0;
   double curve_dist = 0.0;  // signed distance from the curve [px]
   double gate = 0.0;        // gate used [px]
+  bool direct = false;      // refined straight from its seed (direct_seed), without a search
 };
 
 // Samples of c(λ) for λ from lo to hi, consecutive pixels at most max_step px apart.

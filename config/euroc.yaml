@@ -78,8 +78,9 @@ tracker:
     lk_win_size:      15        # optical flow window when it starts at the predicted pixel (px)
     lk_max_level:     1         # pyramid levels above the base when it starts there
     gate:             false     # true: the gate below replaces the essential-matrix RANSAC
-    gate_plane:       true      # measure as RANSAC does (used with gate: true)
+    gate_plane:       true      # edge weighting of the gate; no effect while gate is false
     gate_px:          1.0       # outlier gate: angle from the predicted epipolar arc, in px at f
+                                # (with gate_plane, times cos²θ: tighter at the edge)
     gate_sigma_t:     0.003     # m, translation error of the prediction: gate + f λ σ_t
     gate_sigma_td:    0.001     # s, time-offset error, as rotation error: gate + f |ω| σ_td
     min_inlier_ratio: 0.5       # fewer tracks pass the gate: essential-matrix RANSAC this frame

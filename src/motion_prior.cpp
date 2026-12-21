@@ -102,4 +102,9 @@ double angleToEpipolarArc(const Eigen::Vector3d& b0, const Eigen::Vector3d& b1,
   return std::min(angle(u, a0), angle(u, a1));
 }
 
+double edgeScale(const Eigen::Vector3d& b0, const Eigen::Vector3d& b1, double c_min) {
+  const double c = std::max(std::min(b0.z() / b0.norm(), b1.z() / b1.norm()), c_min);
+  return 1.0 / (c * c);
+}
+
 }  // namespace ekf_vio

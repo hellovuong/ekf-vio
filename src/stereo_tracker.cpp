@@ -167,7 +167,7 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
                           n_kept, n_prev, agree, both, n_full);
     }
     // Stereo seeds of the tracked points at their predicted range in this frame
-    if (prior && stats_.lk_fallback == 0) {
+    if (prior && stats_.lk_fallback == 0 && !stats_.gate_fallback) {
       for (std::size_t i = 0; i < moved_range.size(); ++i) {
         if (status_temporal[i] != 0 && moved_range[i] > 0.0)
           inv_range_[prev_ids_[i]] = moved_range[i];
@@ -658,8 +658,7 @@ void StereoTracker::predictWithPrior(const CameraModel& cam, const Sophus::SE3d&
     if (!cam.unproject(Eigen::Vector2d(prev_pts_[i].x, prev_pts_[i].y), b)) continue;
     b.normalize();
     const Eigen::Vector3d rb = T.so3() * b;
-    // The point b/λ is (R b + λ t)/λ in the new frame: its inverse range is λ / ‖R b + λ t‖
-    if (own_range) moved[i] = lambdas[i] / (rb + (lambdas[i] * T.translation())).norm();
+    if (own_range) moved[i] = movedInverseRange(T, b, lambdas[i]);
     Eigen::Vector2d uv;
     if ((cam.project(rb + (lambdas[i] * T.translation()), uv) && cam.inImage(uv, 1.0)) ||
         (cam.project(rb, uv) && cam.inImage(uv, 1.0)))
@@ -667,9 +666,10 @@ void StereoTracker::predictWithPrior(const CameraModel& cam, const Sophus::SE3d&
   }
 }
 
-// Keep a track if f·d ≤ gate_px + f·λ·σ_t, d the angle of its new ray from the epipolar arc
-// (angleToEpipolarArc) and f the focal length: the gate in pixels at the image centre,
-// widened by the image motion that a translation error σ_t causes at inverse range λ.
+// Keep a track if f·d ≤ (gate_px + f (λ σ_t + |ω| σ_td)) / k, d the angle of its new ray from the
+// epipolar arc (angleToEpipolarArc), f the focal length and k the edge scale (1, or 1/cos²θ with
+// gate_plane): the gate in pixels at the image centre, widened by the image motion that a
+// translation error σ_t causes at inverse range λ and a time-offset error σ_td at rate |ω|.
 int StereoTracker::gateWithPrior(const CameraModel& cam, const Sophus::SE3d& T,
                                  const std::vector<cv::Point2f>& curr,
                                  const std::vector<double>& lambdas,
@@ -686,22 +686,15 @@ int StereoTracker::gateWithPrior(const CameraModel& cam, const Sophus::SE3d& T,
       status[i] = 0;
       continue;
     }
-    double d = angleToEpipolarArc(b0, b1, T, lambda_max);
-    if (params_.prior.gate_plane) {
-      // As RANSAC on normalised coordinates (x/z, y/z): an angle δ at θ from the axis is
-      // δ / cos²θ there (radially), so its threshold is in effect cos²θ tighter at the edge,
-      // which keeps out the fisheye edge tracks that carry a systematic error (section 15).
-      // Rays it cannot normalise (z < 0.2 of the unit ray) it keeps; so does this.
-      const double c = std::min(b0.z() / b0.norm(), b1.z() / b1.norm());
-      if (c < 0.2) {
-        ++passed;
-        continue;
-      }
-      d /= c * c;
-    }
+    const double d = angleToEpipolarArc(b0, b1, T, lambda_max);
+    // With gate_plane the whole threshold shrinks by cos²θ (edgeScale): edge down-weighting,
+    // tighter than RANSAC at the fisheye edge (math doc §19)
+    const double k = params_.prior.gate_plane ? edgeScale(b0, b1) : 1.0;
     // Translation error × inverse range, and the rotation error of a time-offset error
-    const double gate = params_.prior.gate_px + (f * ((lambdas[i] * params_.prior.gate_sigma_t) +
-                                                      (prior_rate_ * params_.prior.gate_sigma_td)));
+    const double gate =
+        (params_.prior.gate_px + (f * ((lambdas[i] * params_.prior.gate_sigma_t) +
+                                       (prior_rate_ * params_.prior.gate_sigma_td)))) /
+        k;
     if (f * d > gate) {
       status[i] = 0;
     } else {
@@ -829,8 +822,11 @@ std::vector<Feature> StereoTracker::buildGuidedFeatures(const cv::Mat& left, con
     }
     if (seeds[i] <= 0.0 && ids[i] >= 0) {
       const auto last = last_search_.find(ids[i]);
-      if (last != last_search_.end() && frame_count_ - last->second < params_.stereo_retry_interval)
+      if (last != last_search_.end() &&
+          frame_count_ - last->second < params_.stereo_retry_interval) {
+        ++stats_.stereo_skipped;
         continue;
+      }
     }
     searched[i] = static_cast<uchar>(seeds[i] <= 0.0);
     todo.push_back(i);
