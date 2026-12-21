@@ -225,6 +225,8 @@ TEST(StereoWindowTest, ChainToTheInitialState) {
   const int runs = 60;
   double chi2 = 0.0;
   double imu_chi2 = 0.0;
+  double fit = 0.0;
+  double fit_max = 0.0;
   Score loose;
   Score tight;
   for (int k = 0; k < runs; ++k) {
@@ -264,15 +266,60 @@ TEST(StereoWindowTest, ChainToTheInitialState) {
     const auto j = joint.solve(stamps, res, r, pre, out);
     ASSERT_EQ(j.status, ekf_vio::VisualInertialWindow::Status::kAccepted);
     imu_chi2 += j.imu_chi2_per_dof;
+    fit += j.fit_per_dof;
+    fit_max = std::max(fit_max, j.fit_per_dof);
+    EXPECT_LT(j.decrement, 0.01);
     EXPECT_NEAR(j.pixel_rms, pixel_noise, 0.05);
     tight.add(j.x0, j.P0, j.stamp, m);
+
+    if (k == 0) {
+      // Readings that contradict the pictures: a gyro offset of 0.1 rad/s in the second half
+      // (0.1 rad over the window, against poses good to a few mrad).  The biases can absorb
+      // the mean only, so the IMU must add far more cost than its degrees of freedom.
+      std::vector<ImuData> bad_imu = imu;
+      for (std::size_t i = bad_imu.size() / 2; i < bad_imu.size(); ++i)
+        bad_imu[i].gyro.x() += 0.1;
+      std::vector<ImuPreintegration> bad;
+      for (std::size_t i = 0; i + 1 < frames.size(); ++i) {
+        const auto p = integrator.between(bad_imu, frames[i].stamp, frames[i + 1].stamp);
+        if (!p.has_value()) {
+          FAIL() << "readings do not cover the interval";
+          return;
+        }
+        bad.push_back(*p);
+      }
+      const auto jb = joint.solve(stamps, res, r, bad, out);
+      EXPECT_GT(jb.fit_per_dof, jp.max_fit_per_dof);
+      EXPECT_NE(jb.status, ekf_vio::VisualInertialWindow::Status::kAccepted);
+
+      // An adjustment stopped after one step is not at a minimum and must not pass as one
+      ekf_vio::VisualInertialWindow::Params one = jp;
+      one.iterations = 1;
+      DynamicInitializer::Result far = out;
+      for (auto& v : far.velocities_b0)
+        v += Eigen::Vector3d(0.5, -0.5, 0.5);
+      const auto js =
+          ekf_vio::VisualInertialWindow(one, ImuState{}).solve(stamps, res, r, pre, far);
+      EXPECT_GT(js.decrement, one.max_decrement);
+      EXPECT_EQ(js.status, ekf_vio::VisualInertialWindow::Status::kNotConverged);
+      StereoWindow::Params sp;
+      sp.iterations = 1;
+      sp.trim_rounds = 0;
+      EXPECT_FALSE(StereoWindow(sp).solve(frames, r).ok);
+    }
   }
-  std::printf("chi2/dof of the start solve %.2f, IMU chi2/dof of the joint solve %.2f\n",
-              chi2 / runs, imu_chi2 / runs);
+  std::printf(
+      "chi2/dof of the start solve %.2f, IMU chi2/dof of the joint solve %.2f, "
+      "fit per dof of the joint solve: mean %.2f, largest %.2f\n",
+      chi2 / runs, imu_chi2 / runs, fit / runs, fit_max);
   loose.print("poses from vision, then IMU");
   tight.print("joint");
   EXPECT_NEAR(chi2 / runs, 1.0, 0.15);
-  EXPECT_LT(imu_chi2 / runs, 1.1);
+  // The cost the IMU adds is χ²(6N − 11) / (6N − 11): mean 1, σ 0.09 for one window.  (The
+  // start is the optimum of the pixels under StereoWindow's weights, not exactly under the
+  // joint ones, which makes the mean read a few percent low.)
+  EXPECT_NEAR(fit / runs, 1.0, 0.15);
+  EXPECT_LT(fit_max, 1.5);
   EXPECT_LT(deg(std::sqrt(tight.sq_tilt / tight.n)), 0.8);
   for (const Score* s : {&loose, &tight}) {
     for (const double v :

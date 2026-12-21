@@ -52,10 +52,17 @@ class VisualInertialWindow {
     double gyro_bias_sigma = 0.05;
     double accel_bias_sigma = 0.1;
     int iterations = 20;
+    double max_decrement = 0.01;  // cost the linear model still promises at the end, see solve()
     // Acceptance
-    double max_tilt_sigma = 0.026;      // rad
-    double max_velocity_sigma = 0.1;    // m/s
-    double max_imu_chi2_per_dof = 3.0;  // mean squared IMU residual per component (9 per pair)
+    double max_tilt_sigma = 0.026;    // rad
+    double max_velocity_sigma = 0.1;  // m/s
+    // Fit: the cost added by the IMU, Δ = (cost at the solution) − (pixel cost at the start,
+    // which is the vision-only optimum), per degree of freedom.  The IMU adds 9(N−1) residuals
+    // and 6 prior rows for 3N velocities, 2 gravity angles and 6 biases, so Δ ~ χ²(6N − 11)
+    // when vision and IMU agree within their noise: mean 1, σ = √(2/dof) = 0.09 for 40 frames.
+    // (The IMU residuals themselves are no test: the IMU is weighted far above the pixels and
+    // its residuals are near zero after the fit, whatever the data.)
+    double max_fit_per_dof = 2.0;
     // Variances of what the window does not observe
     double position_var = 1.0e-6;
     double yaw_var = 1.0e-6;
@@ -77,9 +84,12 @@ class VisualInertialWindow {
     double stamp = 0.0;
     double tilt_sigma = 0.0;
     double velocity_sigma = 0.0;
-    double imu_chi2_per_dof = 0.0;  // mean squared whitened IMU residual per component
-    double pixel_rms = 0.0;         // px per coordinate, Huber-weighted
+    double fit_per_dof = 0.0;  // Δ / (6N − 11), see Params::max_fit_per_dof
+    double imu_chi2_per_dof =
+        0.0;                 // mean squared whitened IMU residual per component (information only)
+    double pixel_rms = 0.0;  // px per coordinate, Huber-weighted
     int iterations = 0;
+    double decrement = 0.0;  // bᵀH⁻¹b at the end; converged when below Params::max_decrement
     std::vector<Sophus::SE3d> T_b0_b;  // refined poses
   };
 

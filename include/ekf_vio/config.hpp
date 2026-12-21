@@ -123,7 +123,7 @@ struct InitializationConfig {
     int retry_every = 4;              // frames between attempts
     double max_tilt_sigma_deg = 1.5;  // largest predicted tilt σ
     double max_velocity_sigma = 0.1;  // m/s, largest predicted velocity σ
-    double pixel_sigma_scale = 8.0;   // vision noise of the joint adjustment over the measured
+    double pixel_sigma_scale = 10.0;  // vision noise of the joint adjustment over the measured
   };
   Dynamic dynamic;
 };

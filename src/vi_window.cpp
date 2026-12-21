@@ -149,11 +149,8 @@ VisualInertialWindow::Result VisualInertialWindow::solve(
   std::array<Row, 2> row;
   Eigen::Matrix<double, 3, 2> E = tangentBasis(s.g);
 
-  const auto cost = [&](const State& st) {
-    double c =
-        (wg * (st.b_g - prior_.b_g).squaredNorm()) + (wa * (st.b_a - prior_.b_a).squaredNorm());
-    for (std::size_t i = 0; i < pre.size(); ++i)
-      c += (sqrt_info[i] * imuResidual(st, pre[i], i)).squaredNorm();
+  const auto pixelCost = [&](const State& st) {
+    double c = 0.0;
     for (std::size_t l = 0; l < lms.size(); ++l) {
       for (const Observation& o : lms[l].obs) {
         const int m =
@@ -162,6 +159,13 @@ VisualInertialWindow::Result VisualInertialWindow::solve(
           c += huberCost(row[static_cast<std::size_t>(q)].r.norm(), k);
       }
     }
+    return c;
+  };
+  const auto cost = [&](const State& st) {
+    double c = pixelCost(st) + (wg * (st.b_g - prior_.b_g).squaredNorm()) +
+               (wa * (st.b_a - prior_.b_a).squaredNorm());
+    for (std::size_t i = 0; i < pre.size(); ++i)
+      c += (sqrt_info[i] * imuResidual(st, pre[i], i)).squaredNorm();
     return c;
   };
 
@@ -280,9 +284,9 @@ VisualInertialWindow::Result VisualInertialWindow::solve(
   };
 
   // ── Levenberg-Marquardt ─────────────────────────────────────────────────────────────────
+  const double c_vision = pixelCost(s);  // the start is the optimum of the pixels alone
   double c = cost(s);
   double lambda = 1e-4;
-  bool converged = false;
   for (out.iterations = 0; out.iterations < params_.iterations; ++out.iterations) {
     build(s, lambda);
     const Eigen::VectorXd d = H.ldlt().solve(b);
@@ -290,17 +294,14 @@ VisualInertialWindow::Result VisualInertialWindow::solve(
     State trial = apply(s, d);
     const double c_new = cost(trial);
     if (c_new < c) {
-      converged = (c - c_new) < 1e-6 * c;
+      const bool done = (c - c_new) < 1e-6 * c;
       s = std::move(trial);
       c = c_new;
       lambda = std::max(lambda / 5.0, 1e-9);
-      if (converged) break;
+      if (done) break;
     } else {
       lambda *= 10.0;
-      if (lambda > 1e6) {
-        converged = true;  // no step improves: at a minimum to the precision of the cost
-        break;
-      }
+      if (lambda > 1e6) break;  // no step improves; whether this is a minimum is tested below
     }
   }
 
@@ -308,6 +309,12 @@ VisualInertialWindow::Result VisualInertialWindow::solve(
   build(s, 0.0);
   const Eigen::LDLT<Eigen::MatrixXd> H_ldlt(H);
   if (H_ldlt.info() != Eigen::Success) return out;
+  // Convergence: the cost the linear model still promises, bᵀH⁻¹b.  A step d that is left has
+  // dᵀHd equal to it, so it bounds what remains in units of the covariance: below 0.01 the
+  // state is within 0.1 σ of the minimum in every direction.  A run that stalled, or stopped
+  // at the iteration limit, away from a minimum has a large value and is refused.
+  out.decrement = b.dot(H_ldlt.solve(b));
+  const bool converged = out.decrement <= params_.max_decrement;
   // Columns of H⁻¹ for [φ_N, v_N, α, b_g, b_a]
   const Eigen::Index aN = 9 * (n_frames - 1);
   std::array<Eigen::Index, 14> idx{};
@@ -368,6 +375,7 @@ VisualInertialWindow::Result VisualInertialWindow::solve(
   for (std::size_t i = 0; i < pre.size(); ++i)
     imu_sq += (sqrt_info[i] * imuResidual(s, pre[i], i)).squaredNorm();
   out.imu_chi2_per_dof = imu_sq / (9.0 * static_cast<double>(pre.size()));
+  out.fit_per_dof = (c - c_vision) / ((6.0 * static_cast<double>(nf)) - 11.0);
   double px_sq = 0.0;
   double px_w = 0.0;
   for (std::size_t l = 0; l < lms.size(); ++l) {
@@ -384,11 +392,11 @@ VisualInertialWindow::Result VisualInertialWindow::solve(
   }
   out.pixel_rms = params_.pixel_sigma * std::sqrt(px_sq / (2.0 * std::max(px_w, 1.0)));
 
-  if (!out.P0.allFinite() || !std::isfinite(out.imu_chi2_per_dof)) {
+  if (!out.P0.allFinite() || !std::isfinite(out.fit_per_dof)) {
     out.status = Status::kBadInput;
   } else if (!converged) {
     out.status = Status::kNotConverged;
-  } else if (out.imu_chi2_per_dof > params_.max_imu_chi2_per_dof) {
+  } else if (out.fit_per_dof > params_.max_fit_per_dof) {
     out.status = Status::kPoorFit;
   } else if (out.tilt_sigma > params_.max_tilt_sigma ||
              out.velocity_sigma > params_.max_velocity_sigma) {

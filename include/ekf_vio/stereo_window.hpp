@@ -42,6 +42,7 @@ class StereoWindow {
     int min_frames = 4;        // frames a landmark must be seen in
     int max_landmarks = 250;   // longest tracks first
     int iterations = 15;
+    double max_decrement = 0.01;  // cost the linear model still promises at the end, see solve()
     // After convergence, pixel pairs with an error above `outlier` (in units of the measured
     // noise, pixel_sigma √variance_factor) are removed and the adjustment is repeated,
     // `trim_rounds` times.  Huber alone leaves a wrong match with its full pull on one landmark.
@@ -83,7 +84,8 @@ class StereoWindow {
     double rms_px = 0.0;   // RMS pixel error per coordinate, Huber-weighted
     double variance_factor = 0.0;
     int iterations = 0;
-    int removed = 0;  // pixel pairs removed as outliers
+    double decrement = 0.0;  // remaining predicted cost decrease; ok needs it below max_decrement
+    int removed = 0;         // pixel pairs removed as outliers
   };
 
   explicit StereoWindow(const Params& params) : params_(params) {}

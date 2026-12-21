@@ -346,6 +346,15 @@ StereoWindow::Result StereoWindow::solve(const std::vector<Frame>& frames,
   build(0.0);
   const Eigen::LDLT<Eigen::MatrixXd> S_ldlt(S);
   if (S_ldlt.info() != Eigen::Success || !S_ldlt.isPositive()) return out;
+  // Convergence: the cost the linear model still promises, split by the Schur complement into
+  // the landmark part Σ b_lᵀ V_l⁻¹ b_l and the pose part gᵀS⁻¹g.  The step that is left has
+  // dᵀHd equal to it, so below `max_decrement` = 0.01 nothing is further than 0.1 σ from the
+  // minimum.  The loop above also ends when no step improves or at the iteration limit; those
+  // are not a minimum unless this holds.
+  out.decrement = g.dot(S_ldlt.solve(g));
+  for (std::size_t l = 0; l < lms.size(); ++l)
+    if (lms[l].known) out.decrement += bl[l].dot(V[l] * bl[l]);
+  if (!(out.decrement <= params_.max_decrement)) return out;
   int n_rows = 0;
   double sq = 0.0;
   double wsum = 0.0;

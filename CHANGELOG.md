@@ -15,15 +15,21 @@
   intervals and non-finite input.
 - **`VisualInertialWindow`**: poses, velocities, gravity, biases and landmarks adjusted together,
   started from the two above; gives the state and `P0`. Needed on real data: vision-only rotations
-  drift 13 mrad over a 2 s window of TUM-VI room 1, the gyro 5 mrad.
+  drift 13 mrad over a 2 s window of TUM-VI room 1, the gyro 5 mrad. Refuses a window where the
+  IMU adds more cost than its degrees of freedom allow (`fit_per_dof`, `χ²(6N − 11)`).
+- Both adjustments count as converged only when the Newton decrement is below 0.01 (within 0.1 σ
+  of the minimum), not when the loop merely stops.
 - **`euroc_runner --init-eval <csv>`** attempts a start every 0.2 s over a sequence without running
-  the filter; **`scripts/evaluate_init.py`** compares the attempts with ground truth.
+  the filter; **`scripts/evaluate_init.py`** compares the attempts with ground truth (NEES of the
+  tilt and the body velocity with the full blocks of `P0`).
 - **Results** (`docs/ekf_vio_math.md` §11.2, §11.3). Simulation: both solvers consistent (NEES per
   degree of freedom 0.95 to 1.37). TUM-VI against motion capture, 696 and 711 attempts: room 1
-  90 % accepted, tilt 0.35° median / 0.92° at 95 %, velocity 0.024 m/s median; room 2 (not used to
-  choose `pixel_sigma_scale`) 93 %, 0.36° / 0.88°, 0.019 m/s. ATE over six starts against a
-  ground-truth start: room 1 0.045 against 0.043 m, room 2 0.042 against 0.041 m.
-- **Limits**: the vision noise is scaled by a factor (8) calibrated on room 1; rooms 3 to 6, EuRoC
+  89 % accepted, tilt 0.33° median / 0.82° at 95 %, velocity 0.023 m/s median, NEES 0.90 (tilt) and
+  1.12 (velocity); room 2 (not used to choose `pixel_sigma_scale`) 92 %, 0.34° / 0.83°, 0.019 m/s,
+  NEES 1.35 and 2.31. ATE over six starts against a ground-truth start: room 1 0.043 against
+  0.043 m, room 2 0.041 against 0.041 m.
+- **Limits**: the vision noise is scaled by a factor (10) calibrated on room 1. It fits 95 % of the
+  windows; 2 to 5 % are gross errors (up to 2.9° of tilt) that pass every check. Rooms 3 to 6, EuRoC
   and a start with little motion are not tested. An attempt takes 0.3 s.
 - `math::rotationToVertical()` (shared with `StaticInitializer`).
 

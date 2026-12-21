@@ -86,7 +86,7 @@ const char* jointStatusName(ekf_vio::VisualInertialWindow::Status s) {
     case Status::kWeakExcitation:
       return "too little motion";
     case Status::kPoorFit:
-      return "IMU does not fit";
+      return "vision and IMU disagree";
   }
   return "?";
 }
@@ -326,7 +326,13 @@ int main(int argc, char** argv) {
       init_eval.open(init_eval_path);
       init_eval << "stamp,frames,vision_ok,imu_ok,status,landmarks,rms_px,variance_factor,"
                    "chi2_per_dof,gravity_norm,tilt_sigma,velocity_sigma,qw,qx,qy,qz,vx,vy,vz,"
-                   "bgx,bgy,bgz,bax,bay,baz,solve_ms\n";
+                   "bgx,bgy,bgz,bax,bay,baz,solve_ms,fit_per_dof,decrement,vision_decrement";
+      // Upper triangle of the (δv, δθ) block of P0, for a full consistency test
+      for (int i = 3; i < 9; ++i) {
+        for (int j = i; j < 9; ++j)
+          init_eval << fmt::format(",P{}{}", i, j);
+      }
+      init_eval << "\n";
       log->info("Start evaluation: every attempt is written to {}, the filter does not run",
                 init_eval_path);
     }
@@ -627,7 +633,7 @@ int main(int argc, char** argv) {
       init_eval << fmt::format(
           "{:.6f},{},{},{},{},{},{:.4f},{:.4f},{:.4f},{:.5f},{:.6f},{:.6f},{:.8f},{:.8f},"
           "{:.8f},{:.8f},{:.6f},{:.6f},{:.6f},{:.7f},{:.7f},{:.7f},{:.6f},{:.6f},{:.6f},"
-          "{:.2f}\n",
+          "{:.2f},{:.5f},{:.3e},{:.3e}",
           attempt->stamp, attempt->frames, static_cast<int>(attempt->vision_ok),
           static_cast<int>(attempt->imu_ok && attempt->start_ok),
           attempt->start_ok ? static_cast<int>(r.status)
@@ -635,13 +641,19 @@ int main(int argc, char** argv) {
           attempt->vision.landmarks, r.pixel_rms, attempt->vision.variance_factor,
           r.imu_chi2_per_dof, attempt->init.gravity_norm, r.tilt_sigma, r.velocity_sigma, q.w(),
           q.x(), q.y(), q.z(), r.x0.v.x(), r.x0.v.y(), r.x0.v.z(), r.x0.b_g.x(), r.x0.b_g.y(),
-          r.x0.b_g.z(), r.x0.b_a.x(), r.x0.b_a.y(), r.x0.b_a.z(), ms);
+          r.x0.b_g.z(), r.x0.b_a.x(), r.x0.b_a.y(), r.x0.b_a.z(), ms, r.fit_per_dof, r.decrement,
+          attempt->vision.decrement);
+      for (int i = 3; i < 9; ++i) {
+        for (int j = i; j < 9; ++j)
+          init_eval << fmt::format(",{:.6e}", r.P0(i, j));
+      }
+      init_eval << "\n";
       return;
     }
     log->info(
-        "Dynamic initialisation t={:.3f}: {} ({} landmarks, {:.2f} px, IMU chi2/dof {:.2f}, "
+        "Dynamic initialisation t={:.3f}: {} ({} landmarks, {:.2f} px, fit per dof {:.2f}, "
         "|g| {:.3f}, tilt sigma {:.2f} deg, velocity sigma {:.3f} m/s, {:.0f} ms)",
-        attempt->stamp, why, attempt->vision.landmarks, r.pixel_rms, r.imu_chi2_per_dof,
+        attempt->stamp, why, attempt->vision.landmarks, r.pixel_rms, r.fit_per_dof,
         attempt->init.gravity_norm, r.tilt_sigma * 180.0 / M_PI, r.velocity_sigma, ms);
     if (!attempt->accepted()) return;
     estimator.initialize(r.x0, r.P0);

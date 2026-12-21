@@ -43,7 +43,7 @@ class DynamicStart {
     // errors of tracked features are correlated over the frames, and the camera model has
     // errors of its own.  8 makes the predicted tilt and velocity σ match the errors against
     // motion capture (chosen on room 1, confirmed on room 2; docs/ekf_vio_math.md §11.3).
-    double pixel_sigma_scale = 8.0;
+    double pixel_sigma_scale = 10.0;
     double min_pixel_sigma = 0.3;
     ImuPropagator::NoiseParams noise;
   };

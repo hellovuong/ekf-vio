@@ -152,5 +152,5 @@ initialization:
     retry_every:        4     # frames between attempts until a window is accepted
     max_tilt_sigma_deg: 1.5   # refuse above this predicted tilt σ
     max_velocity_sigma: 0.1   # m/s, refuse above this predicted velocity σ
-    pixel_sigma_scale:  8.0   # vision noise of the joint adjustment over the noise measured in
-                              # the window; makes the predicted σ match the errors on rooms 1, 2
+    pixel_sigma_scale:  10.0  # vision noise of the joint adjustment over the noise measured in
+                              # the window; calibrated on room 1 (docs/ekf_vio_math.md §11.3)
