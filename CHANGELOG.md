@@ -28,9 +28,14 @@
   1.12 (velocity); room 2 (not used to choose `pixel_sigma_scale`) 92 %, 0.34° / 0.83°, 0.019 m/s,
   NEES 1.35 and 2.31. ATE over six starts against a ground-truth start: room 1 0.043 against
   0.043 m, room 2 0.041 against 0.041 m.
-- **Limits**: the vision noise is scaled by a factor (10) calibrated on room 1. It fits 95 % of the
-  windows; 2 to 5 % are gross errors (up to 2.9° of tilt) that pass every check. Rooms 3 to 6, EuRoC
-  and a start with little motion are not tested. An attempt takes 0.3 s.
+- **Limits**: the vision noise is scaled by a factor (10) calibrated on room 1 and confirmed on
+  room 2 where the reference can be trusted (below). Rooms 3 to 6, EuRoC and a start with little
+  motion are not tested. An attempt takes 0.3 s.
+- **`evaluate_init.py --imu`** checks the reference against the gyro (rotation over 0.2 s) and
+  repeats the NEES where they agree within 0.5°. The large errors of room 2 (up to 2.9°) are
+  errors of the motion-capture orientation, which jumps by up to 3.1° against the gyro there;
+  consecutive attempts agree to 0.1° across them. Without those attempts, NEES at factor 10:
+  room 1 0.83 (tilt) / 0.91 (velocity), room 2 0.70 / 1.02.
 - `math::rotationToVertical()` (shared with `StaticInitializer`).
 
 ## Unreleased: ECC patch alignment, opt-in (frontend stage 4)

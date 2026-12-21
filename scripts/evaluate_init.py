@@ -21,6 +21,12 @@ about the covered time over the window length; the interval printed for the mean
 number, n: 1 +- 1.96 sqrt(2 / (dof n)).  --gt-velocity-sigma adds the noise of the reference
 velocity to the velocity covariance.
 
+With --imu the reference itself is checked: its rotation from 0.2 s before to 0.2 s after each
+attempt is compared with the integrated gyro readings, which are good to a few hundredths of a
+degree over that time (a bias of 0.003 rad/s gives 0.03 deg).  Where the two differ by more
+than --max-reference-deviation the reference is wrong, and the NEES is also given without
+those attempts.  The test uses the reference and the IMU only, not the estimate.
+
 Needs numpy.
 """
 
@@ -44,6 +50,51 @@ def skew(a):
     return np.array([[0.0, -a[2], a[1]], [a[2], 0.0, -a[0]], [-a[1], a[0], 0.0]])
 
 
+def exp_so3(w):
+    angle = np.linalg.norm(w)
+    if angle < 1e-12:
+        return np.eye(3) + skew(w)
+    K = skew(w / angle)
+    return np.eye(3) + np.sin(angle) * K + (1.0 - np.cos(angle)) * K @ K
+
+
+def log_angle(R):
+    return np.arccos(np.clip(0.5 * (np.trace(R) - 1.0), -1.0, 1.0))
+
+
+class ReferenceCheck:
+    """Rotation of the reference between two of its samples against the integrated gyro."""
+
+    def __init__(self, imu_path, gt_t, gt_q, span, max_dt):
+        imu = np.loadtxt(imu_path, delimiter=",", skiprows=1)
+        self.t, self.w = imu[:, 0] * 1e-9, imu[:, 1:4]
+        self.gt_t, self.gt_q, self.span, self.max_dt = gt_t, gt_q, span, max_dt
+
+    def gyro_rotation(self, t0, t1):
+        ts = np.linspace(t0, t1, max(2, int(round((t1 - t0) / 0.0025))) + 1)
+        w = np.stack([np.interp(ts, self.t, self.w[:, k]) for k in range(3)], axis=1)
+        R = np.eye(3)
+        for i in range(len(ts) - 1):
+            R = R @ exp_so3(0.5 * (w[i] + w[i + 1]) * (ts[i + 1] - ts[i]))
+        return R
+
+    def deviation(self, i):
+        """Largest disagreement [deg] over the spans before and after reference sample i."""
+        worst = np.nan
+        for sign in (-1.0, 1.0):
+            target = self.gt_t[i] + sign * self.span
+            j = int(np.argmin(np.abs(self.gt_t - target)))
+            if abs(self.gt_t[j] - target) > self.max_dt:
+                continue
+            a, b = min(i, j), max(i, j)
+            if self.gt_t[a] < self.t[0] or self.gt_t[b] > self.t[-1]:
+                continue
+            d_ref = rotation(*self.gt_q[a]).T @ rotation(*self.gt_q[b])
+            d_gyro = self.gyro_rotation(self.gt_t[a], self.gt_t[b])
+            worst = np.nanmax([worst, np.degrees(log_angle(d_gyro.T @ d_ref))])
+        return worst
+
+
 def covariance(r):
     """The (dv, dtheta) block of P0, 6 x 6, from its upper triangle."""
     P = np.zeros((6, 6))
@@ -53,9 +104,10 @@ def covariance(r):
     return P
 
 
-def load(init_path, gt_path, max_dt, gt_velocity_sigma):
+def load(init_path, gt_path, max_dt, gt_velocity_sigma, imu_path=None, span=0.2):
     gt = np.loadtxt(gt_path, delimiter=",", skiprows=1)
     gt_t = gt[:, 0] * 1e-9
+    check = ReferenceCheck(imu_path, gt_t, gt[:, 4:8], span, max_dt) if imu_path else None
     rows, counts = [], {}
     with open(init_path) as f:
         for r in csv.DictReader(f):
@@ -85,7 +137,8 @@ def load(init_path, gt_path, max_dt, gt_velocity_sigma):
             rows.append((tilt, np.linalg.norm(e_v), np.degrees(float(r["tilt_sigma"])),
                          float(r["velocity_sigma"]), float(r["solve_ms"]),
                          *(float(r[k]) for k in ("bgx", "bgy", "bgz", "bax", "bay", "baz")),
-                         nees_tilt, nees_v, float(r["fit_per_dof"]), t))
+                         nees_tilt, nees_v, float(r["fit_per_dof"]), t,
+                         check.deviation(i) if check else 0.0))
     return np.array(rows), counts
 
 
@@ -99,9 +152,12 @@ def main() -> int:
                         help="noise of the ground-truth velocity per axis [m/s] (default: 0)")
     parser.add_argument("--window", type=float, default=2.0,
                         help="window length [s], for the number of independent windows")
+    parser.add_argument("--imu", help="IMU readings (EuRoC imu0/data.csv), to check the reference")
+    parser.add_argument("--max-reference-deviation", type=float, default=0.5,
+                        help="reference against gyro over 0.2 s [deg] (default: 0.5)")
     args = parser.parse_args()
 
-    rows, counts = load(args.init, args.gt, args.max_dt, args.gt_velocity_sigma)
+    rows, counts = load(args.init, args.gt, args.max_dt, args.gt_velocity_sigma, args.imu)
     total = sum(counts.values())
     print(f"attempts: {total}  " + ", ".join(f"{k}: {v}" for k, v in sorted(counts.items())))
     if len(rows) == 0:
@@ -115,11 +171,31 @@ def main() -> int:
     print(f"velocity  median {np.median(dv):.3f}  95% {np.percentile(dv, 95):.3f}  "
           f"max {dv.max():.3f} m/s   predicted sigma median {np.median(v_sigma):.3f} m/s")
     print(f"independent windows: about {n_eff:.0f}")
-    for name, col, dof in (("tilt", 11, 2), ("velocity", 12, 3)):
-        half = 1.96 * np.sqrt(2.0 / (dof * n_eff))
-        print(f"NEES per dof, {name:8s}  mean {rows[:, col].mean():.2f}  "
-              f"median {np.median(rows[:, col]):.2f}   "
-              f"consistent: {1 - half:.2f} to {1 + half:.2f}")
+    def nees(sel, n):
+        for name, col, dof in (("tilt", 11, 2), ("velocity", 12, 3)):
+            half = 1.96 * np.sqrt(2.0 / (dof * n))
+            print(f"NEES per dof, {name:8s}  mean {rows[sel, col].mean():.2f}  "
+                  f"median {np.median(rows[sel, col]):.2f}   "
+                  f"consistent: {1 - half:.2f} to {1 + half:.2f}")
+
+    everything = np.ones(len(rows), dtype=bool)
+    nees(everything, n_eff)
+    if args.imu:
+        dev = rows[:, 15]
+        good = dev <= args.max_reference_deviation  # False where it could not be checked
+        print(f"reference against the gyro over 0.2 s: median {np.nanmedian(dev):.2f}  "
+              f"90% {np.nanpercentile(dev, 90):.2f}  max {np.nanmax(dev):.2f} deg;  "
+              f"within {args.max_reference_deviation} deg: {good.sum()} of {len(rows)}")
+        worst = np.argsort(-tilt)[:5]
+        print("largest tilt errors (reference deviation): "
+              + ", ".join(f"{tilt[i]:.2f} ({dev[i]:.2f})" for i in worst))
+        if good.sum() >= 10:
+            print("where the reference agrees with the gyro: "
+                  f"tilt median {np.median(tilt[good]):.2f}  "
+                  f"95% {np.percentile(tilt[good], 95):.2f}  max {tilt[good].max():.2f} deg, "
+                  f"velocity median {np.median(dv[good]):.3f}  "
+                  f"95% {np.percentile(dv[good], 95):.3f} m/s")
+            nees(good, max(1.0, n_eff * good.mean()))
     fit = rows[:, 13]
     print(f"fit per dof (cost added by the IMU)  mean {fit.mean():.2f}  "
           f"median {np.median(fit):.2f}  95% {np.percentile(fit, 95):.2f}")

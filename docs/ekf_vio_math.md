@@ -1425,13 +1425,47 @@ in 0.76 to 1.24 (tilt) and 0.81 to 1.19 (velocity) with 95 %.
 | 12 | 0.30° / 0.76° | 0.62 / 0.81 | 0.04 | 0.33° / 0.81° | 0.98 / 1.68 |
 
 The factor was chosen on room 1, where 10 puts both means inside the interval. Room 2 had no part
-in the choice and does not confirm it as a whole: its means are above the interval at every factor
-tried. They are carried by few windows: without the worst 5 % of each, the means at factor 10 are
-0.85 and 1.13 on room 2 (0.70 and 0.81 on room 1), and the medians are 0.61 and 0.80 (χ² medians:
-0.69 and 0.79). So the predicted σ fits 95 % of the windows, and 2 to 5 % are gross errors that no
-white-noise factor describes: on room 2 the tilt error goes 0.64°, 2.71°, 0.92° over three
-attempts 0.2 s apart, next to attempts that step 1 refused. Their fit per degree of freedom is
-0.02 to 0.05, like every other window, so the fit test does not see them.
+in the choice, and against the reference as it stands its means are above the interval at every
+factor. They are carried by few windows: on room 2 the tilt error goes 0.64°, 2.71°, 0.92° over
+three attempts 0.2 s apart.
+
+**Those windows are errors of the reference, not of the start.** Two measurements:
+
+1. *Consecutive attempts agree.* The state of one attempt, propagated with the IMU readings to
+   the next (0.2 s), is compared with that next attempt in the tilt and the body velocity. Over
+   the 1131 pairs of both rooms the tilt differs by 0.12° to 0.15° (median) and never by more than
+   0.77°. Across the pair where the error against the reference goes from 0.37° to 2.89°, the two
+   attempts differ by 0.08°; across 0.64° to 2.71°, by 0.03°. A start cannot be wrong by 2.5° and
+   agree with its neighbour to 0.1° unless both are wrong alike, which the errors before and
+   after exclude.
+2. *The reference disagrees with the gyro there.* The rotation of the reference over 0.2 s is
+   compared with the integrated gyro readings, which are good to a few hundredths of a degree over
+   that time (a bias of 0.003 rad/s gives 0.03°). The disagreement is 0.26° (room 1) and 0.29°
+   (room 2) in the median and reaches 1.25° and 3.12°; a time offset between the two is excluded
+   (on room 2 the median is smallest at 0 ms and doubles at ±10 ms). The five largest tilt errors of room 2
+   are 2.89°, 2.71°, 1.64°, 1.41°, 1.34°, where the reference is off by 3.12°, 2.51°, 1.88°,
+   1.98°, 1.96°.
+
+`evaluate_init.py --imu` makes the second test and repeats the NEES where the reference agrees
+with the gyro within 0.5° (540 of 610 attempts on room 1, 431 of 576 on room 2). The test uses
+the reference and the IMU only, not the estimate:
+
+| Factor | Room 1: NEES tilt / velocity | Room 2: NEES tilt / velocity | Room 2: tilt median / 95 % / max |
+|---|---|---|---|
+| 8 | 1.32 / 1.38 | 1.10 / 1.53 | 0.33° / 0.70° / 1.38° |
+| **10** | 0.83 / 0.91 | 0.70 / 1.02 | 0.31° / 0.65° / 1.18° |
+| 12 | 0.57 / 0.64 | 0.49 / 0.73 | 0.30° / 0.60° / 1.04° |
+
+The intervals for these counts are 0.75 to 1.25 and 0.80 to 1.20 (room 1), 0.73 to 1.27 and 0.78
+to 1.22 (room 2). At factor 10 room 1 is inside both, and room 2, which had no part in the
+choice, is inside for the velocity and just below for the tilt (0.70: slightly cautious). At 8
+both rooms are above. The remaining reference noise (about 0.1° per axis, from the median
+disagreement) is 6 % of the predicted variance and is not subtracted. Windows with fast motion
+are where a motion-capture reference is worst and also where a start is hardest, so leaving them
+out may make the rest read somewhat easy; the first measurement above does not have that weakness.
+
+A check of consecutive attempts was considered as a gate and is not built: on these two rooms it
+has nothing to refuse, and it would delay the start by one attempt.
 
 What the factor stands for, from the rotation of the last frame, vision alone against the gyro
 (room 1, after the outlier removal):
@@ -1450,7 +1484,7 @@ is smooth, and velocities, gravity and biases absorb a smooth pose error, so it 
 fit: by the fit alone the factor would be about 2 (median fit 3.4 at factor 1, which scales with
 the inverse square). The fit therefore cannot set the factor; it is set by the errors against
 motion capture, and stands for pixel errors that are correlated over the frames of a track. It is
-a calibration on one sequence of one device, not a derived value.
+a calibration on one sequence of one device, confirmed on a second, not a derived value.
 
 With the default (10): room 1, 621 of 696 attempts accepted (60 without visual poses, 7 refused at
 the start values of step 3, 8 not converged); room 2, 654 of 711 (53, 1 and 3). An attempt takes
@@ -1466,9 +1500,7 @@ same time (the dynamic start needs 2 s, so the ground-truth runs skip 39 more fr
 | room 1 RPE | 0.0069 m / 0.372° | 0.0068 m / 0.375° |
 | room 2 RPE | 0.0071 m / 0.503° | 0.0070 m / 0.508° |
 
-**Open.** The gross windows (2 to 5 %) pass every check; they sit next to windows that step 1
-refuses, so a check of two consecutive attempts against each other (the first propagated by the
-IMU to the second) is the natural test and is not built. The velocity error does not fall with the
+**Open.** The velocity error does not fall with the
 factor (0.019 to 0.025 m/s median); with motion-capture poses it was 0.009 m/s, so 0.02 m/s is
 what the vision geometry costs. The gyro bias scatters by 0.003 rad/s between windows of one
 sequence, far more than its true change. With the factor at 10 the fit test only refuses gross
