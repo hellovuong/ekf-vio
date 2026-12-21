@@ -58,10 +58,11 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
     const cv::TermCriteria criteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 30, 0.01);
     const CameraModel cam = leftCamera(img_left.size());
     std::vector<double> lambdas;
+    std::vector<double> moved_range;  // inverse range in the new frame, for the stereo seeds
     stats_.prior_used = prior.has_value();
     if (prior) {
       // Start at the predicted pixel: a small window and one level above the base reach it
-      predictWithPrior(cam, *prior, curr_pts, lambdas);
+      predictWithPrior(cam, *prior, curr_pts, lambdas, moved_range);
       const int win = params_.prior.lk_win_size;
       cv::calcOpticalFlowPyrLK(prev_pyramid_, cur_pyramid_, prev_pts_, curr_pts, status_temporal,
                                err, cv::Size(win, win),
@@ -164,6 +165,13 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
       }
       get_logger()->debug("[Tracker] {}/{} kept with the prior; flows agree {}/{}; {} without it",
                           n_kept, n_prev, agree, both, n_full);
+    }
+    // Stereo seeds of the tracked points at their predicted range in this frame
+    if (prior && stats_.lk_fallback == 0 && !stats_.gate_fallback) {
+      for (std::size_t i = 0; i < moved_range.size(); ++i) {
+        if (status_temporal[i] != 0 && moved_range[i] > 0.0)
+          inv_range_[prev_ids_[i]] = moved_range[i];
+      }
     }
   }
 
@@ -623,10 +631,12 @@ CameraModel StereoTracker::leftCamera(const cv::Size& size) const {
 // previous pixel.
 void StereoTracker::predictWithPrior(const CameraModel& cam, const Sophus::SE3d& T,
                                      std::vector<cv::Point2f>& predicted,
-                                     std::vector<double>& lambdas) const {
+                                     std::vector<double>& lambdas,
+                                     std::vector<double>& moved) const {
   const std::size_t n = prev_pts_.size();
   predicted = prev_pts_;
   lambdas.assign(n, -1.0);
+  moved.assign(n, -1.0);
   std::vector<double> known;
   for (std::size_t i = 0; i < n; ++i) {
     const auto it = inv_range_.find(prev_ids_[i]);
@@ -642,11 +652,13 @@ void StereoTracker::predictWithPrior(const CameraModel& cam, const Sophus::SE3d&
     median = *mid;
   }
   for (std::size_t i = 0; i < n; ++i) {
-    if (lambdas[i] < 0.0) lambdas[i] = median;
+    const bool own_range = lambdas[i] > 0.0;
+    if (!own_range) lambdas[i] = median;
     Eigen::Vector3d b;
     if (!cam.unproject(Eigen::Vector2d(prev_pts_[i].x, prev_pts_[i].y), b)) continue;
     b.normalize();
     const Eigen::Vector3d rb = T.so3() * b;
+    if (own_range) moved[i] = movedInverseRange(T, b, lambdas[i]);
     Eigen::Vector2d uv;
     if ((cam.project(rb + (lambdas[i] * T.translation()), uv) && cam.inImage(uv, 1.0)) ||
         (cam.project(rb, uv) && cam.inImage(uv, 1.0)))
@@ -654,9 +666,10 @@ void StereoTracker::predictWithPrior(const CameraModel& cam, const Sophus::SE3d&
   }
 }
 
-// Keep a track if f·d ≤ gate_px + f·λ·σ_t, d the angle of its new ray from the epipolar arc
-// (angleToEpipolarArc) and f the focal length: the gate in pixels at the image centre,
-// widened by the image motion that a translation error σ_t causes at inverse range λ.
+// Keep a track if f·d ≤ (gate_px + f (λ σ_t + |ω| σ_td)) / k, d the angle of its new ray from the
+// epipolar arc (angleToEpipolarArc), f the focal length and k the edge scale (1, or 1/cos²θ with
+// gate_plane): the gate in pixels at the image centre, widened by the image motion that a
+// translation error σ_t causes at inverse range λ and a time-offset error σ_td at rate |ω|.
 int StereoTracker::gateWithPrior(const CameraModel& cam, const Sophus::SE3d& T,
                                  const std::vector<cv::Point2f>& curr,
                                  const std::vector<double>& lambdas,
@@ -674,9 +687,14 @@ int StereoTracker::gateWithPrior(const CameraModel& cam, const Sophus::SE3d& T,
       continue;
     }
     const double d = angleToEpipolarArc(b0, b1, T, lambda_max);
+    // With gate_plane the whole threshold shrinks by cos²θ (edgeScale): edge down-weighting,
+    // tighter than RANSAC at the fisheye edge (math doc §19)
+    const double k = params_.prior.gate_plane ? edgeScale(b0, b1) : 1.0;
     // Translation error × inverse range, and the rotation error of a time-offset error
-    const double gate = params_.prior.gate_px + (f * ((lambdas[i] * params_.prior.gate_sigma_t) +
-                                                      (prior_rate_ * params_.prior.gate_sigma_td)));
+    const double gate =
+        (params_.prior.gate_px + (f * ((lambdas[i] * params_.prior.gate_sigma_t) +
+                                       (prior_rate_ * params_.prior.gate_sigma_td)))) /
+        k;
     if (f * d > gate) {
       status[i] = 0;
     } else {
@@ -790,14 +808,44 @@ std::vector<Feature> StereoTracker::buildGuidedFeatures(const cv::Mat& left, con
   const Eigen::Matrix<double, 6, 6>* P_S = P_S_.has_value() ? &P_S_.value() : nullptr;
   std::vector<Eigen::Vector2d> px(left_pts.size());
   std::vector<double> seeds(left_pts.size(), -1.0);
+  // Which points to match: all with a range seed and all new corners; a tracked point without
+  // a range only every stereo_retry_interval frames since its last full search
+  std::vector<std::size_t> todo;
+  std::vector<Eigen::Vector2d> todo_px;
+  std::vector<double> todo_seeds;
+  std::vector<uchar> searched(left_pts.size(), 0);
   for (std::size_t i = 0; i < left_pts.size(); ++i) {
     px[i] = Eigen::Vector2d(left_pts[i].x, left_pts[i].y);
     if (ids[i] >= 0) {
       const auto it = inv_range_.find(ids[i]);
       if (it != inv_range_.end()) seeds[i] = it->second;
     }
+    if (seeds[i] <= 0.0 && ids[i] >= 0) {
+      const auto last = last_search_.find(ids[i]);
+      if (last != last_search_.end() &&
+          frame_count_ - last->second < params_.stereo_retry_interval) {
+        ++stats_.stereo_skipped;
+        continue;
+      }
+    }
+    searched[i] = static_cast<uchar>(seeds[i] <= 0.0);
+    todo.push_back(i);
+    todo_px.push_back(px[i]);
+    todo_seeds.push_back(seeds[i]);
   }
-  const auto matches = matchLeftToRight(left, right, rig, px, seeds, P_S, params_.guided);
+  cv::buildOpticalFlowPyramid(right, right_pyramid_,
+                              cv::Size(params_.guided.lk_win, params_.guided.lk_win),
+                              params_.guided.lk_levels);
+  const bool left_pyramid_ok =
+      static_cast<int>(cur_pyramid_.size()) / 2 > params_.guided.lk_levels &&
+      params_.lk_win_size >= params_.guided.lk_win;
+  const auto todo_matches = matchLeftToRight(
+      left, right, rig, todo_px, todo_seeds, P_S, params_.guided,
+      left_pyramid_ok ? &cur_pyramid_ : nullptr, left_pyramid_ok ? &right_pyramid_ : nullptr);
+  std::vector<GuidedMatch> matches(left_pts.size());
+  for (std::size_t k = 0; k < todo.size(); ++k)
+    matches[todo[k]] = todo_matches[k];
+  std::unordered_map<int, int> next_search;
   std::vector<Feature> out;
   std::unordered_map<int, double> next_range;
   constexpr double kDefaultRange = 3.0;  // m, triangulation seed of a left-only feature
@@ -828,10 +876,16 @@ std::vector<Feature> StereoTracker::buildGuidedFeatures(const cv::Mat& left, con
       if (seeds[i] > 0.0) next_range[f.id] = seeds[i];
       ++stats_.mono;
     }
+    if (searched[i] != 0) {
+      next_search[f.id] = frame_count_;
+    } else if (const auto last = last_search_.find(f.id); last != last_search_.end()) {
+      next_search[f.id] = last->second;
+    }
     out.push_back(f);
     kept_pts.push_back(left_pts[i]);
   }
   inv_range_ = std::move(next_range);
+  last_search_ = std::move(next_search);
   return out;
 }
 

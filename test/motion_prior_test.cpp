@@ -139,6 +139,29 @@ TEST(AngleToEpipolarArc, PureRotationIsAPoint) {
               std::atan2((T.so3() * b0).cross(b1).norm(), (T.so3() * b0).dot(b1)), 1e-12);
 }
 
+// The gate's edge scale: 1/cos²θ of the ray further from the axis, clamped at cos θ = 0.2 so
+// that rays near 90° are still tested (with the tightest threshold), not passed.
+TEST(EdgeScale, TightensTowardsTheEdgeAndStaysFinite) {
+  const auto ray = [](double c) { return Eigen::Vector3d(std::sqrt(1.0 - (c * c)), 0.0, c); };
+  const Eigen::Vector3d centre(0.0, 0.0, 1.0);
+  EXPECT_NEAR(ekf_vio::edgeScale(centre, centre), 1.0, 1e-12);
+  EXPECT_NEAR(ekf_vio::edgeScale(centre, ray(0.9)), 1.0 / 0.81, 1e-12);
+  EXPECT_NEAR(ekf_vio::edgeScale(ray(0.9), ray(0.21)), 1.0 / (0.21 * 0.21), 1e-9);
+  EXPECT_NEAR(ekf_vio::edgeScale(ray(0.19), centre), 25.0, 1e-12);  // clamped, not skipped
+  EXPECT_NEAR(ekf_vio::edgeScale(centre, -centre), 25.0, 1e-12);    // behind the camera
+  // Continuous through the clamp
+  EXPECT_NEAR(ekf_vio::edgeScale(centre, ray(0.2001)), 25.0, 0.03);
+}
+
+TEST(MovedInverseRange, MatchesTheTransformedPoint) {
+  const Sophus::SE3d T = someMotion();
+  for (const double range : {0.4, 1.0, 7.0}) {
+    const Eigen::Vector3d b = Eigen::Vector3d(0.3, -0.2, 0.9);  // not unit on purpose
+    const Eigen::Vector3d P1 = T * (range * b.normalized());
+    EXPECT_NEAR(ekf_vio::movedInverseRange(T, b, 1.0 / range), 1.0 / P1.norm(), 1e-12) << range;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // MotionPriorSource: which pose of the filter the prior starts from
 // ---------------------------------------------------------------------------

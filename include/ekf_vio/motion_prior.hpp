@@ -99,11 +99,24 @@ inline Sophus::SE3d cameraMotion(const Sophus::SE3d& T_wb0, const Sophus::SE3d& 
   return T_ci * T_wb1.inverse() * T_wb0 * T_ci.inverse();
 }
 
+// Inverse range in camera 1 of the point at inverse range lambda on the ray b of camera 0:
+// the point b̂/λ is (R b̂ + λ t)/λ in camera 1, so its inverse range is λ / ‖R b̂ + λ t‖.
+inline double movedInverseRange(const Sophus::SE3d& T_10, const Eigen::Vector3d& b, double lambda) {
+  return lambda / ((T_10.so3() * b.normalized()) + (lambda * T_10.translation())).norm();
+}
+
 // Angle [rad] between the unit ray b1 (camera 1) and the arc of directions in which a static
 // point on the unit ray b0 (camera 0) can appear:
 //   a(λ) = (R b0 + λ t) / ‖R b0 + λ t‖,  λ ∈ [0, lambda_max],  (R, t) = T_10.
 // The out-of-plane angle where b1 projects onto the arc, the angle to the nearer end otherwise.
 double angleToEpipolarArc(const Eigen::Vector3d& b0, const Eigen::Vector3d& b1,
                           const Sophus::SE3d& T_10, double lambda_max);
+
+// Edge scale of the epipolar-arc gate: 1/c², c = max(min(cos θ₀, cos θ₁), c_min), θ the angle of
+// each ray from the optical axis.  The gate's threshold is divided by it, so it tightens at the
+// fisheye edge; c_min keeps the scale finite (at most 25) for rays near 90°, which are tested,
+// not passed.  On the normalised plane (x/z, y/z) an angle at θ grows by 1/cos²θ radially and
+// 1/cos θ tangentially, so this is at least as tight as RANSAC there (math doc §19).
+double edgeScale(const Eigen::Vector3d& b0, const Eigen::Vector3d& b1, double c_min = 0.2);
 
 }  // namespace ekf_vio

@@ -125,12 +125,16 @@ std::vector<std::pair<double, Eigen::Vector2d>> sampleEpipolarCurve(const Stereo
   return out;
 }
 
-std::vector<GuidedMatch> matchLeftToRight(const cv::Mat& left, const cv::Mat& right,
-                                          const StereoRig& rig,
-                                          const std::vector<Eigen::Vector2d>& left_px,
-                                          const std::vector<double>& seeds,
-                                          const Eigen::Matrix<double, 6, 6>* P_S,
-                                          const GuidedMatchParams& params) {
+namespace {
+
+// Steps 1 to 3 of matchLeftToRight: seed, refine, check
+std::vector<GuidedMatch> matchOnce(const cv::Mat& left, const cv::Mat& right, const StereoRig& rig,
+                                   const std::vector<Eigen::Vector2d>& left_px,
+                                   const std::vector<double>& seeds,
+                                   const Eigen::Matrix<double, 6, 6>* P_S,
+                                   const GuidedMatchParams& params,
+                                   const std::vector<cv::Mat>* left_pyr,
+                                   const std::vector<cv::Mat>* right_pyr) {
   const std::size_t n = left_px.size();
   std::vector<GuidedMatch> out(n);
   const double lambda_max = 1.0 / params.min_range;
@@ -151,6 +155,18 @@ std::vector<GuidedMatch> matchLeftToRight(const cv::Mat& left, const cv::Mat& ri
     double lo = 0.0;
     double hi = lambda_max;
     const bool seeded = i < seeds.size() && seeds[i] > 0.0;
+    if (seeded && params.direct_seed) {
+      Eigen::Vector2d uv;
+      if (curvePoint(rig, rays[i], std::min(seeds[i], lambda_max), uv) &&
+          rig.cam1.inImage(uv, margin)) {
+        lk_left.emplace_back(static_cast<float>(left_px[i].x()),
+                             static_cast<float>(left_px[i].y()));
+        lk_right.emplace_back(static_cast<float>(uv.x()), static_cast<float>(uv.y()));
+        lk_index.push_back(i);
+        out[i].direct = true;
+        continue;
+      }
+    }
     if (seeded) {
       lo = std::max(0.0, seeds[i] * (1.0 - params.seed_window));
       hi = std::min(lambda_max, seeds[i] * (1.0 + params.seed_window));
@@ -177,9 +193,15 @@ std::vector<GuidedMatch> matchLeftToRight(const cv::Mat& left, const cv::Mat& ri
   std::vector<uchar> status;
   std::vector<float> err;
   const cv::TermCriteria crit(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 30, 0.01);
-  cv::calcOpticalFlowPyrLK(left, right, lk_left, lk_right, status, err,
-                           cv::Size(params.lk_win, params.lk_win), params.lk_levels, crit,
-                           cv::OPTFLOW_USE_INITIAL_FLOW);
+  if (left_pyr != nullptr && right_pyr != nullptr) {
+    cv::calcOpticalFlowPyrLK(*left_pyr, *right_pyr, lk_left, lk_right, status, err,
+                             cv::Size(params.lk_win, params.lk_win), params.lk_levels, crit,
+                             cv::OPTFLOW_USE_INITIAL_FLOW);
+  } else {
+    cv::calcOpticalFlowPyrLK(left, right, lk_left, lk_right, status, err,
+                             cv::Size(params.lk_win, params.lk_win), params.lk_levels, crit,
+                             cv::OPTFLOW_USE_INITIAL_FLOW);
+  }
 
   // 3. Checks and gate
   for (std::size_t k = 0; k < lk_index.size(); ++k) {
@@ -233,6 +255,39 @@ std::vector<GuidedMatch> matchLeftToRight(const cv::Mat& left, const cv::Mat& ri
     m.gate = std::max(params.min_gate_px, params.gate_sigmas * std::sqrt(std::max(var, 0.0)));
     m.ok = m.zncc >= params.min_zncc && m.lambda >= 0.0 && m.lambda <= lambda_max &&
            std::abs(m.curve_dist) <= m.gate;
+  }
+
+  return out;
+}
+
+}  // namespace
+
+std::vector<GuidedMatch> matchLeftToRight(
+    const cv::Mat& left, const cv::Mat& right, const StereoRig& rig,
+    const std::vector<Eigen::Vector2d>& left_px, const std::vector<double>& seeds,
+    const Eigen::Matrix<double, 6, 6>* P_S, const GuidedMatchParams& params,
+    const std::vector<cv::Mat>* left_pyr, const std::vector<cv::Mat>* right_pyr) {
+  auto out = matchOnce(left, right, rig, left_px, seeds, P_S, params, left_pyr, right_pyr);
+  // 4. A direct seed that failed (a wrong or drifted range) searches its seed window instead,
+  // so a bad seed cannot keep a track mono for good.  This costs time only on failures.
+  if (params.direct_seed) {
+    std::vector<std::size_t> retry;
+    std::vector<Eigen::Vector2d> retry_px;
+    std::vector<double> retry_seeds;
+    for (std::size_t i = 0; i < out.size(); ++i) {
+      if (out[i].ok || !out[i].direct) continue;
+      retry.push_back(i);
+      retry_px.push_back(left_px[i]);
+      retry_seeds.push_back(seeds[i]);
+    }
+    if (!retry.empty()) {
+      GuidedMatchParams windowed = params;
+      windowed.direct_seed = false;
+      const auto again =
+          matchOnce(left, right, rig, retry_px, retry_seeds, P_S, windowed, left_pyr, right_pyr);
+      for (std::size_t k = 0; k < retry.size(); ++k)
+        out[retry[k]] = again[k];
+    }
   }
   return out;
 }
