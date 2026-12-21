@@ -282,8 +282,8 @@ The `StereoTracker` uses:
    24 px cell (FAST threshold 7, so weak texture too), ranked by the Shi-Tomasi score, at most 2
    per cell and 8 px apart, instead of the strongest corners only when half the tracks are lost
 2. **Lucas-Kanade** optical flow for temporal tracking (left_prev → left_curr), or **ECC**
-   (gain- and offset-invariant patch alignment, coarse to fine, `motion_prior.ecc`, opt-in:
-   better on some sequences, worse on others, see the math doc §20) from the predicted pixel.
+   (gain- and offset-invariant patch alignment, coarse to fine, `motion_prior.ecc`, on for
+   TUM-VI, opt-in for EuRoC; better on some sequences, worse on others, see the math doc §20) from the predicted pixel.
    With the
    **motion prior** (`tracker.motion_prior`, on by default) the runner predicts the left camera's
    motion from the filter state and the IMU readings up to the new exposure, and each feature's
