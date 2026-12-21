@@ -312,8 +312,10 @@ int main(int argc, char** argv) {
   std::optional<StaticInitializer> static_init;
   const bool auto_init = cfg.initialization.mode == InitializationConfig::Mode::kAuto;
   if (cfg.initialization.mode == InitializationConfig::Mode::kStatic || auto_init) {
-    static_init.emplace(
-        toStaticInitializerParams(cfg.initialization, cfg.imu, cfg.initial_covariance));
+    auto static_params =
+        toStaticInitializerParams(cfg.initialization, cfg.imu, cfg.initial_covariance);
+    static_params.focal_px = cam.fx;  // pixels per radian at the image centre, both models
+    static_init.emplace(static_params);
     log->info("Initialisation: from a {:.1f} s window at rest", cfg.initialization.window);
   }
   std::optional<DynamicStart> dynamic_init;
@@ -794,9 +796,11 @@ int main(int argc, char** argv) {
           const Eigen::Vector3d z = init->x0.T_wb.so3().inverse() * Eigen::Vector3d::UnitZ();
           log->info(
               "Static initialisation at t={:.6f}s: gravity axis in body [{:.4f}, {:.4f}, "
-              "{:.4f}], tilt sigma {:.2f} deg, b_g [{:.5f}, {:.5f}, {:.5f}] rad/s",
+              "{:.4f}], tilt sigma {:.2f} deg, b_g [{:.5f}, {:.5f}, {:.5f}] rad/s, median depth "
+              "{:.1f} m, velocity sigma {:.3f} m/s",
               stereo.timestamp, z.x(), z.y(), z.z(), init->tilt_sigma * 180.0 / M_PI,
-              init->x0.b_g.x(), init->x0.b_g.y(), init->x0.b_g.z());
+              init->x0.b_g.x(), init->x0.b_g.y(), init->x0.b_g.z(),
+              static_init->measured().median_depth, static_init->measured().velocity_sigma);
           sequencer.start(stereo.timestamp, last_imu);
           prior_source.onFilterTime(stereo.timestamp);
           return;

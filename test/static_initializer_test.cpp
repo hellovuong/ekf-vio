@@ -38,6 +38,7 @@ struct Scene {
   Eigen::Vector2d pixel_rate = Eigen::Vector2d::Zero();  // px/s, drift of every feature
   double pixel_noise = 0.1;                              // px
   int features = 60;
+  double depth = 0.0;  // m, stereo depth of every feature (0: none)
   double gravity = GRAVITY;
 
   [[nodiscard]] ImuData imu(double t, std::mt19937& rng) const {
@@ -59,7 +60,7 @@ struct Scene {
     std::vector<Feature> out;
     for (int i = 0; i < features; ++i) {
       Feature f{};
-      f.p_c.setZero();
+      f.p_c = Eigen::Vector3d(0.0, 0.0, depth);
       f.id = i;
       f.u_l = 50.0 + (7.0 * i) + (pixel_rate.x() * t) + n(rng);
       f.v_l = 40.0 + (5.0 * i) + (pixel_rate.y() * t) + n(rng);
@@ -266,6 +267,39 @@ TEST(StaticInitializerTest, AcceptsAVibratingPlatformAtRest) {
   }
   EXPECT_EQ(accepted, trials);
   EXPECT_GE(inside, trials * 99 / 100);
+}
+
+// The image test passes a sideways velocity up to Z m / (f T): that is the least velocity σ
+TEST(StaticInitializerTest, VelocitySigmaFollowsTheDepthOfTheScene) {
+  StaticInitializer::Params p;
+  p.focal_px = 458.0;
+  std::mt19937 rng(11);
+  for (const auto& [depth, expected] :
+       {std::pair{3.0, 0.02}, std::pair{30.0, 30.0 / 458.0}, std::pair{0.0, 0.02}}) {
+    Scene s;
+    s.depth = depth;
+    StaticInitializer init(p);
+    const auto r = run(init, s, rng);
+    if (!r.has_value()) {
+      FAIL() << "not accepted at depth " << depth;
+      return;
+    }
+    EXPECT_NEAR(std::sqrt(r->P0(3, 3)), expected, 1e-9);
+    EXPECT_NEAR(init.measured().velocity_sigma, expected, 1e-9);
+    EXPECT_DOUBLE_EQ(init.measured().median_depth, depth);
+  }
+  // The scene at 30 m moving sideways at 0.05 m/s shifts by 458 · 0.05 / 30 = 0.76 px in 1 s:
+  // the test passes it, and 0.05 m/s is inside the σ of 0.066 m/s (not inside 0.02 m/s)
+  Scene moving;
+  moving.depth = 30.0;
+  moving.pixel_rate = Eigen::Vector2d(458.0 * 0.05 / 30.0, 0.0);
+  StaticInitializer init(p);
+  const auto r = run(init, moving, rng);
+  if (!r.has_value()) {
+    FAIL() << "a motion below the image threshold was refused";
+    return;
+  }
+  EXPECT_GT(std::sqrt(r->P0(3, 3)), 0.05);
 }
 
 TEST(StaticInitializerTest, RejectsConstantVelocitySeenByTheCamera) {
