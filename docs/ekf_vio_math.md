@@ -1710,8 +1710,8 @@ ECC 0.06 px (the 8-bit quantisation of the darker image).
 ECC can replace LK in the temporal tracking from the predicted pixel (`motion_prior.ecc`; window
 15 px, coarse to fine over the same pyramid levels as the predicted flow, accepted at ZNCC ≥
 `ecc_min_score` = 0.5) and in the left-right refinement (`stereo_ecc`; the matcher's ZNCC and gate
-checks unchanged). A bad prior still falls back to the full LK pyramid (section 17). **Both are on
-in the TUM-VI config and off in the EuRoC config**, for the results below.
+checks unchanged). A bad prior still falls back to the full LK pyramid (section 17). **Both are off
+(opt-in) in the shipped configs**, for the results below.
 
 **Two flaws, found on a held-out sequence.** The first version (one level, ZNCC ≥ 0.8) made
 TUM-VI corridor 1, a sequence not used for any tuning, 2.5× worse than LK (0.18 → 0.45 m). The
@@ -1733,10 +1733,10 @@ tracks (a forward-backward check does not help). Two causes:
 
 | | room1 | room2 | room3 | magistrale 2 | corridor 1 | EuRoC V1_01 / V1_02 |
 |---|---|---|---|---|---|---|
-| LK (stage 3; EuRoC default) | 0.043 ± 0.002 | 0.042 ± 0.002 | 0.055 ± 0.003 | 2.49 ± 0.11 | **0.18 ± 0.04** | **0.051 / 0.034** |
+| **LK (stage 3, default)** | 0.043 ± 0.002 | 0.042 ± 0.002 | 0.055 ± 0.003 | 2.49 ± 0.11 | **0.18 ± 0.04** | **0.051 / 0.034** |
 | ECC, one level, ZNCC ≥ 0.8 | 0.034 ± 0.002 | 0.057 ± 0.001 | 0.027 ± 0.001 | 1.99 ± 0.14 | 0.45 ± 0.02 | 0.053 / 0.031 |
 | ECC, coarse to fine, ZNCC ≥ 0.5 | 0.032 ± 0.002 | 0.053 ± 0.001 | 0.028 ± 0.002 | 2.23 ± 0.21 | 0.25 ± 0.05 | 0.056 / 0.045 |
-| **+ review fixes (TUM-VI default)** | **0.033 ± 0.002** | 0.054 ± 0.001 | **0.029 ± 0.001** | 2.46 ± 0.24 | 0.27 ± 0.06 | |
+| + review fixes (opt-in) | 0.033 ± 0.002 | 0.054 ± 0.001 | 0.029 ± 0.001 | 2.46 ± 0.24 | 0.27 ± 0.06 | |
 | ECC stereo only (LK temporal) | 0.044 ± 0.003 | 0.048 ± 0.002 | 0.058 ± 0.003 | 2.35 ± 0.16 | 0.25 ± 0.12 | |
 
 The review fixes (stereo ECC coarse to fine as well; a coarse level moves the start only if it
@@ -1745,9 +1745,9 @@ dropped) are correctness fixes; their effect is within noise on the rooms and co
 magistrale 2's 0.23 m loss is 1.8 standard errors. ECC halves the error on rooms 1 and 3, is level
 with LK on magistrale 2, and is worse on room 2 (error spread
 over the whole run, not a scale error), on corridor 1 (0.27 against 0.18 m) and on EuRoC. Its
-right-match share is higher (92 % against 84 %). It is on for TUM-VI, whose auto-exposure steps it
-was made for, by decision in the project thread; room 2 and corridor 1 remain open (the study's
-prototype showed the same room 2 loss). EuRoC, where it only loses, keeps LK.
+right-match share is higher (92 % against 84 %). With only rooms 1 and 3 clearly better and room 2,
+corridor 1 and EuRoC worse, it is opt-in until room 2 and corridor 1 are understood (the study's
+prototype showed the same room 2 loss).
 
 ---
 

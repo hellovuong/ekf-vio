@@ -82,7 +82,7 @@ tracker:
                               # no ZNCC search (docs/ekf_vio_math.md §19)
   stereo_retry_interval: 5    # a track without a right match (or one beyond 30 m) searches the
                               # whole curve every 5 frames
-  stereo_ecc:           true  # left-right refinement by ECC (gain-invariant), not LK (§20)
+  stereo_ecc:           false # opt-in: left-right refinement by ECC (gain-invariant) (§20)
   max_detect_theta:     1.2   # rad: detect within 69° of the axis (better than 57° and 83° on the rooms)
   grid:                       # keypoint distribution (docs/ekf_vio_math.md §18)
     enabled:          true      # every frame, best corner of each empty cell (off: strongest
@@ -99,7 +99,7 @@ tracker:
     gate:             true      # true: the gate below replaces the essential-matrix RANSAC
     gate_plane:       true      # whole threshold times cos²θ: down-weights fisheye edge tracks,
                                 # tighter than RANSAC there (docs/ekf_vio_math.md §19)
-    ecc:              true      # track from the prediction by ECC, coarse to fine, not LK (§20);
+    ecc:              false     # opt-in: track from the prediction by ECC, coarse to fine (§20);
                                 # better on rooms 1 and 3, worse on room 2 and corridor 1
     ecc_min_score:    0.5       # ZNCC an ECC track needs; stricter drops faint distant points
     gate_px:          1.0       # outlier gate: angle from the predicted epipolar arc, in px at f

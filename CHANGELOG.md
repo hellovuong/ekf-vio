@@ -1,14 +1,14 @@
 # Changelog
 
-## Unreleased: ECC patch alignment (frontend stage 4)
+## Unreleased: ECC patch alignment, opt-in (frontend stage 4)
 
 - **`alignEcc` / `alignEccPyramid`** (`patch_aligner.hpp`): enhanced correlation coefficient
   alignment of a patch, translation only, invariant to gain and offset, coarse to fine over the
   optical-flow pyramid. Under a synthetic 0.45× gain change it stays within 0.06 px where
   Lucas-Kanade drifts 3.6 px.
 - Usable from the predicted pixel in temporal tracking (`tracker.motion_prior.ecc`, accepted at
-  `ecc_min_score`, 0.5) and in the left-right refinement (`tracker.stereo_ecc`). **On in the
-  TUM-VI config, off (opt-in) in the EuRoC config.**
+  `ecc_min_score`, 0.5) and in the left-right refinement (`tracker.stereo_ecc`). **Off (opt-in) in
+  the shipped configs**: the default output is unchanged.
 - **Trade-off** (`docs/ekf_vio_math.md` §20, six starts each): ECC is better on TUM-VI rooms 1
   and 3 (0.043 → 0.033, 0.055 → 0.029 m), level on magistrale 2 (2.49 → 2.46 m), and worse on
   room 2 (0.042 → 0.054 m), held-out corridor 1 (0.18 → 0.27 m) and EuRoC V1_01 / V1_02 (0.051 /
