@@ -27,7 +27,7 @@ cv::Mat texture(int seed) {
 cv::Mat shifted(const cv::Mat& ref, cv::Point2f d, double gain, double offset) {
   cv::Mat f;
   ref.convertTo(f, CV_32F);
-  const cv::Mat M = (cv::Mat_<double>(2, 3) << 1, 0, d.x, 0, 1, d.y);
+  const cv::Matx23d M(1.0, 0.0, d.x, 0.0, 1.0, d.y);
   cv::Mat w;
   cv::warpAffine(f, w, M, f.size(), cv::INTER_CUBIC, cv::BORDER_REFLECT);
   w = (w * gain) + offset;
