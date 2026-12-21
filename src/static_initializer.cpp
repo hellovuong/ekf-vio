@@ -141,12 +141,7 @@ StaticInitializer::Result StaticInitializer::solve(const Eigen::Vector3d& accel_
   const Eigen::Matrix3d Ta = Eigen::Matrix3d::Identity() + ImuPropagator::accelMatrix(prior_.d_a);
   const Eigen::Vector3d z = (Ta * (accel_mean - prior_.b_a)).normalized();
   // R ẑ = e_z with the smallest rotation: yaw is not observed and is fixed by this choice
-  const Eigen::Vector3d axis = z.cross(Eigen::Vector3d::UnitZ());  // horizontal, ‖axis‖ = sin
-  const double sin_angle = axis.norm();
-  const double angle = std::atan2(sin_angle, z.z());
-  const Eigen::Vector3d unit =
-      sin_angle > 1e-12 ? Eigen::Vector3d(axis / sin_angle) : Eigen::Vector3d::UnitX();
-  r.x0.T_wb = Sophus::SE3d(Sophus::SO3d::exp(angle * unit), Eigen::Vector3d::Zero());
+  r.x0.T_wb = Sophus::SE3d(math::rotationToVertical(z), Eigen::Vector3d::Zero());
   r.x0.v.setZero();
   r.x0.b_g = gyro_mean;
 

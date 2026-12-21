@@ -9,6 +9,7 @@
  */
 #pragma once
 
+#include "ekf_vio/dynamic_start.hpp"
 #include "ekf_vio/logging.hpp"
 #include "ekf_vio/schmidt_msckf.hpp"
 #include "ekf_vio/static_initializer.hpp"
@@ -17,7 +18,9 @@
 #include <Eigen/Dense>
 #include <yaml-cpp/yaml.h>
 
+#include <cmath>
 #include <cstdint>
+#include <numbers>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -101,6 +104,7 @@ struct InitializationConfig {
   enum class Mode : std::uint8_t {
     kGroundTruth,  // state from the dataset's ground truth, P0 from initial_covariance
     kStatic,       // state and P0 from a window at rest (StaticInitializer)
+    kDynamic,      // state and P0 from a window in motion (DynamicStart)
   };
   Mode mode = Mode::kGroundTruth;
   // Rest window (mode static); see StaticInitializer::Params
@@ -112,6 +116,16 @@ struct InitializationConfig {
   int min_features = 10;
   double velocity_sigma = 0.02;
   double accel_bias_sigma = 0.1;
+  // Window in motion (mode dynamic); see DynamicStart::Params.  The bias priors are those of
+  // initial_covariance.
+  struct Dynamic {
+    double window = 2.0;              // s
+    int retry_every = 4;              // frames between attempts
+    double max_tilt_sigma_deg = 1.5;  // largest predicted tilt σ
+    double max_velocity_sigma = 0.1;  // m/s, largest predicted velocity σ
+    double pixel_sigma_scale = 10.0;  // vision noise of the joint adjustment over the measured
+  };
+  Dynamic dynamic;
 };
 
 struct Config {
@@ -302,9 +316,11 @@ inline Config loadConfig(const std::string& path) {
         ic2.mode = InitializationConfig::Mode::kGroundTruth;
       } else if (mode == "static") {
         ic2.mode = InitializationConfig::Mode::kStatic;
+      } else if (mode == "dynamic") {
+        ic2.mode = InitializationConfig::Mode::kDynamic;
       } else {
         throw std::runtime_error(
-            path + ": initialization.mode must be ground_truth or static, got " + mode);
+            path + ": initialization.mode must be ground_truth, static or dynamic, got " + mode);
       }
     }
     if (const auto& st = in["static"]) {
@@ -316,6 +332,14 @@ inline Config loadConfig(const std::string& path) {
       if (st["min_features"]) ic2.min_features = st["min_features"].as<int>();
       if (st["velocity_sigma"]) ic2.velocity_sigma = st["velocity_sigma"].as<double>();
       if (st["accel_bias_sigma"]) ic2.accel_bias_sigma = st["accel_bias_sigma"].as<double>();
+    }
+    if (const auto& dy = in["dynamic"]) {
+      auto& d = ic2.dynamic;
+      if (dy["window"]) d.window = dy["window"].as<double>();
+      if (dy["retry_every"]) d.retry_every = dy["retry_every"].as<int>();
+      if (dy["max_tilt_sigma_deg"]) d.max_tilt_sigma_deg = dy["max_tilt_sigma_deg"].as<double>();
+      if (dy["max_velocity_sigma"]) d.max_velocity_sigma = dy["max_velocity_sigma"].as<double>();
+      if (dy["pixel_sigma_scale"]) d.pixel_sigma_scale = dy["pixel_sigma_scale"].as<double>();
     }
   }
 
@@ -389,6 +413,40 @@ inline StaticInitializer::Params toStaticInitializerParams(const InitializationC
   p.position_var = ic.position;
   p.yaw_var = ic.orientation;
   p.gyro_scale_var = ic.gyro_scale;
+  return p;
+}
+
+inline DynamicStart::Params toDynamicStartParams(const InitializationConfig& in,
+                                                 const ImuConfig& imu,
+                                                 const InitialCovarianceConfig& ic) {
+  DynamicStart::Params p;
+  p.window = in.dynamic.window;
+  p.retry_every = in.dynamic.retry_every;
+  p.noise = {.sigma_gyro = imu.noise_gyro,
+             .sigma_accel = imu.noise_accel,
+             .sigma_gyro_bias = imu.gyro_walk,
+             .sigma_accel_bias = imu.accel_walk,
+             .sigma_gyro_scale = imu.gyro_scale_walk,
+             .gravity = imu.gravity};
+  p.solver.gravity = imu.gravity;
+  p.solver.gyro_bias_sigma = std::sqrt(ic.gyro_bias);
+  p.solver.accel_bias_sigma = std::sqrt(ic.accel_bias);
+  p.solver.max_tilt_sigma = in.dynamic.max_tilt_sigma_deg * std::numbers::pi / 180.0;
+  p.solver.max_velocity_sigma = in.dynamic.max_velocity_sigma;
+  p.pixel_sigma_scale = in.dynamic.pixel_sigma_scale;
+  p.solver.position_var = ic.position;
+  p.solver.yaw_var = ic.orientation;
+  p.solver.gyro_scale_var = ic.gyro_scale;
+  // The window is frames at the camera rate: the solver's own minimum is for sparse keyframes
+  p.solver.min_keyframes = 10;
+  p.joint.gravity = imu.gravity;
+  p.joint.gyro_bias_sigma = p.solver.gyro_bias_sigma;
+  p.joint.accel_bias_sigma = p.solver.accel_bias_sigma;
+  p.joint.max_tilt_sigma = p.solver.max_tilt_sigma;
+  p.joint.max_velocity_sigma = p.solver.max_velocity_sigma;
+  p.joint.position_var = ic.position;
+  p.joint.yaw_var = ic.orientation;
+  p.joint.gyro_scale_var = ic.gyro_scale;
   return p;
 }
 

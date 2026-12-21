@@ -7,6 +7,7 @@
 
 #include <spdlog/sinks/ostream_sink.h>
 
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -59,7 +60,7 @@ TEST(ConfigTest, InitializationMode) {
   using Mode = ekf_vio::InitializationConfig::Mode;
   const std::string euroc = std::string(kConfigDir) + "/euroc.yaml";
   EXPECT_EQ(ekf_vio::loadConfig(euroc).initialization.mode, Mode::kGroundTruth);
-  // No block at all: ground truth
+  // The shipped TUM-VI config has the block and keeps the ground-truth start
   EXPECT_EQ(ekf_vio::loadConfig(std::string(kConfigDir) + "/tumvi_room.yaml").initialization.mode,
             Mode::kGroundTruth);
 
@@ -81,6 +82,20 @@ TEST(ConfigTest, InitializationMode) {
   EXPECT_DOUBLE_EQ(p.yaw_var, cfg.initial_covariance.orientation);
 
   root["initialization"]["mode"] = "dynamic";
+  root["initialization"]["dynamic"]["window"] = 3.0;
+  root["initialization"]["dynamic"]["pixel_sigma_scale"] = 4.0;
+  std::ofstream(path) << root;
+  const ekf_vio::Config dyn = ekf_vio::loadConfig(path.string());
+  EXPECT_EQ(dyn.initialization.mode, Mode::kDynamic);
+  const auto d = ekf_vio::toDynamicStartParams(dyn.initialization, dyn.imu, dyn.initial_covariance);
+  EXPECT_DOUBLE_EQ(d.window, 3.0);
+  EXPECT_DOUBLE_EQ(d.pixel_sigma_scale, 4.0);
+  EXPECT_EQ(d.retry_every, 4);
+  EXPECT_DOUBLE_EQ(d.noise.gravity, dyn.imu.gravity);
+  EXPECT_DOUBLE_EQ(d.joint.accel_bias_sigma, std::sqrt(dyn.initial_covariance.accel_bias));
+  EXPECT_NEAR(d.joint.max_tilt_sigma, 1.5 * M_PI / 180.0, 1e-12);
+
+  root["initialization"]["mode"] = "moving";
   std::ofstream(path) << root;
   EXPECT_THROW(ekf_vio::loadConfig(path.string()), std::runtime_error);
   std::filesystem::remove(path);

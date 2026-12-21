@@ -53,6 +53,44 @@ using namespace ekf_vio;
 
 namespace {
 
+const char* dynamicStatusName(ekf_vio::DynamicInitializer::Status s) {
+  using Status = ekf_vio::DynamicInitializer::Status;
+  switch (s) {
+    case Status::kAccepted:
+      return "accepted";
+    case Status::kFewKeyframes:
+      return "too few frames";
+    case Status::kGravityNorm:
+      return "gravity magnitude off";
+    case Status::kWeakExcitation:
+      return "too little motion";
+    case Status::kNotConverged:
+      return "not converged";
+    case Status::kPoorFit:
+      return "poses and IMU do not agree";
+    case Status::kBadInput:
+      return "bad input";
+  }
+  return "?";
+}
+
+const char* jointStatusName(ekf_vio::VisualInertialWindow::Status s) {
+  using Status = ekf_vio::VisualInertialWindow::Status;
+  switch (s) {
+    case Status::kAccepted:
+      return "accepted";
+    case Status::kBadInput:
+      return "bad input";
+    case Status::kNotConverged:
+      return "not converged";
+    case Status::kWeakExcitation:
+      return "too little motion";
+    case Status::kPoorFit:
+      return "vision and IMU disagree";
+  }
+  return "?";
+}
+
 const char* initStatusName(ekf_vio::StaticInitializer::Status s) {
   using Status = ekf_vio::StaticInitializer::Status;
   switch (s) {
@@ -154,6 +192,9 @@ int main(int argc, char** argv) {
   std::string rerun_file = "ekf_vio.rrd";
   std::string rerun_layout = "config/ekf_vio.rbl";
   std::string log_dir;
+  // Evaluation of the dynamic start: never start the filter, attempt a start every
+  // `retry_every` frames over the whole sequence and write every attempt to this CSV
+  std::string init_eval_path;
 
   for (int i = 3; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -174,6 +215,8 @@ int main(int argc, char** argv) {
       debug_mode = true;
     } else if (arg == "--log-dir" && i + 1 < argc) {
       log_dir = argv[++i];
+    } else if (arg == "--init-eval" && i + 1 < argc) {
+      init_eval_path = argv[++i];
     }
   }
 
@@ -272,6 +315,29 @@ int main(int argc, char** argv) {
         toStaticInitializerParams(cfg.initialization, cfg.imu, cfg.initial_covariance));
     log->info("Initialisation: from a {:.1f} s window at rest", cfg.initialization.window);
   }
+  std::optional<DynamicStart> dynamic_init;
+  std::ofstream init_eval;
+  if (cfg.initialization.mode == InitializationConfig::Mode::kDynamic || !init_eval_path.empty()) {
+    dynamic_init.emplace(toDynamicStartParams(cfg.initialization, cfg.imu, cfg.initial_covariance),
+                         estimator.priorRig(), ImuState{});
+    log->info("Initialisation: from a {:.1f} s window in motion",
+              cfg.initialization.dynamic.window);
+    if (!init_eval_path.empty()) {
+      init_eval.open(init_eval_path);
+      init_eval << "stamp,frames,vision_ok,imu_ok,status,landmarks,rms_px,variance_factor,"
+                   "chi2_per_dof,gravity_norm,tilt_sigma,velocity_sigma,qw,qx,qy,qz,vx,vy,vz,"
+                   "bgx,bgy,bgz,bax,bay,baz,solve_ms,fit_per_dof,decrement,vision_decrement";
+      // Upper triangle of the (δv, δθ) block of P0, for a full consistency test
+      for (int i = 3; i < 9; ++i) {
+        for (int j = i; j < 9; ++j)
+          init_eval << fmt::format(",P{}{}", i, j);
+      }
+      init_eval << "\n";
+      log->info("Start evaluation: every attempt is written to {}, the filter does not run",
+                init_eval_path);
+    }
+  }
+  int dynamic_attempts = 0;
   auto last_init_status = StaticInitializer::Status::kAccepted;
   ImuData last_imu{};
 
@@ -540,19 +606,85 @@ int main(int argc, char** argv) {
                                          },
                                      .update = on_frame});
 
+  // ── Initialisation from a window in motion ───────────────────────────────
+  // The tracker runs from the first frame; every few frames the last 2 s are solved for the
+  // velocity, the gravity direction and the biases, until a window is accepted.  The filter
+  // then starts at the stamp of the window's last frame.
+  ImuData prev_imu{};
+  const auto on_dynamic_imu = [&](const ImuData& imu) {
+    const ImuData before = prev_imu;
+    prev_imu = imu;
+    const auto ts = Clock::now();
+    const auto attempt = dynamic_init->addImu(imu);
+    if (!attempt) return;
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - ts).count();
+    ++dynamic_attempts;
+    const auto& r = attempt->joint;
+    const char* why = jointStatusName(r.status);
+    if (!attempt->vision_ok) {
+      why = "no visual poses";
+    } else if (!attempt->imu_ok) {
+      why = "IMU readings do not cover the window";
+    } else if (!attempt->start_ok) {
+      why = dynamicStatusName(attempt->init.status);
+    }
+    if (init_eval.is_open()) {
+      const Eigen::Quaterniond q = r.x0.T_wb.unit_quaternion();
+      init_eval << fmt::format(
+          "{:.6f},{},{},{},{},{},{:.4f},{:.4f},{:.4f},{:.5f},{:.6f},{:.6f},{:.8f},{:.8f},"
+          "{:.8f},{:.8f},{:.6f},{:.6f},{:.6f},{:.7f},{:.7f},{:.7f},{:.6f},{:.6f},{:.6f},"
+          "{:.2f},{:.5f},{:.3e},{:.3e}",
+          attempt->stamp, attempt->frames, static_cast<int>(attempt->vision_ok),
+          static_cast<int>(attempt->imu_ok && attempt->start_ok),
+          attempt->start_ok ? static_cast<int>(r.status)
+                            : 10 + static_cast<int>(attempt->init.status),
+          attempt->vision.landmarks, r.pixel_rms, attempt->vision.variance_factor,
+          r.imu_chi2_per_dof, attempt->init.gravity_norm, r.tilt_sigma, r.velocity_sigma, q.w(),
+          q.x(), q.y(), q.z(), r.x0.v.x(), r.x0.v.y(), r.x0.v.z(), r.x0.b_g.x(), r.x0.b_g.y(),
+          r.x0.b_g.z(), r.x0.b_a.x(), r.x0.b_a.y(), r.x0.b_a.z(), ms, r.fit_per_dof, r.decrement,
+          attempt->vision.decrement);
+      for (int i = 3; i < 9; ++i) {
+        for (int j = i; j < 9; ++j)
+          init_eval << fmt::format(",{:.6e}", r.P0(i, j));
+      }
+      init_eval << "\n";
+      return;
+    }
+    log->info(
+        "Dynamic initialisation t={:.3f}: {} ({} landmarks, {:.2f} px, fit per dof {:.2f}, "
+        "|g| {:.3f}, tilt sigma {:.2f} deg, velocity sigma {:.3f} m/s, {:.0f} ms)",
+        attempt->stamp, why, attempt->vision.landmarks, r.pixel_rms, r.fit_per_dof,
+        attempt->init.gravity_norm, r.tilt_sigma * 180.0 / M_PI, r.velocity_sigma, ms);
+    if (!attempt->accepted()) return;
+    estimator.initialize(r.x0, r.P0);
+    initialized = true;
+    log->info(
+        "Dynamic initialisation at t={:.6f}s after {} attempts: v [{:.3f}, {:.3f}, {:.3f}] "
+        "m/s, b_g [{:.5f}, {:.5f}, {:.5f}] rad/s, b_a [{:.3f}, {:.3f}, {:.3f}] m/s2",
+        attempt->stamp, dynamic_attempts, r.x0.v.x(), r.x0.v.y(), r.x0.v.z(), r.x0.b_g.x(),
+        r.x0.b_g.y(), r.x0.b_g.z(), r.x0.b_a.x(), r.x0.b_a.y(), r.x0.b_a.z());
+    // The state is at the frame's stamp; the reading there lies between the last two samples
+    const ImuData at_stamp = before.timestamp > 0.0 && before.timestamp <= attempt->stamp
+                                 ? ImuPreintegrator::interpolate(before, imu, attempt->stamp)
+                                 : imu;
+    sequencer.start(attempt->stamp, at_stamp);
+    prior_source.onFilterTime(attempt->stamp);
+  };
+
   reader.replay(
       [&](const ImuData& imu) {
         last_imu = imu;
         prior_source.addImu(imu);
         if (!initialized && static_init) static_init->addImu(imu);
         sequencer.pushImu(imu);
+        if (!initialized && dynamic_init) on_dynamic_imu(imu);
       },
 
       [&](const StereoImages& stereo) {
         if (stereo.left.empty() || stereo.right.empty()) return;
 
         // ── Initialisation from ground truth ─────────────────────────────
-        if (!initialized && !static_init) {
+        if (!initialized && !static_init && !dynamic_init) {
           GroundTruth gt;
           // EuRoC GT often starts 1–2 s after the cameras.  Adopting the first
           // GT pose at an earlier stereo timestamp silently initialises at the
@@ -625,6 +757,14 @@ int main(int argc, char** argv) {
           stereo_features += static_cast<long>(f.stereo);
         const auto t2 = Clock::now();
 
+        // ── Initialisation from a window in motion ───────────────────────
+        // The frames are collected here; the window is solved in the IMU callback, once the
+        // readings have reached the newest frame.
+        if (!initialized && dynamic_init) {
+          dynamic_init->addFrame(stereo.timestamp, frame.features);
+          return;
+        }
+
         // ── Initialisation from a window at rest ─────────────────────────
         // The tracker runs from the first frame and keeps its tracks; the filter starts at the
         // last frame of the first window in which neither the image nor the IMU means move.
@@ -687,6 +827,15 @@ int main(int argc, char** argv) {
 
   const ImuState& s = estimator.state();
   const auto& p_final = s.T_wb.translation();
+  if (init_eval.is_open()) {
+    log->info("Start evaluation: {} attempts written", dynamic_attempts);
+    return 0;
+  }
+  if (!initialized && dynamic_init) {
+    log->error("Never initialised: no window in motion was accepted in {} attempts",
+               dynamic_attempts);
+    return 1;
+  }
   if (!initialized && static_init) {
     log->error("Never initialised: no window at rest (last reason: {})",
                initStatusName(static_init->status()));

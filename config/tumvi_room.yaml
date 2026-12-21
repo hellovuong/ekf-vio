@@ -140,3 +140,17 @@ calibration:
   time_offset:       estimate
   intrinsics:        fixed
   distortion:        fixed
+
+# ── First state of the filter ─────────────────────────────────
+# ground_truth: from the sequence's ground truth (default).
+# dynamic:      from the first 2 s in motion, without ground truth (ekf_vio_math.md 11.3).
+#               The bias priors are those of initial_covariance.
+initialization:
+  mode: ground_truth
+  dynamic:
+    window:             2.0   # s of frames and IMU readings
+    retry_every:        4     # frames between attempts until a window is accepted
+    max_tilt_sigma_deg: 1.5   # refuse above this predicted tilt σ
+    max_velocity_sigma: 0.1   # m/s, refuse above this predicted velocity σ
+    pixel_sigma_scale:  10.0  # vision noise of the joint adjustment over the noise measured in
+                              # the window; calibrated on room 1 (docs/ekf_vio_math.md §11.3)
