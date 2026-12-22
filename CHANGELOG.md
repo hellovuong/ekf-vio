@@ -13,9 +13,11 @@
   IMU samples; `scripts/tumvi_temperature.py` reads it from the raw TUM-VI bags by HTTP range requests.
 - **Motion prior**: `ImuMeanPredictor` uses `k_a` too, with the filter's temperature reference
   (`SchmidtMsckf::temperatureReference`), so the predicted flow and the filter share one IMU model.
-- **Off in `config/tumvi_room.yaml`**: estimated online, `k_a` x comes out 0.005–0.025 in the rooms
-  (consistent with the study), but ATE and NEES do not change (rooms within ±10 %, mixed;
-  magistrale 2 3.27 vs 3.28 m), because the bias random walk already follows the drift.
+- **On in `config/tumvi_room.yaml`** (0.03). It does not change the accuracy: rooms 1–3, six starts,
+  ATE off → on 0.043 → 0.046, 0.042 → 0.041, 0.055 → 0.058 m, because the bias random walk already
+  follows the drift. EuRoC has no temperatures and is unaffected.
+- **`scripts/download_testdata.sh`** also fetches the temperature of a TUM-VI sequence, so CI runs
+  with the term active. An already converted sequence needs `scripts/tumvi_temperature.py` once.
 
 ## Unreleased: the start chooses its method (`initialization.mode: auto`)
 

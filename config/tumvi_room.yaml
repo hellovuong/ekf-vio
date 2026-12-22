@@ -140,11 +140,11 @@ calibration:
   time_offset:       estimate
   intrinsics:        fixed
   distortion:        fixed
-  # Accelerometer bias temperature slope k_a (part of the IMU intrinsics; needs
-  # mav0/imu0/temperature.csv, see scripts/tumvi_temperature.py).  Off: on rooms
-  # 1-6 and magistrale 2 it changed neither ATE nor NEES (docs/ekf_vio_math.md
-  # section 14.1); the bias random walk already follows the drift.  0.03 turns it on.
-  sigma_accel_temp:  0.0
+  # Prior of the accelerometer bias temperature slope k_a [m/s^2/K], part of the
+  # IMU intrinsics; 0 turns the term off.  It needs mav0/imu0/temperature.csv
+  # (scripts/tumvi_temperature.py); without the file it has no effect.
+  # Measured effect: docs/ekf_vio_math.md section 14.1.
+  sigma_accel_temp:  0.03
 
 # ── First state of the filter ─────────────────────────────────
 # ground_truth: from the sequence's ground truth (default).

@@ -1758,7 +1758,18 @@ nothing because the bias random walk already followed the drift: in room 1 the x
 −0.032 m/s² over the run without the term and by −0.006 with it, the rest going into `ΔT k_a`.
 On magistrale 2 the filter finds no slope (−0.001 ± 0.005 against +0.021 offline): its bias moves
 by only −0.019 m/s² over 538 s either way, while the drift it should see is about −0.06; the
-position error there (3.3 m) comes from elsewhere. The term is therefore off in the config.
+position error there (3.3 m) comes from elsewhere.
+
+These runs predate the frontend work of sections 17 to 20. With it, rooms 1–3 from six starts each
+(ATE m, mean ± standard deviation over the starts):
+
+| | room1 | room2 | room3 |
+|---|---|---|---|
+| off | 0.0430 ± 0.0020 | 0.0425 ± 0.0013 | 0.0555 ± 0.0027 |
+| on | 0.0462 ± 0.0025 | 0.0413 ± 0.0019 | 0.0577 ± 0.0020 |
+
+RPE changes by less than 1 %. The term is on in the config: it models a measured effect at no
+measurable cost, but no accuracy gain is established.
 
 ---
 

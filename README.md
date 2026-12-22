@@ -566,7 +566,10 @@ EuRoC ground truth. It checks the camera block of `config/tumvi_room.yaml` again
 `dso/camchain.yaml` and refuses to run if they disagree. The converted ground truth is sampled at the
 20 Hz image times, hence `--max-dt 0.06`.
 
-`bash scripts/download_testdata.sh tumvi_room1` downloads a room (1.7 GB) and converts it.
+`bash scripts/download_testdata.sh tumvi_room1` downloads a room (1.7 GB), converts it and adds the IMU
+temperature. For a sequence converted by hand, add it with
+`python3 scripts/tumvi_temperature.py --seq room1 --dst ~/.cache/ekf-vio-data/tumvi_room1`; without it
+the accelerometer temperature term has no effect.
 
 **Outputs.** When any calibration or IMU-intrinsics state is not `fixed`, the runner writes the final
 estimates to `calibration.yaml`. `--log-dir <dir>` writes `state.csv` (filter state and IMU
