@@ -3,8 +3,8 @@
 ## Unreleased: refitted right camera for TUM-VI (`config/tumvi_refit.yaml`)
 
 - **`config/tumvi_refit.yaml`**: `config/tumvi_room.yaml` with a refitted right camera and left-right
-  rotation. ATE 0.81 (0.65–0.99) times that of the dataset calibration over 20 sequences, better on 16;
-  corridor 1 and slides 1 get worse. `config/tumvi_room.yaml` and the published comparison are unchanged.
+  rotation. ATE 0.81 (0.63–1.00) times that of the dataset calibration over 20 sequences, better on 15;
+  corridors 1, 4 and 5, slides 1 and magistrale 3 get worse. `config/tumvi_room.yaml` and the published comparison are unchanged.
 
 ## Unreleased: the start chooses its method (`initialization.mode: auto`)
 

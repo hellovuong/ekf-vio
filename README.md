@@ -190,20 +190,23 @@ Sources: [1] [OpenVIO, Table IV](https://arxiv.org/abs/2610.41671) ·
 
 With the dataset's calibration the left-right disparity is off by an amount that depends on the image
 column, up to 0.13 px. `config/tumvi_refit.yaml` is `config/tumvi_room.yaml` with a refitted right camera
-(vertical centre −0.28 px, focal length −0.02 % / −0.07 %, distortion) and left-right rotation. ATE ratio, refitted over
-dataset calibration, geometric mean with 95 % bootstrap interval, `initialization.mode: auto`, one run each:
+(vertical centre −0.27 px, focal length −0.03 % / −0.08 %, distortion) and left-right rotation. ATE ratio, refitted over
+dataset calibration, geometric mean with 95 % bootstrap interval, `initialization.mode: auto`, one run each,
+accelerometer temperature term on in both:
 
 | | Sequences | Ratio | Better on |
 |---|---|---|---|
-| Rooms | 6 | 0.79 (0.73–0.85) | 6 |
-| Corridors | 5 | 0.97 (0.68–1.54) | 3 |
-| Slides | 3 | 0.70 (0.23–1.77) | 2 |
-| Magistrales | 6 | 0.75 (0.52–0.99) | 5 |
-| All | 20 | 0.81 (0.65–0.99) | 16 |
+| Rooms | 6 | 0.77 (0.70–0.85) | 6 |
+| Corridors | 5 | 1.05 (0.72–1.51) | 2 |
+| Slides | 3 | 0.81 (0.31–1.72) | 2 |
+| Magistrales | 6 | 0.68 (0.36–1.06) | 5 |
+| All | 20 | 0.81 (0.63–1.00) | 15 |
 
 - The fit uses slides 1–3 and magistrales 1, 4 and 6. Each of these was tested with a fit that leaves it
-  out; the shipped file uses all six. The other 14 sequences alone give 0.80 (0.65–0.99).
-- Corridor 1 (0.133 to 0.305 m) and slides 1 (0.305 to 0.540 m) get clearly worse.
+  out; the shipped file uses all six. The other 14 sequences alone give 0.82 (0.59–1.06), so
+  outside the fit the gain is established for the rooms only.
+- Corridors 1 (0.152 to 0.280 m), 4 (0.075 to 0.083 m) and 5 (0.192 to 0.277 m), slides 1 (0.327 to 0.564 m) and
+  magistrale 3 (0.601 to 0.843 m) get worse.
 - The dataset's calibration-board recordings mostly show the same direction but a smaller shift, so the exact values
   are not confirmed independently.
 - The fit uses TUM-VI's own images and ground truth. The comparison with published systems above therefore keeps
