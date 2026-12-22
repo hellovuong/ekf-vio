@@ -226,13 +226,17 @@ TEST(ImuPropagatorTest, IntrinsicsTransitionMatchesFiniteDifference) {
   const int steps = 200;
   std::vector<ImuData> stream;
   stream.reserve(steps + 1);
-  for (int k = 0; k <= steps; ++k)
+  for (int k = 0; k <= steps; ++k) {
     stream.push_back(sim.imu(k * dt));
+    // A cooling IMU, so the temperature columns are not zero: ΔT reaches −3 K in 1 s
+    stream.back().temperature = 35.0 - (3.0 * k * dt) + (0.5 * std::sin(7.0 * k * dt));
+  }
 
   ImuState x0 = sim.truth(0.0);
   x0.s_g = Eigen::Vector3d(0.02, -0.03, 0.01);
   x0.m_g << 0.01, -0.02, 0.015, 0.005, -0.01, 0.02;
   x0.d_a << 0.02, -0.01, -0.03, 0.015, 0.01, 0.025;
+  x0.k_a << 0.02, -0.01, 0.015;
 
   using Gamma = ekf_vio::ImuGamma;
   auto run = [&](const ImuState& start, ImuMat* Phi_total, Gamma* Gamma_total) {
@@ -275,9 +279,12 @@ TEST(ImuPropagatorTest, IntrinsicsTransitionMatchesFiniteDifference) {
     if (j < 6) {
       xp.m_g(j) += eps;
       xm.m_g(j) -= eps;
-    } else {
+    } else if (j < 12) {
       xp.d_a(j - 6) += eps;
       xm.d_a(j - 6) -= eps;
+    } else {
+      xp.k_a(j - 12) += eps;
+      xm.k_a(j - 12) -= eps;
     }
     G_fd.col(j) =
         (boxminus(run(xp, nullptr, nullptr), x_nom) - boxminus(run(xm, nullptr, nullptr), x_nom)) /
@@ -484,9 +491,11 @@ TEST(ImuPropagatorTest, FixedBiasAndScalePointKeepsTheirUnobservableDirection) {
 
 // The same for the intrinsics: at constant readings, a gyro misalignment error with the bias
 // error (I + D_g) δb_g = O(ω_meas − b_g) δm_g, and an accelerometer error with
-// (I + D_a) δb_a = L(a_meas − b_a) δd_a, leave the corrected readings unchanged.  With the bias
-// and intrinsics columns of Φ and Γ at one point, [[Φ, Γ], [0, I]] keeps these 12 directions
-// over an update that moves biases and intrinsics; at the current estimates it does not.
+// (I + D_a) δb_a = L(a_meas − b_a − ΔT k_a) δd_a, and at a constant temperature change ΔT a
+// temperature slope error with δb_a = −ΔT δk_a, leave the corrected readings unchanged.  With
+// the bias and intrinsics columns of Φ and Γ at one point, [[Φ, Γ], [0, I]] keeps these 15
+// directions over an update that moves biases and intrinsics; at the current estimates it
+// does not.
 TEST(ImuPropagatorTest, FixedPointKeepsTheIntrinsicsUnobservableDirections) {
   ImuData imu;
   imu.gyro = Eigen::Vector3d(0.3, -0.5, 0.9);
@@ -497,14 +506,19 @@ TEST(ImuPropagatorTest, FixedPointKeepsTheIntrinsicsUnobservableDirections) {
   lin.m_g << 0.001, -0.002, 0.0015, 0.0005, -0.001, 0.002;
   lin.b_a = Eigen::Vector3d(0.05, -0.03, 0.02);
   lin.d_a << 0.003, -0.001, 0.002, 0.0005, 0.001, -0.002;
+  lin.k_a << 0.02, -0.01, 0.015;
+  constexpr double kDeltaT = -2.5;  // the first reading sets the reference, 2.5 K warmer
+  imu.temperature = 31.0;
   constexpr int kAug = ERR_DIM + ekf_vio::IMU_INTRINSICS_DIM;
   Eigen::Matrix<double, kAug, ekf_vio::IMU_INTRINSICS_DIM> N =
-      Eigen::Matrix<double, kAug, 12>::Zero();
+      Eigen::Matrix<double, kAug, ekf_vio::IMU_INTRINSICS_DIM>::Zero();
   const Eigen::Matrix3d Tg =
       Eigen::Matrix3d::Identity() + ImuPropagator::gyroMatrix(lin.s_g, lin.m_g);
   const Eigen::Matrix3d Ta = Eigen::Matrix3d::Identity() + ImuPropagator::accelMatrix(lin.d_a);
   N.block<3, 6>(9, 0) = Tg.inverse() * ImuPropagator::offDiagJacobian(imu.gyro - lin.b_g);
-  N.block<3, 6>(12, 6) = Ta.inverse() * ImuPropagator::lowerJacobian(imu.accel - lin.b_a);
+  N.block<3, 6>(12, 6) =
+      Ta.inverse() * ImuPropagator::lowerJacobian(imu.accel - lin.b_a - (kDeltaT * lin.k_a));
+  N.block<3, 3>(12, 12) = -kDeltaT * Eigen::Matrix3d::Identity();
   N.bottomRows<ekf_vio::IMU_INTRINSICS_DIM>().setIdentity();
 
   const auto drift = [&](bool fixed_point) {
@@ -515,6 +529,14 @@ TEST(ImuPropagatorTest, FixedPointKeepsTheIntrinsicsUnobservableDirections) {
     x.m_g = lin.m_g;
     x.b_a = lin.b_a;
     x.d_a = lin.d_a;
+    x.k_a = lin.k_a;
+    // Set the temperature reference, then forget the reading: every step sees ΔT = kDeltaT
+    ImuData first = imu;
+    first.timestamp = 0.0;
+    first.temperature = imu.temperature - kDeltaT;
+    ImuState scratch = x;
+    prop.propagate(scratch, first, 0.005);
+    prop.reset();
     constexpr double dt = 0.005;
     Eigen::Matrix<double, kAug, kAug> A = Eigen::Matrix<double, kAug, kAug>::Identity();
     for (int k = 1; k <= 200; ++k) {
@@ -523,6 +545,7 @@ TEST(ImuPropagatorTest, FixedPointKeepsTheIntrinsicsUnobservableDirections) {
         x.m_g += Eigen::Matrix<double, 6, 1>::Constant(0.002);
         x.b_a += Eigen::Vector3d(-0.02, 0.01, 0.03);
         x.d_a += Eigen::Matrix<double, 6, 1>::Constant(-0.003);
+        x.k_a += Eigen::Vector3d(0.01, 0.005, -0.008);
       }
       imu.timestamp = k * dt;
       const ImuPropagator::Transition tr =
@@ -539,7 +562,7 @@ TEST(ImuPropagatorTest, FixedPointKeepsTheIntrinsicsUnobservableDirections) {
 }
 
 // propagateMean is the nominal-state part of propagate: same state after many uneven steps,
-// with biases and IMU intrinsics set.
+// with biases, IMU intrinsics and the temperature slope set.
 TEST(ImuPropagatorMean, MatchesTheFullPropagation) {
   std::mt19937 rng(5);
   std::normal_distribution<double> n(0.0, 1.0);
@@ -551,6 +574,7 @@ TEST(ImuPropagatorMean, MatchesTheFullPropagation) {
   x.s_g = vec(0.002);
   x.m_g = Eigen::Matrix<double, 6, 1>::Constant(-0.001);
   x.d_a = Eigen::Matrix<double, 6, 1>::Constant(0.001);
+  x.k_a = Eigen::Vector3d(0.02, -0.01, 0.015);
   ekf_vio::ImuState y = x;
   ekf_vio::ImuPropagator full(ekf_vio::ImuPropagator::NoiseParams{});
   ekf_vio::ImuPropagator mean(ekf_vio::ImuPropagator::NoiseParams{});
@@ -558,8 +582,10 @@ TEST(ImuPropagatorMean, MatchesTheFullPropagation) {
   for (int k = 0; k < 40; ++k) {
     const double dt = 0.004 + (0.002 * (k % 3));
     t += dt;
-    const ekf_vio::ImuData m{
-        .timestamp = t, .gyro = vec(1.0), .accel = Eigen::Vector3d(0.0, 0.0, 9.81) + vec(2.0)};
+    const ekf_vio::ImuData m{.timestamp = t,
+                             .gyro = vec(1.0),
+                             .accel = Eigen::Vector3d(0.0, 0.0, 9.81) + vec(2.0),
+                             .temperature = 35.0 - (0.1 * k)};
     full.propagate(x, m, dt);
     mean.propagateMean(y, m, dt);
   }

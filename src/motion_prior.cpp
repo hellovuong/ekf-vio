@@ -22,7 +22,8 @@ ImuData lerp(const ImuData& a, const ImuData& b, double t) {
   const double s = (t - a.timestamp) / (b.timestamp - a.timestamp);
   return {.timestamp = t,
           .gyro = a.gyro + (s * (b.gyro - a.gyro)),
-          .accel = a.accel + (s * (b.accel - a.accel))};
+          .accel = a.accel + (s * (b.accel - a.accel)),
+          .temperature = a.temperature + (s * (b.temperature - a.temperature))};
 }
 }  // namespace
 
@@ -39,6 +40,7 @@ bool ImuMeanPredictor::predict(ImuState& x, double t0, double t1) const {
   ImuPropagator::NoiseParams np;
   np.gravity = gravity_;
   ImuPropagator prop(np);
+  prop.setTemperatureReference(temp_ref_);
   prop.setPreviousReading(last);
   ImuState y = x;
   for (; it != buf_.end() && last.timestamp < t1; ++it) {

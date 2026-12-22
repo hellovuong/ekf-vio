@@ -274,16 +274,56 @@ TEST(CalibrationTest, RecoversInjectedImuIntrinsics) {
   EXPECT_EQ(a.filter.calibrationDim(), 0);
   const Eigen::VectorXd sd0 = a.filter.imuIntrinsicsCovariance().diagonal().cwiseSqrt();
   a.run(cfg.duration);
-  Eigen::VectorXd truth(ekf_vio::IMU_INTRINSICS_DIM);
+  constexpr int kMatrixDim = 12;  // m_g, d_a; the temperature slope k_a follows
+  Eigen::VectorXd truth(kMatrixDim);
   truth << cfg.gyro_misalign, cfg.accel_matrix;
-  Eigen::VectorXd est(ekf_vio::IMU_INTRINSICS_DIM);
+  Eigen::VectorXd est(kMatrixDim);
   est << a.filter.state().m_g, a.filter.state().d_a;
   const Eigen::VectorXd sd = a.filter.imuIntrinsicsCovariance().diagonal().cwiseSqrt();
-  for (int i = 0; i < ekf_vio::IMU_INTRINSICS_DIM; ++i) {
+  // Without a temperature the slope has zero Jacobian columns: no information, no change
+  for (int i = kMatrixDim; i < ekf_vio::IMU_INTRINSICS_DIM; ++i) {
+    EXPECT_EQ(sd(i), sd0(i)) << i;
+    EXPECT_EQ(a.filter.state().k_a(i - kMatrixDim), 0.0) << i;
+  }
+  for (int i = 0; i < kMatrixDim; ++i) {
     RecordProperty("err" + std::to_string(i), std::to_string(est(i) - truth(i)));
     RecordProperty("sigma" + std::to_string(i), std::to_string(sd(i)));
     EXPECT_LT(std::abs(est(i) - truth(i)), 3.0 * sd(i)) << i << " est " << est(i);
     EXPECT_LT(sd(i), sd0(i) / 2.0) << i;
+  }
+}
+
+// Stage 6: an accelerometer whose bias follows its temperature.  The IMU cools by 4 K over the
+// run (TUM-VI magistrale 4 cools 4.4 K), with slopes of 0.02, −0.03 and 0.05 m/s²/K (TUM-VI
+// measured +0.020 in x; 0.05 is 1.7σ of the prior).  The filter starts from k_a = 0 and must
+// recover it within 3σ, with σ below half the prior.  The bias random walk runs as usual, so
+// the slope competes with it.
+TEST(CalibrationTest, RecoversAccelTemperatureSlope) {
+  sim::SimConfig cfg;
+  cfg.motion = sim::Motion::kRich;
+  cfg.duration = 60.0;
+  cfg.temperature_start = 34.0;
+  cfg.temperature_rate = -4.0 / 60.0;
+  cfg.accel_temp_slope << 0.02, -0.03, 0.05;
+  SchmidtMsckf::Params p;
+  p.max_landmarks = 0;
+  p.calibration.imu_intrinsics = Mode::kEstimate;
+  CalibRun a(cfg, nominalRig(), nominalRig(), 0.0, p, 21U);
+  {
+    ekf_vio::ImuState x0 = a.simu.truth(0.0);
+    x0.k_a.setZero();
+    a.filter.initialize(x0, ImuMat::Identity() * 1e-8);
+  }
+  const Eigen::VectorXd sd0 = a.filter.imuIntrinsicsCovariance().diagonal().cwiseSqrt();
+  a.run(cfg.duration);
+  const Eigen::Vector3d est = a.filter.state().k_a;
+  const Eigen::VectorXd sd = a.filter.imuIntrinsicsCovariance().diagonal().cwiseSqrt();
+  for (int i = 0; i < 3; ++i) {
+    const double s = sd(12 + i);
+    RecordProperty("err" + std::to_string(i), std::to_string(est(i) - cfg.accel_temp_slope(i)));
+    RecordProperty("sigma" + std::to_string(i), std::to_string(s));
+    EXPECT_LT(std::abs(est(i) - cfg.accel_temp_slope(i)), 3.0 * s) << i << " est " << est(i);
+    EXPECT_LT(s, sd0(12 + i) / 2.0) << i;
   }
 }
 

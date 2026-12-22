@@ -22,6 +22,8 @@ namespace ekf_vio {
 //    <sequence_path>/mav0/cam0/data.csv   + data/*.png
 //    <sequence_path>/mav0/cam1/data.csv   + data/*.png
 //    <sequence_path>/mav0/imu0/data.csv
+//    <sequence_path>/mav0/imu0/temperature.csv  (optional: timestamp [ns], temperature [°C];
+//                                                interpolated onto the IMU samples)
 //    <sequence_path>/mav0/state_groundtruth_estimate0/data.csv  (optional)
 // ============================================================================
 
@@ -87,6 +89,7 @@ class EurocReader {
 
  private:
   bool loadImu();
+  void loadTemperature();
   bool loadCameraTimestamps(const std::string& cam_dir,
                             std::vector<std::pair<double, std::string>>& out);
   bool loadGroundTruth();

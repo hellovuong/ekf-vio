@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased: IMU temperature (sensor model stage 6)
+
+- **Temperature study** (rooms 1–6 and magistrales 1–6, bias against mocap): the accelerometer x
+  bias follows temperature with +0.020 m/s²/K, the same in rooms and magistrales; z about −0.005;
+  y and the gyro show nothing. Slopes vary between runs and a time drift remains.
+- **Accelerometer bias temperature term** `a = (I + D_a)(a_meas − b_a − ΔT k_a)`, with `k_a` three
+  more IMU-intrinsics states (15 in all), prior `calibration.sigma_accel_temp` (0.03 m/s²/K; 0 = off).
+  Jacobians checked against finite differences, first-estimate directions kept, simulator test
+  recovers an injected slope.
+- **Temperature input**: `EurocReader` interpolates an optional `mav0/imu0/temperature.csv` onto the
+  IMU samples; `scripts/tumvi_temperature.py` reads it from the raw TUM-VI bags by HTTP range requests.
+- **Motion prior**: `ImuMeanPredictor` uses `k_a` too, with the filter's temperature reference
+  (`SchmidtMsckf::temperatureReference`), so the predicted flow and the filter share one IMU model.
+- **On in `config/tumvi_room.yaml`** (0.03). No measurable change in accuracy: ATE ratio on / off 1.01
+  (95 % interval 0.91–1.12) over 20 sequences; rooms 1–3, six starts, 0.043 → 0.046, 0.042 → 0.041,
+  0.055 → 0.058 m. The bias random walk already follows the drift. EuRoC has no temperatures and is unaffected.
+- **`scripts/download_testdata.sh`** also fetches the temperature of a TUM-VI sequence, so CI runs
+  with the term active. An already converted sequence needs `scripts/tumvi_temperature.py` once.
+
 ## Unreleased: the start chooses its method (`initialization.mode: auto`)
 
 - **`initialization.mode: auto`**: the start at rest and the start in motion run side by side and

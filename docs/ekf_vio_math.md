@@ -35,8 +35,9 @@ The architecture is a **tightly-coupled Error-State EKF** (ES-EKF):
 | `s_g` | 3 | Gyroscope scale correction, per axis | Body |
 | `m_g` | 6 | Gyroscope misalignment, off-diagonal of `D_g` (section 2) | Body |
 | `d_a` | 6 | Accelerometer scale and misalignment, lower triangle of `D_a` | Body |
+| `k_a` | 3 | Accelerometer bias temperature slope, m/s²/K (section 2) | Body |
 
-The full pose is stored as `Sophus::SE3d T_wb` (world←body). `m_g` and `d_a` are constant
+The full pose is stored as `Sophus::SE3d T_wb` (world←body). `m_g`, `d_a` and `k_a` are constant
 (`calibration.imu_intrinsics`, default `fixed` at zero).
 
 **Calibration states** (section 13). They have no process noise: prediction changes neither their
@@ -73,7 +74,7 @@ where `Exp(·) : ℝ³ → SO(3)` is the matrix exponential on SO(3) (`Sophus::S
 The estimator's covariance stacks, in this order,
 
 ```
-[ δx (18) | δm_g, δd_a (12) | δθ_CI, δp_CI, δθ_S, δp_S, δt_d, δξ₀, δξ₁ (29) | clones (6N) | landmarks (3M) ]
+[ δx (18) | δm_g, δd_a, δk_a (15) | δθ_CI, δp_CI, δθ_S, δp_S, δt_d, δξ₀, δξ₁ (29) | clones (6N) | landmarks (3M) ]
 ```
 
 The intrinsics block is present only when `imu_intrinsics` is not `fixed`, and the calibration
@@ -91,7 +92,7 @@ Raw IMU readings contain sensor noise, slowly-varying biases, and scale and axis
 
 ```
 ω_c = (I + D_g)(ω_meas − b_g),    D_g = diag(s_g) + offdiag(m_g)     (angular velocity)
-a_c = (I + D_a)(a_meas − b_a),    D_a lower triangular (d_a)         (specific force)
+a_c = (I + D_a)(a_meas − b_a − ΔT k_a),    D_a lower triangular (d_a)   (specific force)
 
 D_g = [ s_x  m₁₂  m₁₃ ]        D_a = [ d₁₁   0    0  ]
       [ m₂₁  s_y  m₂₃ ]              [ d₂₁  d₂₂   0  ]
@@ -112,6 +113,14 @@ include the gyro's rotation against the accelerometer.
 
 **IMU intrinsics.** `m_g` and `d_a` are constant, with priors `sigma_gyro_misalign` (3×10⁻³) and
 `sigma_accel_scale` / `sigma_accel_misalign` (5×10⁻³ / 3×10⁻³). Section 14 has their effect on TUM-VI.
+
+**Accelerometer temperature.** `ΔT` is the IMU temperature minus the first reading that has one
+(`mav0/imu0/temperature.csv`, interpolated onto the samples), and `k_a` (3, constant, also in the
+IMU-intrinsics block) the bias slope in m/s²/K. The prior `sigma_accel_temp` is 0.03 m/s²/K, three
+times the typical offset drift of a consumer MEMS accelerometer (BMI160: ±1 mg/K); 0 turns it off.
+Without temperatures `ΔT = 0`, the `k_a` columns are zero and `k_a` keeps its prior exactly.
+At a constant `ΔT`, `δb_a = −ΔT δk_a` leaves `a_c` unchanged, so `k_a` is only observable through
+a temperature change. Section 14.1 has the TUM-VI result.
 
 **Gyro scale.** An unmodelled scale error `s` gives a yaw error of `s` times the net rotation:
 0.14 % is 0.5° per turn. Random-walk noise cannot describe that, since it grows with √t. `s_g`
@@ -413,16 +422,17 @@ filter does not model. Yaw and position remain overconfident, and room2 does not
 
 ### 5.2 IMU intrinsics columns Γ
 
-The intrinsics `k = [m_g, d_a]` are constant, so they enter as an input to the error ODE:
+The intrinsics `k = [m_g, d_a, k_a]` are constant, so they enter as an input to the error ODE:
 
 ```
 δẋ = F δx + B δk + G n,     B = ∂(δẋ)/∂k
 
 B[6:9,  m_g] = O(u_g)          (δθ̇ ← gyro misalignment)
 B[3:6,  d_a] = R_wb · L(u_a)   (δv̇ ← accel scale and misalignment)
+B[3:6,  k_a] = −ΔT R_wb (I + D_a)   (δv̇ ← temperature slope: the b_a column of F times ΔT)
 ```
 
-with `u_g = ω_meas − b_g`, `u_a = a_meas − b_a` and `O(u) = ∂(offdiag(m) u)/∂m`,
+with `u_g = ω_meas − b_g`, `u_a = a_meas − b_a − ΔT k_a` (all at the first estimates) and `O(u) = ∂(offdiag(m) u)/∂m`,
 `L(u) = ∂(lower(d) u)/∂d`:
 
 ```
@@ -435,7 +445,7 @@ The step transition of `[δx; δk]` is `[[Φ, Γ], [0, I]]`, where `Γ` solves `
 `Γ(0) = 0`, and is integrated with Φ in the same RK4 stages. The estimator then applies
 
 ```
-A = [Φ  Γ]                                   (18 × 30)
+A = [Φ  Γ]                                   (18 × 33)
 P_I,X ← A P_[I;K],X                          (X: K, calibration, clones, landmarks)
 P_II  ← A P_[I;K],[I;K] Aᵀ + Q_d
 ```
@@ -1715,6 +1725,52 @@ The entries are not repeatable between sequences: the accelerometer x scale rang
 +4.9 × 10⁻³ over rooms 1–6 with σ of 0.2–0.6 × 10⁻³, and the TUM-VI calibration sequences
 calib-imu 1, 3 and 4 disagree on gyro misalignments by more than 2σ (calib-imu 2 diverges in every
 version of the filter, cause unknown).
+
+### 14.1 Accelerometer temperature (stage 6)
+
+**Offline.** Windows of 2 s (accel) and 4 s (gyro) against the mocap, in the IMU frame, fitted per
+axis with `b₀ + k (T − T̄) + D u` (and the time offset for the gyro), for rooms 1–6 and
+magistrales 1–6; then pooled, with a common `k`, a common time drift `c`, or both (scripts and
+tables: `tumvi_study/temperature/` in the project files).
+
+| accel x | k [10⁻³ m/s²/K] | c [10⁻³ m/s²/min] |
+|---|---|---|
+| rooms | +19.9 ± 2.0 | −14.3 ± 1.3 |
+| magistrales | +20.2 ± 1.1 | −5.0 ± 0.3 |
+| all 12, both terms | +12.1 ± 1.4 | −2.8 ± 0.4 |
+
+The temperature slope is the same in short and long runs, the time rate is not, so temperature
+explains the x drift better than time; but per-run slopes scatter beyond their errors (17–33 in the
+magistrales that cool by a few K) and a time term stays significant. Accel z: −5.4 ± 0.7, from
+the magistrales. Accel y and all gyro axes: nothing (gyro |k| < 1.5σ).
+
+**Online** (`config/tumvi_room.yaml`, one run from the first frame, `sigma_accel_temp` 0 against
+0.03; ATE m / median position NEES after a rigid alignment):
+
+| | room1 | room2 | room3 | room4 | room5 | room6 | magistrale 2 |
+|---|---|---|---|---|---|---|---|
+| off | 0.079 / 19 | 0.054 / 7.7 | 0.093 / 38 | 0.032 / 5.0 | 0.110 / 64 | 0.037 / 6.2 | 3.27 / 77 |
+| on | 0.080 / 20 | 0.054 / 7.8 | 0.094 / 38 | 0.035 / 5.7 | 0.108 / 60 | 0.038 / 5.4 | 3.28 / 73 |
+| k_a x (σ) | 0.013 (0.004) | 0.025 (0.007) | 0.005 (0.008) | −0.013 (0.017) | 0.013 (0.007) | −0.011 (0.017) | −0.001 (0.005) |
+
+In the rooms that cool by 1–2 K the estimated x slope agrees with the offline fit. It changes
+nothing because the bias random walk already followed the drift: in room 1 the x bias moves by
+−0.032 m/s² over the run without the term and by −0.006 with it, the rest going into `ΔT k_a`.
+On magistrale 2 the filter finds no slope (−0.001 ± 0.005 against +0.021 offline): its bias moves
+by only −0.019 m/s² over 538 s either way, while the drift it should see is about −0.06; the
+position error there (3.3 m) comes from elsewhere.
+
+These runs predate the frontend work of sections 17 to 20. With it, rooms 1–3 from six starts each
+(ATE m, mean ± standard deviation over the starts):
+
+| | room1 | room2 | room3 |
+|---|---|---|---|
+| off | 0.0430 ± 0.0020 | 0.0425 ± 0.0013 | 0.0555 ± 0.0027 |
+| on | 0.0462 ± 0.0025 | 0.0413 ± 0.0019 | 0.0577 ± 0.0020 |
+
+RPE changes by less than 1 %. On the 20 indoor sequences (`initialization.mode: auto`, one run each)
+the ATE ratio on / off is 1.01, 95 % bootstrap interval 0.91–1.12, better on 9. The term is on in the
+config because it models a measured effect; neither a gain nor a loss of accuracy is established.
 
 ---
 

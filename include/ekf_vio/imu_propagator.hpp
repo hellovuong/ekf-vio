@@ -29,10 +29,11 @@ namespace ekf_vio {
 //  Error-state order: [δp, δv, δθ, δb_g, δb_a, δs_g], with R_true = R̂ Exp(δθ).
 //
 //  Gyro model:  ω = (I + D_g)(ω_meas − b_g),  D_g = diag(s_g) + offdiag(m_g).
-//  Accel model: a = (I + D_a)(a_meas − b_a),  D_a lower triangular (d_a).
-//  The scale s_g is a random walk, like the biases; m_g and d_a are constant
+//  Accel model: a = (I + D_a)(a_meas − b_a − ΔT k_a),  D_a lower triangular (d_a),
+//  ΔT = temperature − temperature of the first reading that has one (0 without).
+//  The scale s_g is a random walk, like the biases; m_g, d_a and k_a are constant
 //  and their error states sit outside the 18-dim block: the step returns
-//  Γ = ∂x(t+dt)/∂(δm_g, δd_a), integrated with Φ (Γ̇ = F Γ + B, Γ(0) = 0).
+//  Γ = ∂x(t+dt)/∂(δm_g, δd_a, δk_a), integrated with Φ (Γ̇ = F Γ + B, Γ(0) = 0).
 //
 //  Reference: maplab imu_integrator (imu-integrator-inl.h)
 // ===========================================================================
@@ -60,15 +61,16 @@ class ImuPropagator {
     Eigen::Matrix<double, 6, 1> m_g = Eigen::Matrix<double, 6, 1>::Zero();
     Eigen::Vector3d b_a = Eigen::Vector3d::Zero();
     Eigen::Matrix<double, 6, 1> d_a = Eigen::Matrix<double, 6, 1>::Zero();
+    Eigen::Vector3d k_a = Eigen::Vector3d::Zero();
     static LinPoint of(const ImuState& x) {
-      return {.b_g = x.b_g, .s_g = x.s_g, .m_g = x.m_g, .b_a = x.b_a, .d_a = x.d_a};
+      return {.b_g = x.b_g, .s_g = x.s_g, .m_g = x.m_g, .b_a = x.b_a, .d_a = x.d_a, .k_a = x.k_a};
     }
   };
 
   struct Transition {
     ImuMat Phi;                         // error-state transition over the step
     ImuMat Q_d;                         // discrete process noise accumulated over the step
-    ImuGamma Gamma = ImuGamma::Zero();  // columns of the IMU intrinsics (m_g, d_a)
+    ImuGamma Gamma = ImuGamma::Zero();  // columns of the IMU intrinsics (m_g, d_a, k_a)
   };
 
   explicit ImuPropagator(const NoiseParams& noise);
@@ -99,13 +101,21 @@ class ImuPropagator {
   static void applyFirstEstimates(ImuMat& Phi, const ImuState& x0, const ImuState& x1, double dt,
                                   const Eigen::Vector3d& g = Eigen::Vector3d(0.0, 0.0, -GRAVITY));
 
-  // Forget the buffered previous reading (next step uses zero-order hold).
+  // Forget the buffered previous reading (next step uses zero-order hold).  The temperature
+  // reference stays: k_a is defined against it for the whole run.
   void reset() { has_prev_imu_ = false; }
   // Use `m` as the reading at the start of the next step (its timestamp is the start time).
   void setPreviousReading(const ImuData& m) {
     prev_imu_ = m;
     has_prev_imu_ = true;
   }
+
+  // ΔT of a reading against the reference (the first temperature seen); 0 without a temperature
+  [[nodiscard]] double temperatureDelta(const ImuData& imu) const;
+  // The reference itself (NaN before the first temperature).  Another propagator that uses the
+  // same k_a needs the same reference.
+  [[nodiscard]] double temperatureReference() const { return temp_ref_; }
+  void setTemperatureReference(double celsius) { temp_ref_ = celsius; }
 
   // Continuous-time error-state Jacobian F (18×18) at rotation R, for the corrected
   // readings omega_c = (I + D_g)(ω_meas − b_g) and a_c = (I + D_a)(a_meas − b_a).
@@ -116,10 +126,13 @@ class ImuPropagator {
       const Eigen::Vector3d& omega_lin, const Eigen::Vector3d& s_lin,
       const Eigen::Matrix<double, 6, 1>& m_g = Eigen::Matrix<double, 6, 1>::Zero(),
       const Eigen::Matrix<double, 6, 1>& d_a = Eigen::Matrix<double, 6, 1>::Zero());
-  // Input matrix of the intrinsics: rows θ get O(u_g), rows v get R L(u_a), with u_g, u_a the
-  // readings minus the biases of the linearisation point.
-  static ImuGamma computeB(const Eigen::Matrix3d& R, const Eigen::Vector3d& u_g,
-                           const Eigen::Vector3d& u_a);
+  // Input matrix of the intrinsics: rows θ get O(u_g), rows v get R L(u_a) (d_a) and
+  // −R (I + D_a) ΔT (k_a), with u_g, u_a the readings minus the biases (and the temperature
+  // term) of the linearisation point and D_a at it.
+  static ImuGamma computeB(
+      const Eigen::Matrix3d& R, const Eigen::Vector3d& u_g, const Eigen::Vector3d& u_a,
+      const Eigen::Matrix<double, 6, 1>& d_a = Eigen::Matrix<double, 6, 1>::Zero(),
+      double dT = 0.0);
   // D_g and D_a from their parameters
   static Eigen::Matrix3d gyroMatrix(const Eigen::Vector3d& s_g,
                                     const Eigen::Matrix<double, 6, 1>& m_g);
@@ -138,6 +151,7 @@ class ImuPropagator {
   double gravity_ = GRAVITY;
   ImuData prev_imu_{};
   bool has_prev_imu_ = false;
+  double temp_ref_ = std::numeric_limits<double>::quiet_NaN();  // first temperature seen
 };
 
 }  // namespace ekf_vio

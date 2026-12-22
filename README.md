@@ -132,7 +132,9 @@ shares above are the comparable figure.
 
 ATE RMSE in metres on the 20 indoor sequences, without loop closure. Our columns are `main` at `b4e0015`
 with `config/tumvi_room.yaml` and `initialization.mode: auto` (no ground truth at the start), stereo at
-512 px, one deterministic run per sequence. The other columns are copied from the papers.
+512 px, one deterministic run per sequence. The other columns are copied from the papers. That commit had
+no accelerometer temperature term; the current config turns it on, with no measurable change (ATE ratio
+on / off 1.01, 95 % interval 0.91–1.12).
 
 | Sequence | Ours, SE(3) | Ours, yaw-only | OpenVIO [1] | OpenVINS [2] | KSF [2] | SchurVINS [3] | Voxel-SVIO [4] | SP-VINS(O) [4] | Sphere-VIO [5] | ROVIO [6] |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -229,14 +231,14 @@ Optional states, each set in the `calibration:` block of the config as `fixed` (
 
 | Variable | Symbol | Dim | Config key |
 |---|---|---|---|
-| Gyro misalignment, accel scale and misalignment | `m_g`, `d_a` | 6 + 6 | `imu_intrinsics` |
+| Gyro misalignment, accel scale and misalignment, accel bias temperature slope | `m_g`, `d_a`, `k_a` | 6 + 6 + 3 | `imu_intrinsics` |
 | Left camera ← IMU | `θ_CI`, `p_CI` | 3 + 3 | `imu_extrinsics` |
 | Right camera ← left camera | `θ_S`, `p_S` | 3 + 3 | `stereo_extrinsics` |
 | Camera-IMU time offset | `t_d` | 1 | `time_offset` |
 | fx, fy, cx, cy of each camera | `ξ₀`, `ξ₁` | 4 + 4 | `intrinsics` |
 | k1..k4 of each camera (fisheye) | `ξ₀`, `ξ₁` | 4 + 4 | `distortion` |
 
-The covariance holds `[IMU 18 | IMU intrinsics 12 | camera calibration 29 | clones 6N | landmarks 3M]`,
+The covariance holds `[IMU 18 | IMU intrinsics 15 | camera calibration 29 | clones 6N | landmarks 3M]`,
 where the IMU-intrinsics block is left out when it is `fixed`, and the camera-calibration block when all
 five of its blocks are `fixed`. `config/tumvi_room.yaml` estimates the IMU intrinsics, both camera
 extrinsics and the time offset, and keeps the camera intrinsics and distortion at the dataset
@@ -255,8 +257,12 @@ The IMU drives the filter at ~200 Hz.  Corrected inputs:
 
 ```
 ω_c = (I + D_g)(ω_meas − b_g),   D_g = diag(s_g) + offdiag(m_g)   (angular velocity)
-a_c = (I + D_a)(a_meas − b_a),   D_a lower triangular (d_a)       (specific force)
+a_c = (I + D_a)(a_meas − b_a − ΔT k_a),   D_a lower triangular (d_a)   (specific force)
 ```
+
+`ΔT` is the IMU temperature change since the first reading, read from the optional
+`mav0/imu0/temperature.csv` (TUM-VI: `scripts/tumvi_temperature.py` takes it from the raw
+recordings). Without the file, or with `calibration.sigma_accel_temp: 0`, the term is off.
 
 With the IMU intrinsics `fixed` (zero), this is `ω_c = (1 + s_g) ∘ (ω_meas − b_g)` and `a_c = a_meas − b_a`.
 Gravity is `imu.gravity` (default 9.81 m/s², TUM-VI 9.8077).
@@ -562,7 +568,10 @@ EuRoC ground truth. It checks the camera block of `config/tumvi_room.yaml` again
 `dso/camchain.yaml` and refuses to run if they disagree. The converted ground truth is sampled at the
 20 Hz image times, hence `--max-dt 0.06`.
 
-`bash scripts/download_testdata.sh tumvi_room1` downloads a room (1.7 GB) and converts it.
+`bash scripts/download_testdata.sh tumvi_room1` downloads a room (1.7 GB), converts it and adds the IMU
+temperature. For a sequence converted by hand, add it with
+`python3 scripts/tumvi_temperature.py --seq room1 --dst ~/.cache/ekf-vio-data/tumvi_room1`; without it
+the accelerometer temperature term has no effect.
 
 **Outputs.** When any calibration or IMU-intrinsics state is not `fixed`, the runner writes the final
 estimates to `calibration.yaml`. `--log-dir <dir>` writes `state.csv` (filter state and IMU
