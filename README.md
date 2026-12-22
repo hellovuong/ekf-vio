@@ -684,7 +684,7 @@ ctest --preset conan-release --output-on-failure
 | `sigma_accel` | Trust IMU accel | 2e-3 m/s²/√Hz |
 | `sigma_pixel` | Trust visual measurements, per row of `[u_l, v_l, u_r, v_r]` | 1.5 px (TUM-VI 1.0) |
 | `gate_rms_px` | Reject tracks whose residual RMS is above this; independent of `sigma_pixel` | 0 = off (TUM-VI 0.8) |
-| `min_update_tracks` | Skip an update with fewer accepted tracks and landmark observations | 0 = off; 5 showed no gain on TUM-VI |
+| `min_update_tracks` | Skip an update with fewer accepted tracks and landmark observations | 5 (0 = off) |
 | `max_features` | More = more robust, slower | 200–400 |
 | `max_keyframes` | Keyframes in the window, besides the 2 newest frames | 5 |
 | `keyframe_min_overlap` | New keyframe when fewer of the last one's features are tracked | 0.7 |
@@ -695,6 +695,7 @@ ctest --preset conan-release --output-on-failure
 | Initial `P` | Match the accuracy of the initial state (GT init → small) | see `initial_covariance` |
 | `imu.gravity` | Local gravity | 9.81 (TUM-VI 9.8077) |
 | `calibration.*` | `fixed` / `consider` / `estimate` per block, and the prior σ of each | all `fixed` (TUM-VI: extrinsics, time offset and IMU intrinsics estimated); see the [math](docs/ekf_vio_math.md) §11 |
+| `tracker.min_flow_zncc` | Drop an optical-flow track whose patches in the two frames have a lower ZNCC (exposure steps) | 0.5 (0 = off) |
 | `tracker.min_zncc` | Fisheye: lowest ZNCC of an accepted left-right match | 0.8 |
 | `tracker.max_detect_theta` | Fisheye: detect corners within this angle of the axis | 1.45 rad (TUM-VI 1.2) |
 

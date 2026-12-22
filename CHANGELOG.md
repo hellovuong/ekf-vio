@@ -1,14 +1,15 @@
 # Changelog
 
-## Unreleased: minimum support of an update
+## Unreleased: minimum support of an update, patch check of the optical flow
 
-- **`estimator.min_update_tracks`** (0 = off, the default): skip an update with fewer accepted
-  residuals (tracks plus landmark observations). `UpdateStats::update_skipped` reports it. With the
-  default, all outputs on TUM-VI rooms 1 and 2 are identical to before.
-- **No gain shown for a minimum of 5** with the shipped TUM-VI config: ATE ratio 5 / off 1.12 (95 %
-  interval 0.98–1.27) on room 1, 0.99 (0.93–1.05) on room 2 (six runs each with random 5 % dropouts of new
-  corners) and 1.07 (0.66–1.76) on corridor 1 (four runs). Before the accelerometer temperature term, with a
-  refitted right camera, it was 0.92 (0.84–1.01) and 0.89 (0.79–0.99) on rooms 1 and 2. So it stays off.
+- **`estimator.min_update_tracks`** (5; 0 = off): skip an update with fewer accepted residuals
+  (tracks plus landmark observations). `UpdateStats::update_skipped` reports it.
+- **`tracker.min_flow_zncc`** (0.5; 0 = off): drop an optical-flow track whose patches in the two
+  frames match worse. An exposure step does not change the score. On the brightness steps of
+  TUM-VI slides 3 it removes 39 % of the matches that are more than 3 px wrong and 73 % of those more than
+  30 px wrong.
+- **Both are on by default** (also for a config without the keys) for robustness, not for accuracy: with both, the mean ATE ratio over rooms 1–3,
+  corridor 1 and slides 3 is 1.08 (95 % interval 0.99–1.17); room 3 is 4 % worse (1–7 %). Math doc §10.4 and §18.
 
 ## Unreleased: IMU temperature (sensor model stage 6)
 
