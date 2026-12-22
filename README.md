@@ -132,7 +132,9 @@ shares above are the comparable figure.
 
 ATE RMSE in metres on the 20 indoor sequences, without loop closure. Our columns are `main` at `b4e0015`
 with `config/tumvi_room.yaml` and `initialization.mode: auto` (no ground truth at the start), stereo at
-512 px, one deterministic run per sequence. The other columns are copied from the papers.
+512 px, one deterministic run per sequence. The other columns are copied from the papers. That commit had
+no accelerometer temperature term; the current config turns it on, with no measurable change (ATE ratio
+on / off 1.01, 95 % interval 0.91–1.12).
 
 | Sequence | Ours, SE(3) | Ours, yaw-only | OpenVIO [1] | OpenVINS [2] | KSF [2] | SchurVINS [3] | Voxel-SVIO [4] | SP-VINS(O) [4] | Sphere-VIO [5] | ROVIO [6] |
 |---|---|---|---|---|---|---|---|---|---|---|

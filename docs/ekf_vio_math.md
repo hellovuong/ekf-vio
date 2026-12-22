@@ -1768,8 +1768,9 @@ These runs predate the frontend work of sections 17 to 20. With it, rooms 1–3 
 | off | 0.0430 ± 0.0020 | 0.0425 ± 0.0013 | 0.0555 ± 0.0027 |
 | on | 0.0462 ± 0.0025 | 0.0413 ± 0.0019 | 0.0577 ± 0.0020 |
 
-RPE changes by less than 1 %. The term is on in the config: it models a measured effect at no
-measurable cost, but no accuracy gain is established.
+RPE changes by less than 1 %. On the 20 indoor sequences (`initialization.mode: auto`, one run each)
+the ATE ratio on / off is 1.01, 95 % bootstrap interval 0.91–1.12, better on 9. The term is on in the
+config because it models a measured effect; neither a gain nor a loss of accuracy is established.
 
 ---
 
