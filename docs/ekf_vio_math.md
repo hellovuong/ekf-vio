@@ -1160,6 +1160,456 @@ residual error:
 None of them has process noise: they are constants. This is what makes them overconfident on
 real data (section 16).
 
+### 11.1 Start from rest (`initialization.mode: static`)
+
+Without ground truth the first state comes from a window in which the device does not move
+(`StaticInitializer`). At rest the corrected readings are `a = g Rᵀe_z` and `ω = 0`, so with the
+window means `ā`, `ω̄` and the prior accel bias `b_a0`:
+
+```
+ẑ   = (I + D_a)(ā − b_a0) / ‖·‖        gravity axis in the body frame
+R   : R ẑ = e_z, smallest rotation      yaw is free, position is zero
+b_g = ω̄                                exact for any gyro scale and misalignment
+v   = 0,   b_a = b_a0
+```
+
+**Covariance.** With `R_true = R̂ Exp(δθ)` and `Z = [ẑ]×`, linearising the accelerometer equation
+gives `g Z δθ = −(I + D_a)(δb_a + n̄_a)`. The tilt error is therefore a function of the accel-bias
+error. With `J = Z (I + D_a) / g`:
+
+```
+δθ⊥  = J (δb_a + n̄_a)
+P_θθ = J (P_ba + C_a) Jᵀ + σ_yaw² ẑẑᵀ          P_θ,ba = J P_ba
+P_bg = C_g + ω_E² I                             P_vv = σ_v² I
+```
+
+`P0` is not diagonal: tilt and horizontal accel bias are fully correlated until motion separates
+them, and the filter then corrects both at once. The Schur complement of the `[θ, b_a]` block is
+`J C_a Jᵀ + σ_yaw² ẑẑᵀ`, so `P0` is positive definite for any `P_ba`, and a looser bias prior
+widens only the correlated direction. Yaw is the rotation about `ẑ`: its variance does not
+touch the tilt. `ω_E` = 7.3×10⁻⁵ rad/s is the Earth rate, which the model ignores.
+
+**Accel-bias prior.** It sets the tilt accuracy: `σ_tilt = σ_ba / g`. `accel_bias_sigma` is the
+turn-on bias spread of the sensor: 0.2 m/s² for the ADIS16448 of EuRoC (20 mg), which gives
+1.17°. The biases the filter converges to on V1_01, V1_02 and V2_01 are within 0.17 m/s² per
+axis. The ground-truth bias of V1_01 (0.55 m/s² on y) is not a reference: the filter settles at
+0.12–0.17 m/s² (σ 0.008) from a ground-truth start as well, and the difference, about 0.4 m/s²,
+is 2.4° of tilt, the size of the offset between the ground-truth attitude of V1_01 and the
+filter's (1.7–2.9° throughout the sequence).
+
+**Variance of the means.** `C_a` and `C_g` are **measured**, from the spread of ten sub-window
+means (9 degrees of freedom; with five, one start in five would underestimate the variance by
+more than 2.5×), with the white-noise value `σ²/T` as lower bound. A platform at rest can
+vibrate: EuRoC stands still for about 4 s with the rotors on, and the accelerometer sample σ is
+0.2–1.1 m/s² (white noise alone: 0.028), the gyro's 0.014–0.08 rad/s. The 0.1 s means are steady
+all the same:
+
+| | at rest (V1_01, V1_02, V2_01, first 3–4 s) | moving |
+|---|---|---|
+| σ of the 0.1 s gyro means | ≤ 0.013 rad/s | ≥ 0.030 rad/s |
+| σ of the 0.1 s accel means | ≤ 0.12 m/s² | 0.07–1.0 m/s² |
+| median feature displacement over 1 s | 0.1–1.3 px | > 2 px within 0.25 s |
+
+**Detection.** Rest is decided by the camera and confirmed by the IMU, over a sliding window
+(default 1 s): the median displacement of the tracked features, first to last frame and frame
+to frame, is below `max_feature_motion`; the spreads above are below `max_gyro_spread` and
+`max_accel_spread`; `|‖ā‖ − g|` is below `max_gravity_error`. The camera test is needed because
+constant velocity is invisible to the IMU. The IMU sample variance is not tested, because of
+the vibration.
+
+**Checks.** Simulation, 1000 starts with random attitude and biases drawn from the prior: tilt
+RMS 0.585° per axis (predicted 0.584° for σ_ba = 0.1), 99.4 % of tilt errors inside 3σ. The mean
+NEES of (tilt, `b_g`, `b_a`) is 7.09 for 8 degrees of freedom, against 7.02 expected:
+`E[σ²/max(s², σ²)]` = 0.888 for the five components whose variance is measured, and the Earth
+rate, absent in the simulation, adds 18 % to the `b_g` variance (2·0.888 + 3·0.888/1.18 + 3).
+
+EuRoC, ATE over 11 start frames (every second frame over 1 s, the same frames for both columns),
+mean ± standard deviation:
+
+| Sequence | Ground-truth start | Start from rest |
+|---|---|---|
+| V1_01_easy | 0.078 ± 0.010 m | 0.082 ± 0.008 m |
+| V1_02_medium | 0.070 ± 0.004 m | 0.075 ± 0.006 m |
+| V2_01_easy | 0.079 ± 0.027 m | 0.079 ± 0.025 m |
+
+A single run says little: on V2_01 a ground-truth start gives 0.043 to 0.123 m depending on the
+start frame alone. The start from rest costs 0 to 7 % of ATE. Whether the tracker keeps the
+features of the rest window or is restarted with the filter makes no difference (V2_01: 0.079 ±
+0.025 m against 0.084 ± 0.028 m), nor does restarting it 1 s after a ground-truth start (0.076 ±
+0.020 m).
+
+A start in motion (all TUM-VI sequences) needs the dynamic path (§11.2).
+
+### 11.2 Start in motion: preintegration and the solver
+
+This section is the solver with the poses given; §11.3 is where the poses come from, the joint
+adjustment that the runner uses, and the results on TUM-VI.
+
+**Preintegrated readings** (`ImuPreintegrator`; Forster et al., RSS 2015). Between two keyframes
+`i`, `j`:
+
+```
+R_j = R_i ΔR
+v_j = v_i + g Δt + R_i Δv
+p_j = p_i + v_i Δt + ½ g Δt² + R_i Δp
+```
+
+`ΔR, Δv, Δp` depend on the readings and the biases only, so a solver that changes `v_i`, `g` or
+`R_i` never integrates again. They are the end state of the filter's own `ImuPropagator` started at
+`(R, v, p) = (I, 0, 0)` with gravity off: the same RK4 on interpolated readings (§3) and the same
+intrinsics model. The paper's discrete step holds each reading for one sample; on a handheld motion
+at 200 Hz that costs 0.30° in 1 s against 7·10⁻⁴° for RK4 (gyro noise: 0.01°). With the chained `Φ`
+and `Q` of that run and the error-state order of §2:
+
+```
+J   = Φ[p v θ ; b_g b_a]     ∂(Δp, Δv, Δθ)/∂(b_g, b_a)
+cov = Q[p v θ ; p v θ]
+ΔR(b) = ΔR Exp(J_θ δb),  Δv(b) = Δv + J_v δb,  Δp(b) = Δp + J_p δb      (δb = b − b̄)
+```
+
+Checked: `J` against central differences of a full re-integration, relative error below 10⁻⁴ per
+block for 0.05 to 0.5 s; `cov` against 5000 noisy runs, diagonal within 10 %, mean NEES 1.0 ± 0.15;
+the first-order bias correction for `|b_g| = 0.037 rad/s`, `|b_a| = 0.11 m/s²` over 0.1 s leaves
+1.6·10⁻⁵ m/s, 40 × below the accel noise of the interval.
+
+**Solver** (`DynamicInitializer`). Input: keyframe poses `(R̃_i, p̃_i)` in the first body frame `b0`
+(metric: stereo) and the preintegrations between them. Unknowns, in `b0`: `v_0 … v_N`, `g`, `b_g`,
+`b_a`. Residuals per pair:
+
+```
+r_R = Log( ΔR(b_g)ᵀ R̃_iᵀ R̃_j )
+r_v = R̃_iᵀ (v_j − v_i − g Δt) − Δv(b)
+r_p = R̃_iᵀ (p̃_j − p̃_i − v_i Δt − ½ g Δt²) − Δp(b)
+```
+
+1. `b_g` from `r_R` alone (three unknowns).
+2. `v_i`, `g` from `r_v`, `r_p`, which are linear in them. `‖g‖` is free here; it must come out
+   within 0.5 m/s² of the known magnitude or the window is refused.
+3. Gauss-Newton on everything with `‖g‖` fixed, `g = Exp(E α) g₀` (`E`: two unit vectors normal to
+   `g₀`), and Gaussian priors on the biases.
+4. World: `z` along `−g`, yaw by the smallest rotation of `b0`, origin at the last keyframe.
+
+**Noise of the residuals.** With `R̃_i = R_i Exp(ε_i)`, `p̃_i = p_i + η_i` (`ε_0 = η_0 = 0`), to first
+order
+
+```
+r_p ← [Δp]× ε_i + R_iᵀ(η_j − η_i),    r_v ← [Δv]× ε_i,    r_R ← ε_j − ΔRᵀ ε_i
+C = blockdiag(cov_i) + G Σ_e Gᵀ        (block tridiagonal: neighbouring pairs share a pose)
+```
+
+The shared pose error matters. Over 0.1 s the IMU contributes 4·10⁻⁵ m to `r_p` and vision 4·10⁻³ m,
+so vision dominates; and the pose errors telescope (the rotation over the whole window is known to
+`√2 σ_θ`, not `√(2N) σ_θ`). With independent pairs (only the diagonal blocks of `C`) the same 400
+simulated starts gave a mean NEES per degree of freedom of 0.02 for `b_g` and 0.09 for the velocity
+(covariance 10 to 50 × too large), and errors 1.6 to 4 × larger (tilt 0.80°, `b_g` 2.1·10⁻³ rad/s).
+`C` is `9N × 9N` (360 rows for 2 s at 20 Hz) and is factored once, densely; one solve takes about
+20 ms.
+
+**P0.** With `K = H⁻¹JᵀC⁻¹`, the error of the estimate is `δz = Kν`, so `Cov(δz) = H⁻¹` and
+`Cov(δz, ε_N) = K G Σ_e[·, ε_N]`. A gravity error `φ = E α̃` in `b0` is the attitude error
+`R_wb0,true = R̂_wb0 Exp(−φ)`, and `R_N,true = R̃_N Exp(−ε_N)`, so in the filter's error state
+
+```
+δv = R_wb0 (δv_N + [v_N]× E α̃)
+δθ = −R̃_Nᵀ E α̃ − ε_N
+```
+
+plus the yaw term `σ_yaw² ẑẑᵀ` as in §11.1.
+
+**Fit check.** The predicted σ come from `H` and `C`, which do not depend on the data, so a wrong
+pose cannot show in them. The window is therefore also refused when the weighted squared residual
+`χ² = rᵀC⁻¹r + ‖b − b̄‖²_prior` exceeds 1.5 per degree of freedom (`9N + 6 − (3(N+1) + 8) = 6N − 5`,
+235 for 2 s at 20 Hz, so one window has σ = √(2/235) = 0.09). Over the 400 simulated starts the
+mean is 0.990. One pose off by 4.7 cm is refused with unchanged predicted σ. An interval without
+duration or non-finite input is refused before any weight is formed.
+
+**What the window can and cannot fix.** Gravity and the accel bias are separated by rotation only.
+In a calm window the bias stays at its prior and the tilt carries `σ_ba / g`, as at rest; the
+covariance says so, and the window is refused only if the predicted tilt σ exceeds 1.5° or the
+velocity σ 0.1 m/s.
+
+Simulated handheld motion (per axis up to 0.5 m/s, 2.8 m/s², ±8° and 0.6 rad/s), vision noise 2 mrad and 3 mm per
+pose, biases drawn from the priors (`σ_ba = 0.1 m/s²`); 400 starts at 2 s, 100 for the other rows:
+
+| Window | Tilt RMS / 95 % | Body velocity RMS | `b_g` RMS | `b_a` RMS | NEES per dof: tilt, v, `b_g`, `b_a` |
+|---|---|---|---|---|---|
+| 1 s | 0.85° / 1.62° | 0.014 m/s | 1.2·10⁻³ rad/s | 0.142 m/s² | 1.08, 1.12, 0.82, 1.09 |
+| 2 s | 0.51° / 0.89° | 0.008 m/s | 5.0·10⁻⁴ rad/s | 0.083 m/s² | 0.99, 0.95, 0.95, 1.00 |
+| 4 s | 0.33° / 0.62° | 0.005 m/s | 2.2·10⁻⁴ rad/s | 0.044 m/s² | 1.12, 0.98, 0.99, 0.94 |
+| 2 s, 3 × the rotation | 0.27° / 0.54° | 0.010 m/s | 5.5·10⁻⁴ rad/s | 0.039 m/s² | 0.90, 1.06, 1.03, 0.94 |
+| 2 s, almost at rest | 0.81° / 1.50° | 0.006 m/s | 5.3·10⁻⁴ rad/s | 0.139 m/s² | 0.92, 1.03, 1.07, 0.99 |
+
+(RMS over three bias axes and two tilt axes: at rest `√2 · 0.58° = 0.83°`.) The errors are compared
+in quantities that do not depend on the unobservable yaw of the world: the tilt, and the velocity in
+the body frame. The vision noise here is independent between keyframes. Real poses share their
+landmarks, so `solve()` also takes the full pose covariance (§11.3).
+
+### 11.3 Start in motion on real data (`initialization.mode: dynamic`)
+
+`DynamicStart` keeps the last 2 s of tracked frames and IMU readings. Once the window is full,
+every 4th frame, as soon as the IMU readings have reached that frame:
+
+1. **`StereoWindow`**: the pose of every frame relative to the first from the tracks alone. A bundle
+   adjustment over the window (left-camera poses and landmarks in the first camera frame, left and
+   right pixel residuals through the rig's camera models, Huber, landmarks eliminated,
+   Levenberg-Marquardt). Pixel pairs above 3 × the measured noise are removed and the adjustment is
+   repeated, twice. The pose covariance is `S⁻¹` of the reduced system times the variance factor
+   `σ̂² = cost / (residuals − unknowns)`, so the pixel noise is measured and not a parameter.
+   The result is used only if the adjustment ended at a minimum (see "Convergence" below).
+2. **`ImuPreintegrator`** between consecutive frames (§11.2), ends interpolated to the frame stamps.
+3. **`DynamicInitializer`** (§11.2) with those poses and their full covariance
+   (`C = blockdiag(cov_i) + G Σ_e Gᵀ` with `Σ_e` from step 1, mapped to body poses by
+   `ε = R_ic φ`, `η = R_ic(δt − R_i [p_ci]× φ)`). It refuses gross cases by the gravity magnitude
+   and gives the start values of
+4. **`VisualInertialWindow`**: body poses, velocities, gravity direction, biases and landmarks in one
+   problem, with the IMU residuals of §11.2 weighted by the preintegration covariance alone and the
+   pixel residuals of step 1. `P0` is the inverse of the reduced Hessian mapped as in §11.2, with
+   the rotation error of the last pose now a state: `δθ = φ_N − R_Nᵀ E α̃`.
+
+**Convergence.** Both adjustments stop when a step no longer lowers the cost, when no damping finds
+a lower cost, or at the iteration limit. Only the first is a minimum, so the test is made at the
+end, whatever stopped the loop: the Newton decrement `bᵀH⁻¹b`, the cost the linear model still
+promises (with the landmarks eliminated, `Σ_l b_lᵀV_l⁻¹b_l + gᵀS⁻¹g`). The step `d = H⁻¹b` that is
+left has `dᵀHd` equal to it, and `H⁻¹` is the covariance, so a decrement below 0.01 means no
+direction is further than 0.1 σ from the minimum. Above it, step 1 gives no poses and step 4
+reports `kNotConverged`. On room 1 the median is 2·10⁻⁷ (step 1) and 7·10⁻⁷ (step 4); 1 % of the
+joint adjustments end above 90.
+
+**Fit of vision and IMU.** The start of step 4 is the minimum of the pixel cost alone. Adding the
+IMU adds `9(N−1)` residuals and 6 prior rows for `3N` velocities, 2 gravity angles and 6 bias
+components, and the minimum of the sum is higher by
+
+    Δ = cost(joint minimum) − pixel cost(start) ~ χ²(6N − 11)
+
+when both sets of measurements have the noise they are weighted with (the cost that `k` more
+measurements add at the new minimum is χ² with `k` minus the new unknowns degrees of freedom).
+`fit_per_dof = Δ / (6N − 11)` has mean 1 and σ `√(2/229)` = 0.09 for 40 frames; a window above
+`max_fit_per_dof` = 2 is refused (`kPoorFit`). The IMU residuals themselves are no test: the IMU
+is weighted far above the pixels, so they are at most `(6N−11)/(9(N−1))` = 0.65 per component
+after the fit, whatever the data. In simulation the mean is 0.93 and the largest of 60 is 1.17
+(a few percent low because the start minimises the pixels under the weights of step 1, not of
+step 4); readings with a gyro offset of 0.1 rad/s in the second half are refused.
+
+On simulation steps 3 and 4 are two implementations of the same estimate and agree: 60 starts,
+tilt 0.225° RMS and velocity 0.0029 m/s for both, NEES per degree of freedom 1.07 to 1.37, pose
+covariance of step 1 against the pose errors 0.97, variance factor 0.359 for 0.3 px noise on a
+0.5 px scale (expected 0.360).
+
+**TUM-VI rooms, against motion capture.** `euroc_runner --init-eval` attempts a start every 0.2 s
+over the whole sequence without running the filter; `scripts/evaluate_init.py` compares the tilt
+and the body-frame velocity with the ground truth. The rooms are demanding: the median window
+turns by 1.07 rad and moves 1.27 m in 2 s.
+
+What the first version (steps 1 to 3 only, white pixel noise) gave on room 1, 696 attempts:
+
+| | Result |
+|---|---|
+| Accepted by the fit check (χ² ≤ 1.5) | 87 of 696; median χ² per degree of freedom 2.8 |
+| Tilt of the accepted | 0.69° median, 2.19° at 95 %, predicted σ 0.16° |
+| Same solver with motion-capture poses in place of vision | 0.29° median, 1.04° at 95 % |
+| Rotation of the last frame, vision against the gyro | 21 mrad median, 264 mrad at 90 % |
+| Same, gyro against motion capture (bias not removed) | 5.0 mrad median, 9.5 mrad at 90 % |
+
+So the IMU and the solver were sound and the vision-only rotation was the weak part: it drifts
+2 % of the rotation and has gross failures, and its covariance (white pixel noise) is 3 to 5 times
+too small. A camera-IMU time offset is not the cause: shifting the frame stamps by ±5 ms makes
+the tilt error 0.95° and the velocity error 0.07 m/s, with the minimum at 0. Removing outlier
+pixels (step 1) cut the 90 % rotation error from 264 to 52 mrad and the median to 13 mrad. The
+joint adjustment (step 4) lets the gyro carry the rotation.
+
+The pixel noise of step 4 is the noise measured in step 1 times `pixel_sigma_scale`, with a floor
+of 0.3 px on the measured noise, so with the default factor it is never below 3 px.
+`scripts/evaluate_init.py` tests the predicted covariance with the full blocks of `P0`, on
+quantities free of the unobservable yaw: the direction of world z in the body, `δz = [z]× δθ`
+(2 degrees of freedom), and the body-frame velocity, `δv_b = Rᵀδv + [v_b]× δθ` (3). NEES per
+degree of freedom has mean 1 for a consistent start. Attempts 0.2 s apart share 90 % of their
+window, so a sequence holds about 70 independent windows and the mean of a consistent start lies
+in 0.76 to 1.24 (tilt) and 0.81 to 1.19 (velocity) with 95 %.
+
+| Factor | Room 1: tilt median / 95 % | Room 1: NEES tilt / velocity | Room 1: fit per dof, median | Room 2: tilt median / 95 % | Room 2: NEES tilt / velocity |
+|---|---|---|---|---|---|
+| 1 | 0.27° / 1.08° (83 accepted) | 10.5 / 14.6 | 3.4 over all attempts | | |
+| 4 | 0.44° / 1.14° | 5.64 / 5.76 | 0.29 | | |
+| 8 | 0.35° / 0.92° | 1.41 / 1.69 | 0.08 | 0.36° / 0.86° | 2.04 / 3.41 |
+| **10** | 0.33° / 0.82° | 0.90 / 1.12 | 0.05 | 0.34° / 0.83° | 1.35 / 2.31 |
+| 12 | 0.30° / 0.76° | 0.62 / 0.81 | 0.04 | 0.33° / 0.81° | 0.98 / 1.68 |
+
+The factor was chosen on room 1, where 10 puts both means inside the interval. Room 2 had no part
+in the choice, and against the reference as it stands its means are above the interval at every
+factor. They are carried by few windows: on room 2 the tilt error goes 0.64°, 2.71°, 0.92° over
+three attempts 0.2 s apart.
+
+**Those windows are errors of the reference, not of the start.** The rotation of the reference
+over 0.2 s is compared with the integrated gyro readings, which are good to a few hundredths of a
+degree over that time (their bias is taken from the same comparison and removed):
+
+| | Room 1 | Room 2 |
+|---|---|---|
+| Disagreement, median / largest at an attempt | 0.26° / 1.25° | 0.30° / 3.12° |
+| Median by rotation over the 0.2 s: below 5°, 5 to 10°, 10 to 20°, above 20° | 0.14°, 0.19°, 0.21°, 0.21° | 0.18°, 0.23°, 0.22°, 0.26° |
+| Correlation with that rotation angle | 0.08 | −0.04 |
+| Dropouts of the reference (intervals above 1.5 × its spacing) | 14 | 28, the longest 2.6 s |
+| Disagreement above 2°: within 0.5 s of a dropout / elsewhere | 1.1 % / 0.0 % | 8.7 % / 0.0 % |
+| Above 1°: within 0.5 s of a dropout / elsewhere | 12.6 % / 0.7 % | 25.8 % / 1.8 % |
+
+A wrong gyro (scale, axes, or the rotation between the reference body and the IMU) would give a
+disagreement that grows with the rotation; it does not. A time offset is excluded (on room 2 the
+median is smallest at 0 ms and doubles at ±10 ms). And the large disagreements sit next to the
+dropouts of the motion capture, which is known without the IMU and without the estimate. The five
+largest tilt errors of room 2 are 2.89°, 2.71°, 1.64°, 1.41°, 1.34°, where the reference is off
+by 3.12°, 2.52°, 1.88°, 1.97°, 1.96°.
+
+(Consecutive attempts, one propagated to the next with the IMU, agree to 0.08° across the pair
+where the error against the reference goes from 0.37° to 2.89°. That is the same fact seen from
+the other side, not a second proof: the two attempts share 90 % of their data, and "the estimates
+follow the gyro while the reference does not" is the disagreement above.)
+
+`evaluate_init.py --imu` repeats the NEES in three ways that do not use the estimate to judge the
+reference. At factor 10, tilt / velocity:
+
+| | Room 1 | Room 2 (no part in the choice) |
+|---|---|---|
+| All attempts, reference as it is | 0.90 / 1.12 | 1.35 / 2.31 |
+| More than 0.5 s from a dropout (563 of 610; 499 of 576) | 0.85 / 0.93 | 1.00 / 1.30 |
+| All attempts, the reference's own error added to the covariance | 0.72 / 1.04 | 0.71 / 1.41 |
+| Only where reference and gyro agree within 0.5° (538; 433) | 0.83 / 0.90 | 0.72 / 1.02 |
+
+The third row has no threshold: the reference's attitude error `ε` turns the gravity direction by
+`[z]× ε` and the body velocity by `[v_b]× ε`, and its variance per axis is the squared
+disagreement at that attempt over 3 (the smaller of the spans before and after, which share the
+sample at the attempt). The last row is the weakest: its threshold removes fast windows more often
+than slow ones (room 2: all of the 21 attempts below 0.3 m/s are kept, 72 % of the 433 above
+1 m/s), and the velocity NEES of room 2 keeps falling as the threshold tightens. By speed, with
+the reference's error added, room 2 reads 0.34 / 0.42 below 0.3 m/s, 0.68 / 0.72 to 0.6 m/s,
+0.75 / 1.38 to 1 m/s and 0.73 / 1.51 above.
+
+What this supports at factor 10: **the tilt is consistent to cautious on both rooms by every
+test** (0.71 to 1.00 on room 2). **The velocity is consistent on room 1 and between 1.0 and 1.4
+on room 2**, above the interval (0.81 to 1.19) by the two tests without selection, and only for
+the fast windows. How much of that is the reference's velocity is open: a noise of 0.009 m/s per
+axis in it (the error the solver shows with motion-capture poses) brings the 1.41 to 0.82. At
+factor 12 the velocity of room 2 is 0.94 to 1.08 and the tilt 0.54 to 0.71, so no factor fits
+both, and 10 is kept. At 8 the tilt is 1.00 to 1.52 and the velocity 1.94 to 1.96 on room 2.
+
+A check of consecutive attempts was considered as a gate and is not built: on these two rooms it
+has nothing to refuse, and it would delay the start by one attempt.
+
+What the factor stands for, from the rotation of the last frame, vision alone against the gyro
+(room 1, after the outlier removal):
+
+| | Value |
+|---|---|
+| Component along the rotation axis over the angle (a scale error would show here) | mean −0.003 to +0.0003 |
+| RMS along the axis / per axis across it, at 1.95 s | 10 mrad / 9 mrad |
+| RMS per axis at 0.45 s, 0.95 s, 1.95 s | 4, 6, 10 mrad |
+| Correlation of the error size with the rotation angle | 0.27 to 0.45 |
+| Correlation of the normalised tilt error with the landmark count / variance factor | 0.08 / 0.04 |
+
+The error is zero-mean, the same in all directions and grows with time: a drift, as a random walk
+of the frame-to-frame motion would give, not a focal-length or camera-IMU rotation error. A drift
+is smooth, and velocities, gravity and biases absorb a smooth pose error, so it barely raises the
+fit: by the fit alone the factor would be about 2 (median fit 3.4 at factor 1, which scales with
+the inverse square). The fit therefore cannot set the factor; it is set by the errors against
+motion capture, and stands for pixel errors that are correlated over the frames of a track. It is
+a calibration on one sequence of one device, not a derived value; a second sequence confirms it
+for the tilt and leaves the velocity between right and 20 % small in σ (above).
+
+With the default (10): room 1, 621 of 696 attempts accepted (60 without visual poses, 7 refused at
+the start values of step 3, 8 not converged); room 2, 654 of 711 (53, 1 and 3). An attempt takes
+0.32 s (median), 0.46 s at 90 %.
+
+Trajectory error, mean over six start frames, dynamic start against a ground-truth start at the
+same time (the dynamic start needs 2 s, so the ground-truth runs skip 39 more frames):
+
+| | Ground-truth start | Dynamic start |
+|---|---|---|
+| room 1 ATE | 0.043 ± 0.005 m | 0.043 ± 0.004 m |
+| room 2 ATE | 0.041 ± 0.001 m | 0.041 ± 0.001 m |
+| room 1 RPE | 0.0069 m / 0.372° | 0.0068 m / 0.375° |
+| room 2 RPE | 0.0071 m / 0.503° | 0.0070 m / 0.508° |
+
+**Open.** The velocity error does not fall with the
+factor (0.019 to 0.025 m/s median); with motion-capture poses it was 0.009 m/s, so 0.02 m/s is
+what the vision geometry costs. The gyro bias scatters by 0.003 rad/s between windows of one
+sequence, far more than its true change. With the factor at 10 the fit test only refuses gross
+disagreement (about 6 times the usual, in amplitude). Rooms 3 to 6, the EuRoC sequences and a start
+with little motion have not been run.
+
+### 11.4 Choosing the start (`initialization.mode: auto`)
+
+Both starts run side by side on the same frames and readings, and the filter starts at the first
+window either of them accepts. Nothing is decided beforehand.
+
+| | Start at rest (§11.1) | Start in motion (§11.3) |
+|---|---|---|
+| Needs | 1 s without image motion (median below 1 px) and with steady IMU means | 2 s of tracked frames; predicted tilt σ ≤ 1.5°, velocity σ ≤ 0.1 m/s |
+| Refuses | motion the image shows, also at constant velocity | pictures and IMU that disagree, an adjustment that did not converge |
+| Earliest | 1 s | 2 s |
+
+**The two are not complementary.** A moving platform is refused by the first, but a platform at
+rest is *not* refused by the second: without rotation the tilt and the horizontal accel bias are
+not separable, so its tilt σ is the prior's, `σ_ba / g` (EuRoC: 0.2 / 9.81 = 1.17°; TUM-VI: 0.58°),
+below the limit of 1.5°, and stereo fixes the velocity. On V1_01 from the first frame the start
+in motion accepts its first window, at rest, with a tilt σ of 1.168°. So at rest both accept, and
+the order is decided by time alone: 1 s before 2 s. If the start at rest is refused for another
+reason (too few features, vibration above its thresholds), the start in motion takes the same
+window a second later, with the same information on the tilt (the accel-bias prior) and its own
+covariance. The limit on the tilt σ only refuses where the prior is wider than 1.5° · g = 0.26 m/s².
+
+**What "at rest" leaves open.** With `mode: static` the user says the platform is at rest; with
+`auto` nobody does, so the velocity σ has to cover what the image test cannot see. A sideways
+velocity `v` moves a feature at depth `Z` by `f v T / Z` pixels over the window `T`, so the test
+with threshold `m` passes `|v| ≤ Z m / (f T)`. The velocity σ of the start at rest is now that
+bound with the median stereo depth of the frame, and at least `velocity_sigma`:
+
+    σ_v = max(velocity_sigma, Z_med · max_feature_motion / (f · window))
+
+For `f` = 458 px, 1 px and 1 s: 0.007 m/s at 3 m, 0.022 m/s at 10 m, 0.066 m/s at 30 m. The bound
+is for motion across the view and is used as 1 σ; along the optical axis a feature at a distance
+`r` from the image centre moves `r / f` times as much, so less. On EuRoC the median depths are 2.2 to 3.0 m,
+so 0.02 m/s stands and the results of `mode: static` are unchanged.
+
+**Bias priors.** The start in motion has its own (`initialization.dynamic.gyro_bias_sigma`,
+`accel_bias_sigma`). Without them it takes those of `initial_covariance`, which a config written
+for a start from ground truth sets to the accuracy of the ground-truth biases (EuRoC: 0.001 rad/s
+and 0.01 m/s², against true biases of 0.08 rad/s and above 0.1 m/s²). `config/euroc.yaml` sets the
+turn-on spreads of the ADIS16448 as remembered from its datasheet, 3 °/s and 20 mg (0.05 rad/s,
+0.2 m/s²); the datasheet was not at hand to check them.
+
+**What it chose.**
+
+| Data | Chosen | Check |
+|---|---|---|
+| EuRoC V1_01, V1_02, V2_01 from the first frame (at rest, rotors on) | at rest, after 1.05 s, 1.00 s, 1.00 s | V1_01 trajectory byte-identical to `mode: static` |
+| The same, started 300 to 800 frames in (in flight), 18 runs | in motion, 16 at the first attempt, 2 at the fifth | table below |
+| TUM-VI rooms 1 and 2 (handheld, never at rest) | in motion, at the first attempt | trajectories byte-identical to `mode: dynamic` |
+
+EuRoC started in flight, mean over six start frames, against a start from ground truth at the
+same frames (the automatic start is 2 s later). Rotation RPE over 10 frames, in the first 10 s
+after the start and after them:
+
+| | ATE, ground truth | ATE, auto | RPE rotation, ground truth: first 10 s / later | RPE rotation, auto: first 10 s / later |
+|---|---|---|---|---|
+| V1_01 | 0.054 ± 0.004 m | 0.052 ± 0.001 m | 0.25° / 0.22° | 0.46° / 0.22° |
+| V1_02 | 0.035 ± 0.003 m | 0.036 ± 0.003 m | 0.19° / 0.15° | 0.45° / 0.15° |
+| V2_01 | 0.068 ± 0.016 m | 0.053 ± 0.010 m | 0.18° / 0.13° | 0.81° / 0.15° |
+
+The position error is the same within its spread. The rotation error is 2 to 4 times higher in
+the first 10 s and the same afterwards: a transient while the filter corrects what the start left
+(a correction is a change of attitude, which the relative error sees; a constant offset it would
+not). Doubling `pixel_sigma_scale` to 20 does not shorten it (first 10 s: 0.51°, 0.46°, 0.92°;
+ATE 0.055, 0.035, 0.064 m), so it is not an initial covariance that is merely too small.
+
+**Open.** The start in motion is calibrated on TUM-VI (§11.3) and only run, not calibrated, on
+EuRoC. There its covariance is too small. The reference attitude of EuRoC cannot show by how much
+(§11.1: it is off by 2.4° on V1_01, which also enters the body-frame velocity), so the test is the
+speed `‖v‖`, which needs no attitude: the error is 0.009 to 0.014 m/s (median), and its RMS over
+the largest predicted velocity σ is 2.1, 1.3 and 2.1 on the three sequences (TUM-VI room 1: 0.8).
+That ratio is a lower bound, since the σ along the velocity is at most the largest one. What the
+transient of the first 10 s comes from (tilt, gyro bias or accel bias at the start) is not
+separated. A start that is at rest for less than 1 s and then moves slowly is taken by the start
+in motion with a prior-limited tilt; no data here has that case.
+
 ---
 
 ## 12. Numerical Safeguards
@@ -1403,12 +1853,318 @@ one frame later, which shows how much single runs there vary.
   over room 3 starts 2–10, local runs: 0.0079° against 0.0010° with 3 rows). Modelling the correlation (`σ²[[I, C], [C, I]]`, `ρ` = 0.4 / 0.7)
   lowered the yaw NEES in 5 of 6 rooms but gave mixed ATE and a worse magistrale 2, so it is not
   used.
-- **Edge tracks on fisheye input** (section 15).
+- **Edge tracks on fisheye input** (section 15). They also keep the epipolar-arc gate of the
+  motion prior off (section 17).
 - **Single runs on magistrale 2** vary by more than 1 m of ATE between nearly identical
   configurations, so ranking small changes there needs several runs.
+
+## 17. Motion Prior for the Tracker
+
+The filter knows the camera motion between two frames before the second image is tracked. The
+runner (`tracker.motion_prior`) gives it to the tracker, which starts the optical flow of each
+feature at its predicted pixel. Study and measurements behind the design:
+[frontend study](https://claude.ai/artifact/CqgVnCGgexBjSkzjmvJdHB).
+
+**Relative motion.** With `T_wb0` the body pose at the previous frame's exposure (its pose after
+the update, or a prediction if the filter has not reached that frame yet) and `T_wb1` a mean-only
+propagation of the current state to the new exposure `t + t̂_d` over the buffered IMU readings
+(same RK4 integrator, biases and IMU intrinsics of the state, no covariance,
+`ImuMeanPredictor`), the left camera moves by
+
+```
+T_c1c0 = T_ci T_wb1⁻¹ T_wb0 T_ci⁻¹ = (R, t)
+```
+
+**Predicted pixel.** A feature on the unit ray `b` of its previous pixel, at inverse range `λ`
+(from its last stereo match), is `b/λ` in the previous camera. Its new pixel, with the projection's
+scale invariance, is
+
+```
+û = π₀(R b + λ t)
+```
+
+A track without a range uses the median `λ` of the frame; with no range at all, `λ = 0`
+(rotation only). `λ` changes to `λ / ‖R b + λ t‖` in the new frame.
+
+**Error of the prediction**, to first order, with `f` the focal length:
+
+```
+δû ≈ J_π (−[R b]× δθ + λ δt + t δλ),     ‖J_π‖ ≈ f
+```
+
+Over a 50 ms TUM-VI frame interval the terms are: gyro bias error 10⁻³ rad/s → 0.01 px; time offset
+error 1 ms at 20 rad/s² → 0.2 px; velocity error 5 cm/s at 2 m → 0.2 px; 10 % range error at 2 m
+and 1 m/s → 0.5 px. Leaving out the translation, as rotation-only predictors do, costs 4.8 px in the
+same case. Measured on room 1 (526,000 tracks): the distance from the starting guess to the flow's
+result is 13.1 px median and 33.8 px at the 99th percentile from the previous pixel, 3.0 / 10.9 px
+with the gyro rotation alone, 0.12 / 1.33 px with `π₀(R b + λ t)`.
+
+**Flow.** Each pyramid level doubles the reach of Lucas-Kanade. From the prediction the flow
+uses a 15 px window and one level above the base (`lk_win_size`, `lk_max_level` of
+`motion_prior`) instead of 21 px and three. The pyramid of each image is built once and kept as the
+previous one for the next frame.
+
+**Bad prior.** From the prediction the flow reaches about `win/2 · 2^levels` ≈ 14 px. A prior that
+is off by more (a velocity error of ~1.5 m/s or a rotation error of ~0.07 rad at `f` = 190,
+`λ` = 1 m⁻¹, 50 ms) starts it outside that reach, where on texture it still converges, to the
+wrong place: the flow status does not show it, the outlier test does. If fewer than
+`min_tracked_ratio` of the previous points survive the flow and the outlier test, all points are
+tracked again from their previous pixels with the full window and pyramid and tested with
+RANSAC, and the result with more inliers is kept, so a diverging filter cannot take the front end
+down with it (`lk_fallback` in the tracker's statistics; a synthetic 0.1 rad error keeps as many
+correct tracks as no prior). On TUM-VI the test also fires in the few frames after an
+auto-exposure step (about 2× in brightness), where most tracks are lost with or without the
+prior. There the two flows land on the same pixels where both converge, so before the second
+RANSAC the fallback checks that: if at least half of the points tracked by both agree to 1 px, the
+prior is sound and its result stays.
+
+**Bookkeeping** (`MotionPriorSource`). The filter runs behind the tracker: a frame waits in the
+sequencer until the IMU covers its exposure. When a frame is tracked the filter has either updated
+with the previous tracked frame (its posterior pose there is `T_wb0`, and the current state, at
+or after that exposure, is predicted on to the new one), or not reached the previous frame yet
+(the state is predicted to it, then on), or passed it without an update (the frame was dropped as
+late: no prior). Both poses come from the same estimate, so the relative motion is IMU integration
+only. The prediction integrates the mean only (`ImuPropagator::propagateMean`, the nominal part of
+the same RK4 step without Φ, Q_d and Γ).
+
+**Epipolar-arc gate (optional, `gate: true`).** A static point seen along `b` must appear in the
+new frame on the arc of directions
+
+```
+a(λ) = (R b + λ t) / ‖R b + λ t‖,     λ ∈ [0, 1/r_min]
+```
+
+A track is kept if `f d ≤ gate_px + f (λ σ_t + |ω| σ_td)`, with `d` the angle of its new ray from
+the arc (the out-of-plane angle where the ray projects onto the arc, the angle to the nearer end
+otherwise), `σ_t` the translation error allowed for the prediction and `|ω| σ_td` the rotation
+error of a time-offset error `σ_td` at the frame's mean rate `|ω| = ‖log R‖ / Δt` (2 rad/s and 1 ms:
+2 mrad, 0.4 px at `f` = 190, 0.9 px at `f` = 458). Gyro bias (σ_bg Δt ≈ 5·10⁻⁵ rad) and scale errors
+are smaller and left out. Constant `σ_t`, `σ_td` are a simplification; the filter's covariance
+(`σ_t ≈ √P_vv Δt`) would be the better source, to try when the gate is enabled. A frame in which fewer than
+`min_inlier_ratio` of the tracks pass uses RANSAC instead. Unlike RANSAC the gate bounds the range,
+has no degenerate case under pure rotation (a synthetic turn: RANSAC passes 4 % wrong tracks, the
+gate none) and costs 0.03 ms instead of 1.6 ms. It is **off by default**: it is uniform in angle,
+and on raw magistrale 2 it keeps fisheye edge tracks that the RANSAC threshold on `x/z` drops
+(section 15). There the error grew from 3.19 to 4.06 m (six starts, ±0.5 m spread), while
+prediction with RANSAC gave 3.47 m.
+
+**Results** (`config/tumvi_room.yaml`; rooms: mean ± standard deviation over six starts;
+magistrale 2: six starts from its first ground-truth frame; RPE over 10 frames):
+
+| | room1 ATE | room2 ATE | room3 ATE | rooms RPE trans | magistrale 2 ATE | Track (room1) |
+|---|---|---|---|---|---|---|
+| No prior | 0.081 ± 0.024 | 0.059 ± 0.007 | 0.099 ± 0.013 | 1.05 cm | 3.19 ± 0.48 | 6.6 ms |
+| **Prior, RANSAC (default)** | 0.071 ± 0.006 | 0.063 ± 0.007 | 0.076 ± 0.004 | 0.91 cm | 3.47 ± 0.57 | 5.8 ms |
+| Prior and gate | 0.070 ± 0.005 | 0.053 ± 0.014 | 0.074 ± 0.003 | 0.84 cm | 4.06 ± 0.54 | 4.7 ms |
+
+EuRoC (60 s subsets, one run, ATE / RPE trans / RPE rot): V1_01 0.077 m / 2.41 cm / 0.239° without
+the prior, 0.076 m / 2.37 cm / 0.236° with it; V1_02 0.064 m / 2.23 cm / 0.195° and 0.061 m /
+2.09 cm / 0.174°. With `motion_prior.enabled: false` the output is identical to before.
+
+## 18. Keypoint Distribution
+
+Where the features are matters as much as how many there are. A feature constrains the pose along
+its own ray only, so a frame whose tracks bunch on one textured patch leaves the motion poorly
+determined in the directions that patch does not see (to first order, the information of the update
+is `Σ Hᵢᵀ Hᵢ / σ²` over the features, and features with similar bearings contribute nearly the same
+rows). The previous detector added the strongest FAST corners (threshold 20) only when fewer than
+`max_features / 2` tracks were left, so features gathered on high-contrast texture and the rest of
+the image stayed empty until the count halved.
+
+**Grid detection** (`tracker.grid`). Every frame the image is divided into 24 px cells. FAST runs
+with a low threshold (7), so that weak-texture cells have candidates, outside an 8 px disc around
+every tracked point and inside the fisheye detection mask. Corners are taken best first in two
+passes: first the best corner of every cell without a feature, then further corners up to
+`max_per_cell` = 2 per cell until `max_features`, each at least 8 px from every other point.
+
+**Ranking** by the Shi-Tomasi score, the smaller eigenvalue of the 2×2 gradient matrix
+`G = Σ ∇I ∇Iᵀ` over a 7×7 window, instead of the FAST response. The patch aligner's sub-pixel
+covariance is `σ² G⁻¹`, so `λ_min(G)` bounds its worst-direction error: the score ranks a corner
+by how well it can be tracked, which the FAST response (contrast around a circle) does not.
+
+**Results** (`config/tumvi_room.yaml`, with the motion prior of section 17; six starts each):
+
+| | room1 ATE | room2 ATE | room3 ATE | rooms RPE trans | magistrale 2 ATE | features | Track |
+|---|---|---|---|---|---|---|---|
+| Strongest corners | 0.073 ± 0.007 | 0.063 ± 0.007 | 0.078 ± 0.004 | 0.92 cm | 3.47 ± 0.57 | 200 | 5.9 ms |
+| Grid, FAST 20, FAST response | 0.052 ± 0.006 | 0.051 ± 0.009 | 0.059 ± 0.006 | 0.81 cm | | 150 | |
+| **Grid, FAST 7, Shi-Tomasi (default)** | 0.036 ± 0.004 | 0.044 ± 0.002 | 0.052 ± 0.002 | 0.72 cm | 3.19 ± 0.30 | 275 | 17.2 ms |
+
+Track: room 1, start 0, one run alone. EuRoC (60 s subsets, one run, ATE / RPE trans / RPE rot):
+V1_01 0.076 m / 2.37 cm / 0.236° → 0.051 m / 2.26 cm / 0.233°; V1_02 0.061 m / 2.09 cm / 0.174° →
+0.034 m / 2.00 cm / 0.141°.
+
+**Cost.** Tracking time about triples. It grows mostly in two places, measured on room 1: stereo matching, 4.0 → 7.0 ms, because there are more
+features and more of them have no right match (85 % matched against 96 %), so the curve search
+runs for them every frame; and the essential-matrix RANSAC, 1.4 → 5.8 ms. 70 % of the RANSAC time
+is in 120 frames (of 2,818) where fewer than half the tracks agree and RANSAC runs to its 1,000
+iteration limit, and 106 of those 120 frames follow an auto-exposure step (the image brightness
+changes by about 2×, the top 5 % of frame-to-frame changes), which breaks the brightness constancy
+of the optical flow; weak-texture tracks suffer most. Two fixes were tried and dropped:
+
+- Scaling the previous image by the exposure gain (ratio of median brightness over unsaturated
+  pixels; it fits the steps to 0.6-4 grey levels, against 3-10 for matching mean and spread) cut
+  tracking to 10.9 ms but made the rooms worse (0.045 / 0.049 / 0.059 m), plausibly because
+  8-bit scaling by 0.4 loses gradient resolution and tracks that survive the step carry a bias.
+- Capping RANSAC at 200 iterations saved little time and made room 1 worse (0.039 m).
+
+Stage 3 (predicted left-right matches, left-only retry every few frames) targets the stereo
+time, and a gain-invariant patch aligner (ECC, stage 4) the exposure steps.
+
+## 19. Predicted Stereo Matches and an Edge-weighted Gate
+
+Stage 2 tripled the tracking time (section 18). On room 1 the time went to the left-right search
+(6.8 ms) and the essential-matrix RANSAC with its bad-prior check (8.4 ms).
+
+**Predicted range.** With the motion prior, a tracked feature with inverse range `λ` along its ray
+`b` is at `(R b + λ t)/λ` in the new frame, so its inverse range there is
+
+```
+λ' = λ / ‖R b + λ t‖
+```
+
+and that, not last frame's `λ`, seeds its left-right match.
+
+**Direct refinement** (`stereo_direct_seed`). The match of a seeded feature starts at the curve
+point `c(λ') = π₁(R_S b' + λ' p_S)` and goes straight to the 2-D refinement, without the ZNCC
+search along ±30 % of `λ`. A range error `δλ` moves the start by about `f ‖p_S‖ δλ` ≈ 190 · 0.1 m
+· δλ, under a pixel for `δλ` < 0.05 m⁻¹, well inside the refinement's reach; the ZNCC and
+curve-distance checks still apply. If the direct refinement fails (a wrong or drifted seed), the
+same call searches the seed's ±30 % window as before, so a bad seed cannot keep a track left-only
+for good; this costs time only on failures. Seeds are moved only when the prior was trusted: not
+after a bad-prior fallback (section 17) and not when the gate itself fell back to RANSAC.
+
+**Left-only retry** (`stereo_retry_interval`). A tracked feature without a right match has no
+seed and searches the whole curve (hundreds of ZNCC samples). It now does so every 5th frame and
+stays a left-only observation in between; new corners always search. A match beyond 30 m
+(`λ` < 1/30 m⁻¹, under a pixel of disparity) stores no seed, so it too joins this schedule. The
+pyramids of both images are built once per frame and shared with the refinement.
+
+**Edge-weighted gate** (`motion_prior.gate_plane`). The angle gate of section 17 is uniform over
+the sphere. With `gate_plane` its whole threshold, the allowance for the prior's errors included,
+is divided by `1/c²`, `c = max(min(cos θ₀, cos θ₁), 0.2)`, θ the angle of each ray from the
+optical axis:
+
+```
+keep  ⇔  f·d ≤ c² · (gate_px + f (λ σ_t + |ω| σ_td))
+```
+
+This is **not** a RANSAC equivalent. On the normalised plane `(x/z, y/z)` an angle at θ grows by
+`1/cos²θ` radially but `1/cos θ` tangentially, and RANSAC's Sampson distance is measured across
+the epipolar line, which under forward motion is mostly the tangential direction. So at the 69°
+detection limit this gate is up to `1/cos θ` ≈ 2.8× tighter than RANSAC, and tighter still for
+the allowance terms, which RANSAC has no counterpart for. It is a deliberate down-weighting of
+edge tracks, which carry the largest systematic error (section 15). Rays with `c` < 0.2 (beyond
+78.5°, only tracks that drifted out past `max_detect_theta`) get the tightest threshold; they are
+tested, not passed. The gate costs 0.05 ms instead of RANSAC's search and works from the prior's
+motion instead of a 5-point hypothesis from the noisy tracks.
+
+**Ablation of the edge scaling** (six starts each; magistrale 2 from frames 44 to 64; corridor 1 is
+held out: it was not used to choose anything):
+
+| Gate | room1 | room2 | room3 | magistrale 2 | corridor 1 |
+|---|---|---|---|---|---|
+| RANSAC (stage 2, main) | 0.036 ± 0.004 | 0.044 ± 0.002 | 0.052 ± 0.002 | 3.19 ± 0.30 | 0.22 ± 0.13 |
+| **c², allowance scaled (default)** | 0.043 ± 0.002 | 0.042 ± 0.002 | 0.055 ± 0.003 | **2.49 ± 0.11** | **0.18 ± 0.04** |
+| c², allowance unscaled | 0.041 ± 0.005 | 0.045 ± 0.003 | 0.047 ± 0.001 | 2.99 ± 0.12 | 0.27 ± 0.10 |
+| exact plane scale `‖J_π(b₁) n̂⊥‖`, allowance scaled | 0.036 ± 0.005 | 0.043 ± 0.003 | 0.054 ± 0.002 | 3.41 ± 0.13 | 0.25 ± 0.05 |
+| exact plane scale, allowance unscaled | 0.040 ± 0.004 | 0.047 ± 0.003 | 0.050 ± 0.003 | 3.55 ± 0.22 | 0.28 ± 0.08 |
+| angle gate, rays beyond 69° dropped | 0.055 ± 0.005 | 0.050 ± 0.003 | 0.070 ± 0.001 | 2.33 ± 0.08 | 0.24 ± 0.05 |
+
+The exact normalised-plane scale, the one that does match RANSAC, gains nothing on magistrale 2:
+the gain comes from tightening at the edge, and the more it tightens (allowance scaled, or a hard
+θ cap) the better magistrale 2 gets. The hard cap costs the rooms most; `c²` with the allowance
+scaled is the best compromise and the only variant better than RANSAC on held-out corridor 1:
+0.18 ± 0.04 m against 0.24 ± 0.05 m for the same code with RANSAC (`gate: false`), 2.3 standard
+errors. The gate falls back to RANSAC in about 1 % of magistrale
+2's frames (97 to 101 of 10,750 per start).
+
+**Results** (`config/tumvi_room.yaml`, six starts each; Track: room 1, start 0, one run alone):
+
+| | room1 ATE | room2 ATE | room3 ATE | rooms RPE trans | magistrale 2 ATE | Track |
+|---|---|---|---|---|---|---|
+| Stage 2 (grid, RANSAC) | 0.036 ± 0.004 | 0.044 ± 0.002 | 0.052 ± 0.002 | 0.72 cm | 3.19 ± 0.30 | 17.2 ms |
+| + predicted stereo, retry 5 | 0.036 ± 0.003 | 0.047 ± 0.004 | 0.053 ± 0.004 | 0.72 cm | 3.40 ± 0.20 | 14.5 ms |
+| + angle gate | 0.045 ± 0.003 | 0.045 ± 0.002 | 0.048 ± 0.002 | 0.72 cm | 3.69 ± 0.18 | |
+| **+ edge-weighted gate (default)** | 0.043 ± 0.002 | 0.042 ± 0.002 | 0.055 ± 0.003 | 0.69 cm | **2.49 ± 0.11** | 12.4 ms |
+
+Predicted stereo and the retry alone do not improve accuracy (magistrale 2 3.19 → 3.40, 1.4
+standard errors, noise); they are for speed. The accuracy gain is the gate's. All starts come
+from one recording per sequence, so the spreads measure sensitivity to the start frame, not
+variation across recordings.
+
+EuRoC keeps RANSAC (`gate: false`): its pinhole images have no fisheye edge, and with the plane
+gate V1_01 / V1_02 are 0.053 / 0.035 m against 0.051 / 0.034 m with RANSAC.
+
+## 20. ECC Patch Alignment
+
+Lucas-Kanade minimises the sum of squared differences `Σ (I(x + d) − T(x))²`, which assumes the
+brightness does not change. TUM-VI's auto-exposure changes it in steps of about 2× (section 18),
+and the two cameras of the pair differ in gain and vignetting. ECC (enhanced correlation
+coefficient, Evangelidis and Psarakis 2008) instead maximises the zero-mean normalised correlation
+
+```
+ρ(p) = t̂ᵀ î(p) / ‖î(p)‖
+```
+
+with `t̂` the zero-mean template scaled to unit norm and `î(p)` the zero-mean patch at `p`. `ρ` does
+not change under `I → a I + b`. Linearising `î(p + Δ) ≈ î + G Δ` (`G` the zero-mean gradients of
+the patch, `n × 2`), the maximum of the linearised `ρ` over `Δ` is
+
+```
+Δ = (GᵀG)⁻¹ Gᵀ (κ t̂ − î),    κ = (‖î‖² − îᵀ P î) / (t̂ᵀ î − t̂ᵀ P î),    P = G (GᵀG)⁻¹ Gᵀ
+```
+
+iterated from the start (`patch_aligner.hpp`, translation only, at most 10 steps of at most 4 px
+in all). It is local, which the motion prior makes sufficient: the start is 0.12 px median and
+1.3 px at the 99th percentile from the answer. The cost per iteration is that of an LK iteration
+on one level. On a synthetic shift with gain 0.45 and offset 40, LK lands 3.6 px off on average,
+ECC 0.06 px (the 8-bit quantisation of the darker image).
+
+ECC can replace LK in the temporal tracking from the predicted pixel (`motion_prior.ecc`; window
+15 px, coarse to fine over the same pyramid levels as the predicted flow, accepted at ZNCC ≥
+`ecc_min_score` = 0.5) and in the left-right refinement (`stereo_ecc`; the matcher's ZNCC and gate
+checks unchanged). A bad prior still falls back to the full LK pyramid (section 17). **Both are off
+(opt-in) in the shipped configs**, for the results below.
+
+**Two flaws, found on a held-out sequence.** The first version (one level, ZNCC ≥ 0.8) made
+TUM-VI corridor 1, a sequence not used for any tuning, 2.5× worse than LK (0.18 → 0.45 m). The
+error was heading drift: −3.6° at the end against −1.8° with LK. It is not ECC's precision (on
+real frame pairs its forward-backward error is 0.02 px against LK's 0.01 px, with no mean bias),
+not exposure steps (ECC on only those frames, or on all but those, is as bad), and not wrong
+tracks (a forward-backward check does not help). Two causes:
+
+- *Basin.* A single level only has the basin of its window. From a start 3 px off, a quarter of
+  the corners on corridor 1 converge to a wrong optimum, biased towards the start (0.16 px on
+  average); one coarser level first brings that to 0.003 px. Rotations shift the prediction
+  error consistently, so this bias turns into a heading bias. (`alignEccPyramid`; corridor 1
+  0.45 → 0.34 m.)
+- *Acceptance.* ZNCC ≥ 0.8 drops faint, blurred points far down a corridor, which constrain the
+  heading most. At 0.5 the heading drift is LK's again (−1.9°); corridor 1 0.34 → 0.25 m (0.7:
+  0.31 m).
+
+**Results** (six starts each; magistrale 2 from frames 44 to 64; corridor 1 held out):
+
+| | room1 | room2 | room3 | magistrale 2 | corridor 1 | EuRoC V1_01 / V1_02 |
+|---|---|---|---|---|---|---|
+| **LK (stage 3, default)** | 0.043 ± 0.002 | 0.042 ± 0.002 | 0.055 ± 0.003 | 2.49 ± 0.11 | **0.18 ± 0.04** | **0.051 / 0.034** |
+| ECC, one level, ZNCC ≥ 0.8 | 0.034 ± 0.002 | 0.057 ± 0.001 | 0.027 ± 0.001 | 1.99 ± 0.14 | 0.45 ± 0.02 | 0.053 / 0.031 |
+| ECC, coarse to fine, ZNCC ≥ 0.5 | 0.032 ± 0.002 | 0.053 ± 0.001 | 0.028 ± 0.002 | 2.23 ± 0.21 | 0.25 ± 0.05 | 0.056 / 0.045 |
+| + review fixes (opt-in) | 0.033 ± 0.002 | 0.054 ± 0.001 | 0.029 ± 0.001 | 2.46 ± 0.24 | 0.27 ± 0.06 | |
+| ECC stereo only (LK temporal) | 0.044 ± 0.003 | 0.048 ± 0.002 | 0.058 ± 0.003 | 2.35 ± 0.16 | 0.25 ± 0.12 | |
+
+The review fixes (stereo ECC coarse to fine as well; a coarse level moves the start only if it
+matches at ZNCC ≥ `ecc_min_score`; patches near the border extended by replication instead of
+dropped) are correctness fixes; their effect is within noise on the rooms and corridor 1, and
+magistrale 2's 0.23 m loss is 1.8 standard errors. ECC halves the error on rooms 1 and 3, is level
+with LK on magistrale 2, and is worse on room 2 (error spread
+over the whole run, not a scale error), on corridor 1 (0.27 against 0.18 m) and on EuRoC. Its
+right-match share is higher (92 % against 84 %). With only rooms 1 and 3 clearly better and room 2,
+corridor 1 and EuRoC worse, it is opt-in until room 2 and corridor 1 are understood (the study's
+prototype showed the same room 2 loss).
 
 ---
 
 *Source references: `src/imu_propagator.cpp`, `src/msckf_math.cpp`, `src/schmidt_msckf.cpp`,
-`src/camera_model.cpp`, `src/guided_matcher.cpp`, `src/stereo_tracker.cpp`,
+`src/camera_model.cpp`, `src/guided_matcher.cpp`, `src/patch_aligner.cpp`, `src/stereo_tracker.cpp`,
 `include/ekf_vio/sequencer.hpp`, `include/ekf_vio/types.hpp`*

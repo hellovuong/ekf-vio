@@ -237,7 +237,9 @@ class SchmidtMsckf {
   // Number of calibration states in P (0 or msckf::kCalibDim) and their first column
   [[nodiscard]] int calibrationDim() const { return static_cast<int>(calib_dim_); }
   [[nodiscard]] Eigen::Index calibStart() const { return calib_start_; }
-  // IMU intrinsics: 0 or IMU_INTRINSICS_DIM states at columns ERR_DIM.., [m_g, d_a]
+  // IMU temperature that k_a is defined against [°C] (NaN before the first one)
+  [[nodiscard]] double temperatureReference() const { return propagator_.temperatureReference(); }
+  // IMU intrinsics: 0 or IMU_INTRINSICS_DIM states at columns ERR_DIM.., [m_g, d_a, k_a]
   static constexpr Eigen::Index kImuIntrinsicsStart = ERR_DIM;
   [[nodiscard]] int imuIntrinsicsDim() const { return static_cast<int>(imu_intr_dim_); }
   [[nodiscard]] Eigen::MatrixXd imuIntrinsicsCovariance() const {

@@ -11,9 +11,170 @@
   recovers an injected slope.
 - **Temperature input**: `EurocReader` interpolates an optional `mav0/imu0/temperature.csv` onto the
   IMU samples; `scripts/tumvi_temperature.py` reads it from the raw TUM-VI bags by HTTP range requests.
+- **Motion prior**: `ImuMeanPredictor` uses `k_a` too, with the filter's temperature reference
+  (`SchmidtMsckf::temperatureReference`), so the predicted flow and the filter share one IMU model.
 - **Off in `config/tumvi_room.yaml`**: estimated online, `k_a` x comes out 0.005–0.025 in the rooms
   (consistent with the study), but ATE and NEES do not change (rooms within ±10 %, mixed;
   magistrale 2 3.27 vs 3.28 m), because the bias random walk already follows the drift.
+
+## Unreleased: the start chooses its method (`initialization.mode: auto`)
+
+- **`initialization.mode: auto`**: the start at rest and the start in motion run side by side and
+  the filter starts at the first window either accepts. EuRoC from the first frame: at rest after
+  1 s, trajectory identical to `static`. TUM-VI rooms 1 and 2: in motion, identical to `dynamic`.
+  EuRoC started in flight (18 runs): in motion, ATE 0.052 / 0.036 / 0.053 m against 0.054 / 0.035 /
+  0.068 m from ground truth; rotation RPE 2 to 4 times higher in the first 10 s, equal afterwards.
+  The start in motion also accepts a window at rest (its tilt σ is then the accel-bias prior over
+  g); at rest the order is decided by time, 1 s before 2 s.
+- **Start at rest: velocity σ from the depth of the scene.** The image test passes a sideways
+  velocity up to `Z · max_feature_motion / (f · window)`; the velocity σ is now at least that,
+  with the median stereo depth. Unchanged below 9 m (EuRoC, TUM-VI): 0.02 m/s.
+- **`initialization.dynamic.gyro_bias_sigma`, `accel_bias_sigma`**: bias priors of the start in
+  motion. Unset, they are those of `initial_covariance` as before; `config/euroc.yaml` sets them
+  (0.05 rad/s, 0.2 m/s²) because its `initial_covariance` is written for ground-truth biases.
+- **`evaluate_init.py --imu`** checks the reference against the gyro (rotation over 0.2 s, gyro
+  bias taken from the same comparison) and gives the NEES with the reference's own error added,
+  by speed, and where the two agree within 0.5°; without `--imu`, also away from dropouts of the
+  reference. The large errors of TUM-VI room 2 (up to 2.9°) are errors of the motion-capture
+  orientation: it jumps by up to 3.1° against the gyro there, next to its dropouts, and not in
+  proportion to the rotation. At factor 10, by the tests without selection: tilt 0.72 to 0.85
+  (room 1) and 0.71 to 1.00 (room 2); velocity 0.93 to 1.04 and 1.30 to 1.41.
+- **Limits**: the velocity σ of the start in motion is up to 20 % small on room 2 at speeds above
+  0.6 m/s, unless the reference velocity has a noise of its own. On EuRoC its covariance is too
+  small (speed error over the predicted σ: at least 1.3 to 2.1); `pixel_sigma_scale` is calibrated
+  on TUM-VI only, and 20 does not improve the EuRoC trajectories.
+
+## Unreleased: start in motion without ground truth (`initialization.mode: dynamic`)
+
+- **`initialization.mode: dynamic`**: the filter starts from the first 2 s of tracked frames and IMU
+  readings in motion (`DynamicStart`). Default unchanged: the shipped configs keep `ground_truth`.
+- **`ImuPreintegrator`**: preintegrated IMU readings between frames (Forster et al., RSS 2015) as
+  the end state of the filter's own RK4 propagator started at identity with gravity off. Bias
+  Jacobians and covariance are blocks of the chained `Φ` and `Q`.
+- **`StereoWindow`**: frame poses of the window from the stereo tracks alone (bundle adjustment,
+  outlier pixels removed), with their covariance.
+- **`DynamicInitializer`**: gyro bias, velocities and gravity (linear), then a refinement with `‖g‖`
+  fixed and bias priors, with the poses held at their vision values. The residual noise keeps the
+  pose errors shared between frames. Refuses a wrong gravity magnitude, a poor fit (`χ²`), empty
+  intervals and non-finite input.
+- **`VisualInertialWindow`**: poses, velocities, gravity, biases and landmarks adjusted together,
+  started from the two above; gives the state and `P0`. Needed on real data: vision-only rotations
+  drift 13 mrad over a 2 s window of TUM-VI room 1, the gyro 5 mrad. Refuses a window where the
+  IMU adds more cost than its degrees of freedom allow (`fit_per_dof`, `χ²(6N − 11)`).
+- Both adjustments count as converged only when the Newton decrement is below 0.01 (within 0.1 σ
+  of the minimum), not when the loop merely stops.
+- **`euroc_runner --init-eval <csv>`** attempts a start every 0.2 s over a sequence without running
+  the filter; **`scripts/evaluate_init.py`** compares the attempts with ground truth (NEES of the
+  tilt and the body velocity with the full blocks of `P0`).
+- **Results** (`docs/ekf_vio_math.md` §11.2, §11.3). Simulation: both solvers consistent (NEES per
+  degree of freedom 0.95 to 1.37). TUM-VI against motion capture, 696 and 711 attempts: room 1
+  89 % accepted, tilt 0.33° median / 0.82° at 95 %, velocity 0.023 m/s median, NEES 0.90 (tilt) and
+  1.12 (velocity); room 2 (not used to choose `pixel_sigma_scale`) 92 %, 0.34° / 0.83°, 0.019 m/s,
+  NEES 1.35 and 2.31. ATE over six starts against a ground-truth start: room 1 0.043 against
+  0.043 m, room 2 0.041 against 0.041 m.
+- **Limits**: the vision noise is scaled by a factor (10) calibrated on room 1 and confirmed on
+  room 2 where the reference can be trusted (below). Rooms 3 to 6, EuRoC and a start with little
+  motion are not tested. An attempt takes 0.3 s.
+- `math::rotationToVertical()` (shared with `StaticInitializer`).
+
+## Unreleased: ECC patch alignment, opt-in (frontend stage 4)
+
+- **`alignEcc` / `alignEccPyramid`** (`patch_aligner.hpp`): enhanced correlation coefficient
+  alignment of a patch, translation only, invariant to gain and offset, coarse to fine over the
+  optical-flow pyramid. Under a synthetic 0.45× gain change it stays within 0.06 px where
+  Lucas-Kanade drifts 3.6 px.
+- Usable from the predicted pixel in temporal tracking (`tracker.motion_prior.ecc`, accepted at
+  `ecc_min_score`, 0.5) and in the left-right refinement (`tracker.stereo_ecc`). **Off (opt-in) in
+  the shipped configs**: the default output is unchanged.
+- **Trade-off** (`docs/ekf_vio_math.md` §20, six starts each): ECC is better on TUM-VI rooms 1
+  and 3 (0.043 → 0.033, 0.055 → 0.029 m), level on magistrale 2 (2.49 → 2.46 m), and worse on
+  room 2 (0.042 → 0.054 m), held-out corridor 1 (0.18 → 0.27 m) and EuRoC V1_01 / V1_02 (0.051 /
+  0.034 → 0.056 / 0.045 m).
+- Stereo ECC is coarse to fine too; a coarse level moves the start only if it matches; patches near
+  the border are extended by replication instead of dropped.
+- Two flaws found on corridor 1 and fixed before that measurement: single-level ECC converged to a
+  wrong optimum from starts 3 px or more off (biased towards the start), and a ZNCC threshold of
+  0.8 dropped faint distant points that hold the heading; together they doubled the yaw drift
+  (corridor 1 0.45 m).
+
+## Unreleased: predicted stereo matches and an edge-weighted gate (frontend stage 3)
+
+- **Predicted range seeds**: a tracked feature's inverse range is moved to the new frame,
+  `λ' = λ / ‖R b + λ t‖`, before it seeds the left-right match.
+- **Direct refinement** (`tracker.stereo_direct_seed`): a seeded match starts the 2-D
+  refinement at its curve point without the ZNCC search; if that fails it searches the seed's
+  ±30 % window in the same call. Seeds are moved only when the prior was trusted (no bad-prior
+  or gate fallback). Pyramids of both images are built once per frame and shared
+  (`matchLeftToRight` takes them optionally).
+- **Left-only retry** (`tracker.stereo_retry_interval`): a track without a right match searches
+  the whole curve every n-th frame (5 on TUM-VI) instead of every frame.
+- **Edge-weighted gate** (`tracker.motion_prior.gate_plane`): the epipolar-arc gate's whole
+  threshold is multiplied by `c²`, `c = max(min cos θ of the two rays, 0.2)`. This down-weights
+  fisheye edge tracks and is tighter than RANSAC there (not an equivalent of it); rays beyond
+  78.5° are tested with the tightest threshold. On TUM-VI the gate (`gate: true`) now replaces
+  RANSAC; EuRoC keeps RANSAC. `StereoTracker::TrackStats` gains `stereo_skipped`.
+- **Result** (`docs/ekf_vio_math.md` §19, with an ablation of the edge scaling): TUM-VI magistrale 2
+  3.19 ± 0.30 → 2.49 ± 0.11 m, held-out corridor 1 0.22 ± 0.13 → 0.18 ± 0.04 m, rooms 1–3
+  0.036 / 0.044 / 0.052 → 0.043 / 0.042 / 0.055 m, RPE trans 0.72 → 0.69 cm; tracking on room 1
+  17.2 → 12.4 ms. EuRoC unchanged.
+
+## Unreleased: keypoint distribution (frontend stage 2)
+
+- **Grid detection** (`tracker.grid`, on in both shipped configs): every frame the best corner of
+  each empty 24 px cell, from FAST at threshold 7 so weak-texture cells take part, ranked by the
+  Shi-Tomasi score (smaller eigenvalue of the gradient matrix, which bounds the aligner's
+  sub-pixel error), at most 2 per cell and 8 px from every other point. Off: the previous
+  detector (strongest corners when fewer than `max_features / 2` are tracked).
+- **Result** (`docs/ekf_vio_math.md` §18): TUM-VI rooms 1–3, six starts, ATE 0.073 / 0.063 / 0.078
+  → 0.036 / 0.044 / 0.052 m, RPE trans 0.92 → 0.72 cm; magistrale 2 3.47 ± 0.57 → 3.19 ± 0.30 m;
+  EuRoC V1_01 0.076 → 0.051 m, V1_02 0.061 → 0.034 m.
+- **Cost:** tracking time about triples (5.9 → 17.2 ms on room 1: more stereo searches; RANSAC at its iteration limit in
+  frames after auto-exposure steps). Stages 3 and 4 target it.
+
+## Unreleased: motion prior for the tracker (frontend stage 1)
+
+- **Predicted optical flow.** The runner predicts the left camera's motion from the filter state
+  and the IMU readings up to the new exposure (`ImuMeanPredictor`, `cameraMotion`) and calls
+  `StereoTracker::setMotionPrior` before each frame. Each feature's flow starts at
+  `π(R b + λ t)` (its ray `b`, inverse range `λ`), 0.12 px median from where it lands against
+  13 px from the previous pixel, so it runs with a 15 px window and one pyramid level above the
+  base. The current image's pyramid is built once and reused as the previous one.
+- **Epipolar-arc gate** (`tracker.motion_prior.gate`, off by default): rejects tracks by the angle
+  of their new ray from the arc `(R b + λ t)/‖·‖`, `λ ∈ [0, 1/r_min]`, instead of the
+  essential-matrix RANSAC, with a RANSAC fallback for a frame where fewer than half pass. Off
+  because on magistrale 2 it keeps fisheye edge tracks that RANSAC drops (3.19 → 4.06 m).
+- **Result** (`docs/ekf_vio_math.md` §17): TUM-VI rooms 1–3, mean of six starts, ATE 0.081 / 0.059 /
+  0.099 → 0.071 / 0.063 / 0.076 m, RPE trans 1.05 → 0.91 cm, spread over starts down in rooms 1 and
+  3; tracker 6.6 → 5.8 ms per frame. EuRoC V1_01 and V1_02 slightly better on every metric.
+  `tracker.motion_prior.enabled: false` reproduces the previous output exactly.
+- **Bad prior fallback** (`tracker.motion_prior.min_tracked_ratio`): when fewer than half of the
+  previous points survive the predicted flow and the outlier test, all points are tracked again
+  without the prediction (full window and pyramid) and tested with RANSAC, and the result with
+  more inliers is kept, so the front end does not depend on the filter's health. Counted in the
+  run summary.
+- **Gate width** gains the rotation error of a time-offset error, `f |ω| σ_td`
+  (`gate_sigma_td`, 1 ms).
+- **`MotionPriorSource`** (library) keeps the bookkeeping of which frame the filter state belongs
+  to, with unit tests for the updated, lagging and dropped-frame cases; the runner only forwards
+  events to it. `ImuPropagator::propagateMean` integrates the mean without Φ, Q_d and Γ.
+- **Behaviour changes.** A point that optical flow places outside the image is now lost, with or
+  without the prior (OpenCV keeps points up to one window outside). A config without a
+  `tracker.motion_prior` block keeps the prior off; both shipped configs turn it on.
+
+## Unreleased: start from rest without ground truth
+
+- **`StaticInitializer`** (`initialization.mode: static`): the first state and `P0` from a 1 s
+  window at rest. Tilt from the mean accelerometer reading, gyro bias from the mean gyro reading,
+  zero velocity. `P0` keeps the tilt and accel-bias correlation (`P_θ,ba = [ẑ]× P_ba / g`); the
+  variances of the means are measured from ten sub-window means, so rotor vibration is covered.
+  Rest is detected by the camera (median feature displacement) and confirmed by the IMU means
+  (`docs/ekf_vio_math.md` §11.1).
+- **Default unchanged**: the shipped configs keep `mode: ground_truth`.
+- **Results**: simulation, 1000 starts: tilt RMS 0.585° (predicted 0.584°), mean NEES 7.09 for
+  8 degrees of freedom (7.02 expected). EuRoC ATE over 11 start frames, from rest against the
+  ground-truth start: V1_01 0.082 ± 0.008 / 0.078 ± 0.010 m, V1_02 0.075 ± 0.006 / 0.070 ± 0.004 m,
+  V2_01 0.079 ± 0.025 / 0.079 ± 0.027 m.
+- A start in motion (TUM-VI) is not covered yet.
 
 ## Unreleased: cost of first estimates (FEJ++ phase 2, diagnostics only)
 

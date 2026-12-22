@@ -85,6 +85,10 @@ class ImuPropagator {
   // LinPoint); lin must stay the same for the whole run.
   Transition propagate(ImuState& x, const ImuData& imu, double dt, const LinPoint& lin);
 
+  // The nominal-state part of propagate() alone (same RK4 stages, same result to rounding):
+  // no Φ, Q_d or Γ.  For predictions that need the mean only.
+  void propagateMean(ImuState& x, const ImuData& imu, double dt);
+
   // First-estimates form of the θ column of Φ for a step x0 → x1:
   //   Φ_θθ = R1ᵀ R0
   //   Φ_vθ = −[v1 − v0 − g dt]× R0
@@ -100,9 +104,18 @@ class ImuPropagator {
   // Forget the buffered previous reading (next step uses zero-order hold).  The temperature
   // reference stays: k_a is defined against it for the whole run.
   void reset() { has_prev_imu_ = false; }
+  // Use `m` as the reading at the start of the next step (its timestamp is the start time).
+  void setPreviousReading(const ImuData& m) {
+    prev_imu_ = m;
+    has_prev_imu_ = true;
+  }
 
   // ΔT of a reading against the reference (the first temperature seen); 0 without a temperature
   [[nodiscard]] double temperatureDelta(const ImuData& imu) const;
+  // The reference itself (NaN before the first temperature).  Another propagator that uses the
+  // same k_a needs the same reference.
+  [[nodiscard]] double temperatureReference() const { return temp_ref_; }
+  void setTemperatureReference(double celsius) { temp_ref_ = celsius; }
 
   // Continuous-time error-state Jacobian F (18×18) at rotation R, for the corrected
   // readings omega_c = (I + D_g)(ω_meas − b_g) and a_c = (I + D_a)(a_meas − b_a).

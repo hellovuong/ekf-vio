@@ -5,7 +5,10 @@
 
 #include "ekf_vio/guided_matcher.hpp"
 
+#include "ekf_vio/stereo_tracker.hpp"
+
 #include <opencv2/imgproc.hpp>
+#include <opencv2/video/tracking.hpp>
 
 #include <cmath>
 #include <gtest/gtest.h>
@@ -168,6 +171,102 @@ TEST(GuidedMatcherTest, MatchesTexturedPlaneThroughFisheyeModels) {
   }
 }
 
+// Direct seeding (no ZNCC search) from a seed 10 % off, with the pyramids built once outside
+// the call: as accurate as the search.  A seed far off (×3) lands outside the refinement's
+// reach: those matches fail the checks instead of being accepted at the wrong pixel.
+TEST(GuidedMatcherTest, DirectSeedFromSharedPyramids) {
+  const StereoRig rig = tumviRig();
+  const PlaneScene scene(rig);
+  std::vector<Eigen::Vector2d> left_px;
+  std::vector<Eigen::Vector2d> truth;
+  std::vector<double> seeds;
+  for (int v = 120; v <= 390; v += 18) {
+    for (int u = 120; u <= 390; u += 18) {
+      const Eigen::Vector2d uv(u + 0.37, v + 0.61);
+      Eigen::Vector3d P;
+      Eigen::Vector2d uv_r;
+      if (!scene.hit(rig, 0, uv, P) || !rig.cam1.project(rig.T_c1_c0 * P, uv_r)) continue;
+      left_px.push_back(uv);
+      truth.push_back(uv_r);
+      seeds.push_back((left_px.size() % 2 == 0 ? 1.1 : 0.9) / P.norm());
+    }
+  }
+  ASSERT_GT(left_px.size(), 150U);
+  ekf_vio::GuidedMatchParams params;
+  params.direct_seed = true;
+  std::vector<cv::Mat> lp;
+  std::vector<cv::Mat> rp;
+  cv::buildOpticalFlowPyramid(scene.left, lp, cv::Size(21, 21), 3);
+  cv::buildOpticalFlowPyramid(scene.right, rp, cv::Size(params.lk_win, params.lk_win),
+                              params.lk_levels);
+  const Eigen::Matrix<double, 6, 6> P_S = Eigen::Matrix<double, 6, 6>::Identity() * 1e-8;
+  const auto near = ekf_vio::matchLeftToRight(scene.left, scene.right, rig, left_px, seeds, &P_S,
+                                              params, &lp, &rp);
+  double sum2 = 0.0;
+  int ok = 0;
+  for (std::size_t i = 0; i < near.size(); ++i) {
+    if (!near[i].ok) continue;
+    sum2 += (near[i].uv_r - truth[i]).squaredNorm();
+    ++ok;
+  }
+  EXPECT_GT(ok, static_cast<int>(0.9 * static_cast<double>(near.size())));
+  EXPECT_LT(std::sqrt(sum2 / std::max(ok, 1)), 0.1);
+
+  for (auto& s : seeds)
+    s *= 3.0;
+  const auto far = ekf_vio::matchLeftToRight(scene.left, scene.right, rig, left_px, seeds, &P_S,
+                                             params, &lp, &rp);
+  int far_ok = 0;
+  for (std::size_t i = 0; i < far.size(); ++i) {
+    if (far[i].ok) {
+      ++far_ok;
+      EXPECT_LT((far[i].uv_r - truth[i]).norm(), 0.5);
+    }
+  }
+  // The seed window around a 3× seed misses the true range: a direct start that fails stays
+  // unmatched (a handful converge from 25 px)
+  EXPECT_LT(far_ok, static_cast<int>(far.size() / 10));
+}
+
+// A direct seed whose refinement fails searches its seed window instead: every point the
+// windowed search matches, the direct one matches too (it is never worse).
+TEST(GuidedMatcherTest, FailedDirectSeedSearchesTheWindow) {
+  const StereoRig rig = tumviRig();
+  const PlaneScene scene(rig);
+  std::vector<Eigen::Vector2d> left_px;
+  std::vector<double> seeds;
+  for (int v = 120; v <= 390; v += 18) {
+    for (int u = 120; u <= 390; u += 18) {
+      const Eigen::Vector2d uv(u + 0.37, v + 0.61);
+      Eigen::Vector3d P;
+      Eigen::Vector2d uv_r;
+      if (!scene.hit(rig, 0, uv, P) || !rig.cam1.project(rig.T_c1_c0 * P, uv_r)) continue;
+      left_px.push_back(uv);
+      seeds.push_back(3.0 / P.norm());  // 25 px from the match on the curve
+    }
+  }
+  ekf_vio::GuidedMatchParams windowed;
+  windowed.seed_window = 0.8;  // reaches the true range, a third of the seed
+  ekf_vio::GuidedMatchParams direct = windowed;
+  direct.direct_seed = true;
+  const Eigen::Matrix<double, 6, 6> P_S = Eigen::Matrix<double, 6, 6>::Identity() * 1e-8;
+  const auto a =
+      ekf_vio::matchLeftToRight(scene.left, scene.right, rig, left_px, seeds, &P_S, windowed);
+  const auto b =
+      ekf_vio::matchLeftToRight(scene.left, scene.right, rig, left_px, seeds, &P_S, direct);
+  int na = 0;
+  int nb = 0;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    na += a[i].ok ? 1 : 0;
+    nb += b[i].ok ? 1 : 0;
+    if (a[i].ok) {
+      EXPECT_TRUE(b[i].ok) << i;
+    }
+  }
+  EXPECT_GT(na, static_cast<int>(0.9 * static_cast<double>(a.size())));
+  EXPECT_GE(nb, na);
+}
+
 // A wrong left-right transform with a tight covariance must not lose every match: the gate
 // never drops below 1 px, and a confidently wrong rotation of 0.4 px is still matched.
 TEST(GuidedMatcherTest, GateNeverBelowOnePixel) {
@@ -211,4 +310,38 @@ TEST(GuidedMatcherTest, SamplingStopsAtCurveJumps) {
     }
   }
   RecordProperty("jumps", std::to_string(jumps));
+}
+
+// A tracked feature without a range searches the whole curve every stereo_retry_interval frames
+// and stays left-only in between; new corners always search.
+TEST(StereoTrackerRetry, RangelessTracksSearchEveryNthFrame) {
+  const StereoRig rig = tumviRig();
+  const PlaneScene scene(rig);
+  const cv::Mat blank(scene.right.size(), CV_8U, cv::Scalar(0));  // nothing to match
+  const ekf_vio::StereoCamera cam{.fx = 190.97,
+                                  .fy = 190.97,
+                                  .cx = 254.93,
+                                  .cy = 256.90,
+                                  .baseline = 0.101,
+                                  .T_cam_imu = Sophus::SE3d()};
+  ekf_vio::StereoTracker::Params p;
+  p.stereo_retry_interval = 5;
+  ekf_vio::StereoTracker tracker(cam, p);
+  std::vector<int> skipped;
+  std::vector<int> mono;
+  for (int k = 0; k < 7; ++k) {
+    tracker.setRig(rig, nullptr);
+    const auto features = tracker.track(scene.left, blank);
+    skipped.push_back(tracker.lastStats().stereo_skipped);
+    mono.push_back(tracker.lastStats().mono);
+    ASSERT_FALSE(features.empty());
+  }
+  // Frame 0 searches its new corners; frames 1 to 4 skip them; frame 5 searches them again
+  EXPECT_EQ(skipped[0], 0);
+  for (int k = 1; k <= 4; ++k) {
+    EXPECT_GT(skipped[k], 0) << k;
+    EXPECT_GE(skipped[k], mono[k] * 9 / 10) << k;  // nearly every left-only track waited
+  }
+  EXPECT_LT(skipped[5], skipped[4] / 10);
+  EXPECT_GT(skipped[6], 0);
 }

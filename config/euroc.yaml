@@ -65,6 +65,29 @@ tracker:
   use_lk_stereo:      false  # true = LK optical-flow stereo; false = ZNCC patch matching (default)
   ransac_thresh_px:     1.0   # E-matrix RANSAC inlier threshold (px)
   epipolar_thresh_px: 3.0   # max vertical disparity for rectified stereo (px)
+  grid:                       # keypoint distribution (docs/ekf_vio_math.md §18)
+    enabled:          true      # every frame, best corner of each empty cell (off: strongest
+                                # corners only when fewer than max_features / 2 are tracked)
+    cell:             24        # cell size (px)
+    fast_threshold:   7         # FAST threshold of the grid pass: weak-texture cells too
+    max_per_cell:     2
+    min_distance:     8.0       # px from every tracked or chosen corner
+    shi_tomasi:       true      # rank corners by the smaller gradient eigenvalue
+  motion_prior:               # camera motion predicted by the filter (docs/ekf_vio_math.md §17)
+    enabled:          true
+    lk_win_size:      15        # optical flow window when it starts at the predicted pixel (px)
+    lk_max_level:     1         # pyramid levels above the base when it starts there
+    gate:             false     # true: the gate below replaces the essential-matrix RANSAC
+    gate_plane:       true      # edge weighting of the gate; no effect while gate is false
+    ecc:              false     # opt-in: track from the prediction by ECC (gain-invariant) (§20)
+    ecc_min_score:    0.5       # ZNCC an ECC track needs; stricter drops faint distant points
+    gate_px:          1.0       # outlier gate: angle from the predicted epipolar arc, in px at f
+                                # (with gate_plane, times cos²θ: tighter at the edge)
+    gate_sigma_t:     0.003     # m, translation error of the prediction: gate + f λ σ_t
+    gate_sigma_td:    0.001     # s, time-offset error, as rotation error: gate + f |ω| σ_td
+    min_inlier_ratio: 0.5       # fewer tracks pass the gate: essential-matrix RANSAC this frame
+    min_tracked_ratio: 0.5      # fewer tracks survive the predicted flow and the outlier test:
+                                # the prior is suspect, track all points again without it
 
 # ── Initial Covariance (diagonal blocks, variances) ───────────
 # The EuRoC runner initialises from the ground-truth state (pose, velocity and
@@ -80,3 +103,28 @@ initial_covariance:
   gyro_bias:   1.0e-6    # ~1e-3 rad/s
   accel_bias:  1.0e-4    # ~0.01 m/s^2
   gyro_scale:  2.5e-5    # 0.5 %, always estimated from zero
+
+# ── Initialisation ────────────────────────────────────────────
+# ground_truth: first state from the dataset's ground truth, P0 from initial_covariance.
+# static:       first state and P0 from a window at rest (docs/ekf_vio_math.md §11.1).
+#               Position, yaw and gyro-scale variances still come from initial_covariance.
+# dynamic:      from the first 2 s in motion (§11.3).
+# auto:         static and dynamic side by side; the first window either accepts (§11.4).
+initialization:
+  mode: ground_truth
+  static:
+    window:             1.0   # s at rest before the filter starts
+    max_feature_motion: 1.0   # px, median feature displacement over the window. With the
+                              # rotors on it is 0.1-1.3 px at rest and above 2 px once moving
+    min_features:       10    # features tracked through the window (V1_02 has 12-14)
+    max_gyro_spread:    0.02  # rad/s, σ of the 0.1 s means (at rest ≤ 0.013, moving ≥ 0.03)
+    max_accel_spread:   0.15  # m/s², σ of the 0.1 s means (at rest ≤ 0.12)
+    max_gravity_error:  0.5   # m/s², |mean accel norm − g|
+    velocity_sigma:     0.02  # m/s, velocity the image test leaves open, at least (more when
+                              # the scene is beyond 9 m, §11.4)
+    accel_bias_sigma:   0.2   # m/s², prior of the accel bias: the turn-on bias spread of the
+                              # ADIS16448 (20 mg). Sets the tilt σ (1.17°)
+  dynamic:                    # modes dynamic and auto (docs/ekf_vio_math.md §11.3)
+    gyro_bias_sigma:    0.05  # rad/s, prior of the gyro bias: the turn-on bias spread of the
+                              # ADIS16448 (3 deg/s). The sequences have up to 0.08
+    accel_bias_sigma:   0.2   # m/s², as for the start at rest

@@ -172,6 +172,47 @@ double ImuPropagator::temperatureDelta(const ImuData& imu) const {
   return imu.temperature - temp_ref_;
 }
 
+void ImuPropagator::propagateMean(ImuState& x, const ImuData& imu, double dt) {
+  if (has_prev_imu_) {
+    const double span = imu.timestamp - prev_imu_.timestamp;
+    if (span <= 0.0 || std::abs(span - dt) > 1e-3) has_prev_imu_ = false;
+  }
+  if (std::isnan(temp_ref_) && std::isfinite(imu.temperature)) temp_ref_ = imu.temperature;
+  const Eigen::Matrix3d Tg = Eigen::Matrix3d::Identity() + gyroMatrix(x.s_g, x.m_g);
+  const Eigen::Matrix3d Ta = Eigen::Matrix3d::Identity() + accelMatrix(x.d_a);
+  const ImuData& first = has_prev_imu_ ? prev_imu_ : imu;
+  const Eigen::Vector3d w1 = Tg * (first.gyro - x.b_g);
+  const Eigen::Vector3d w4 = Tg * (imu.gyro - x.b_g);
+  const Eigen::Vector3d a1 = Ta * (first.accel - x.b_a - (temperatureDelta(first) * x.k_a));
+  const Eigen::Vector3d a4 = Ta * (imu.accel - x.b_a - (temperatureDelta(imu) * x.k_a));
+  const Eigen::Vector3d a2 = 0.5 * (a1 + a4);
+  const Eigen::Vector3d omega_mid = 0.5 * (w1 + w4);
+  const Eigen::Vector3d grav = g();
+
+  const Eigen::Vector3d p0 = x.T_wb.translation();
+  const Eigen::Vector3d v0 = x.v;
+  const Sophus::SO3d R0 = x.T_wb.so3();
+  const Sophus::SO3d R_mid = R0 * Sophus::SO3d::exp(omega_mid * 0.5 * dt);
+  const Sophus::SO3d R_end = R0 * Sophus::SO3d::exp(omega_mid * dt);
+
+  // The four RK4 stages of propagate(): ṗ = v, v̇ = R a + g
+  const Eigen::Vector3d& dp1 = v0;
+  const Eigen::Vector3d dv1 = (R0.matrix() * a1) + grav;
+  const Eigen::Vector3d dp2 = v0 + (0.5 * dt * dv1);
+  const Eigen::Vector3d dv2 = (R_mid.matrix() * a2) + grav;
+  const Eigen::Vector3d dp3 = v0 + (0.5 * dt * dv2);
+  const Eigen::Vector3d& dv3 = dv2;  // same rotation and reading as stage 2
+  const Eigen::Vector3d dp4 = v0 + (dt * dv3);
+  const Eigen::Vector3d dv4 = (R_end.matrix() * a4) + grav;
+
+  constexpr double k1_6 = 1.0 / 6.0;
+  x.T_wb.translation() = p0 + (dt * k1_6 * (dp1 + (2.0 * dp2) + (2.0 * dp3) + dp4));
+  x.v = v0 + (dt * k1_6 * (dv1 + (2.0 * dv2) + (2.0 * dv3) + dv4));
+  x.T_wb.so3() = R_end;
+  prev_imu_ = imu;
+  has_prev_imu_ = true;
+}
+
 void ImuPropagator::applyFirstEstimates(ImuMat& Phi, const ImuState& x0, const ImuState& x1,
                                         double dt, const Eigen::Vector3d& g) {
   const Eigen::Matrix3d R0 = x0.T_wb.rotationMatrix();
