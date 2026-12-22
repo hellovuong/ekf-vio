@@ -54,6 +54,21 @@ TEST(ConfigTest, ShippedConfigsLoadWithoutWarning) {
   EXPECT_EQ(tumvi.camera.cam1.model, "equidistant");
 }
 
+// tumvi_refit.yaml is tumvi_room.yaml with another right camera: a parameter changed in one of the
+// two files only is an error
+TEST(ConfigTest, TumviRefitDiffersInRightCameraOnly) {
+  const std::filesystem::path dir(kConfigDir);
+  EXPECT_EQ(logOfLoading((dir / "tumvi_refit.yaml").string()), "");
+  YAML::Node room = YAML::LoadFile((dir / "tumvi_room.yaml").string());
+  YAML::Node refit = YAML::LoadFile((dir / "tumvi_refit.yaml").string());
+  EXPECT_NE(YAML::Dump(room["camera"]["cam1"]), YAML::Dump(refit["camera"]["cam1"]));
+  for (YAML::Node* root : {&room, &refit}) {
+    (*root)["camera"].remove("cam1");
+    (*root)["camera"].remove("T_BS1");
+  }
+  EXPECT_EQ(YAML::Dump(room), YAML::Dump(refit));
+}
+
 // The shipped configs start from ground truth; `initialization.mode: static` selects the rest
 // window and an unknown mode is an error.
 TEST(ConfigTest, InitializationMode) {

@@ -1,0 +1,162 @@
+# ============================================================
+# EKF-VIO configuration for TUM-VI (512x512 fisheye), refitted right camera
+#
+# config/tumvi_room.yaml with another calibration of cam1 and of the left-right
+# rotation (T_BS1).  Everything else is the same (ConfigTest checks it).
+#
+# With the dataset's calibration the left-right disparity is off by an amount
+# that depends on the image column, up to 0.13 px, and a left-right rotation
+# cannot absorb that.  The refit compares the disparity with the depth from
+# camera motion, on slides 1-3 and magistrales 1, 4 and 6.
+#
+# The refit uses images and ground truth of TUM-VI itself.  For a comparison
+# with published systems use config/tumvi_room.yaml.
+# ============================================================
+
+# ── Stereo Camera (raw fisheye) ───────────────────────────────
+camera:
+  image_width:  512
+  image_height: 512
+
+  cam0:
+    model: equidistant
+    fx: 190.97847715128717
+    fy: 190.9733070521226
+    cx: 254.93170605935475
+    cy: 256.8974428996504
+    distortion: [0.0034823894022493434, 0.0007150348452162257, -0.0020532361418706202, 0.00020293673591811182]
+
+  cam1:   # refitted
+    model: equidistant
+    fx: 190.40036038798206
+    fy: 190.3057526265086
+    cx: 252.5531672007257
+    cy: 254.63555900193816
+    distortion: [0.005851057806209966, -0.0057198006473792576, 0.004757633575814869, -0.002156335860579633]
+
+  # T_BS = sensor→body (EuRoC convention), row-major 4×4, from dso/camchain.yaml:
+  # T_BS0 = T_cam0_imu⁻¹; T_BS1 with the refitted left-right rotation, baseline unchanged
+  T_BS0: [ -0.9995250378696754, 0.007501918507405213, -0.02989013031643313, 0.04557483564969807,
+          0.02961534388586324, -0.03439736061393148, -0.9989693453701762, -0.07116180183799713,
+          -0.008522328211654747, -0.9993800792498841, 0.03415885127385621, -0.04468125411714442,
+          0, 0, 0, 1 ]
+
+  T_BS1: [ -0.9995066119647893, 0.008225870769197825, -0.030312830431266074, -0.05545578372964027,
+          0.030413779932217746, 0.012437892256735729, -0.999460004615714, -0.06923857637136684,
+          -0.007844401118049937, -0.9998888107616247, -0.012681935372838238, -0.047465165193046846,
+          0, 0, 0, 1 ]
+
+# ── IMU noise (inflated values from the dataset's dso/imu_config.yaml) ──
+imu:
+  noise_gyro:  1.6e-4       # rad/s/√Hz
+  noise_accel: 2.8e-3       # m/s²/√Hz
+  gyro_walk:   2.2e-5       # rad/s²/√Hz
+  accel_walk:  8.6e-4       # m/s³/√Hz
+  gyro_scale_walk: 1.0e-5   # 1/s/√Hz, scale drift (temperature); see ekf_vio_math.md 5.1
+  gravity:     9.8077       # m/s², TUM-VI (Munich); default 9.81
+  frequency:   200.0        # Hz
+
+# ── Estimator (Schmidt-MSCKF) ─────────────────────────────────
+estimator:
+  sigma_pixel:      1.0     # measurement noise per component of [u_l, v_l, u_r, v_r] (pixels).
+                            # Tracker error 0.28-0.40 px, but correlated over 4-6 frames.
+                            # 1.0 had the best NEES of {0.5, 0.75, 1.0} on rooms 1-3.
+  max_keyframes:    10      # keyframes in the window, besides the 2 newest frames.
+                            # 10 halves the magistrale 2 yaw error (13.2 -> 3.9 deg)
+  keyframe_min_overlap:  0.7   # new keyframe when fewer of the last one's features are tracked
+  keyframe_min_parallax: 10.0  # new keyframe above this median parallax, rotation removed (px)
+  keyframe_max_interval: 1.0   # new keyframe at least this often (s)
+  min_track_length: 3       # observations needed before a feature track is used
+  gate_rms_px:      0.8     # reject tracks with a nullspace-residual RMS above this (pixels):
+                            # occlusion-edge tracks that pass the chi-square gate
+  max_landmarks:    0       # Schmidt landmarks off: their fixed means absorb the same
+                            # edge errors; rooms 1-3 within 10 % without them
+
+# ── Feature Tracker ───────────────────────────────────────────
+tracker:
+  max_features:      300
+  fast_threshold:    20
+  lk_win_size:       21
+  lk_max_level:      3
+  min_disparity:        1.0   # pixels (pinhole pairs only; unused for the fisheye pair)
+  max_disparity:      200.0   # pixels (pinhole pairs only; unused for the fisheye pair)
+  ransac_thresh_px:     1.0   # E-matrix RANSAC inlier threshold (px, on normalised rays)
+  min_zncc:             0.8   # lowest ZNCC of an accepted left-right match
+  stereo_direct_seed:   true  # a track with a range: refine from its predicted curve point,
+                              # no ZNCC search (docs/ekf_vio_math.md §19)
+  stereo_retry_interval: 5    # a track without a right match (or one beyond 30 m) searches the
+                              # whole curve every 5 frames
+  stereo_ecc:           false # opt-in: left-right refinement by ECC (gain-invariant) (§20)
+  max_detect_theta:     1.2   # rad: detect within 69° of the axis (better than 57° and 83° on the rooms)
+  grid:                       # keypoint distribution (docs/ekf_vio_math.md §18)
+    enabled:          true      # every frame, best corner of each empty cell (off: strongest
+                                # corners only when fewer than max_features / 2 are tracked)
+    cell:             24        # cell size (px)
+    fast_threshold:   7         # FAST threshold of the grid pass: weak-texture cells too
+    max_per_cell:     2
+    min_distance:     8.0       # px from every tracked or chosen corner
+    shi_tomasi:       true      # rank corners by the smaller gradient eigenvalue
+  motion_prior:               # camera motion predicted by the filter (docs/ekf_vio_math.md §17)
+    enabled:          true
+    lk_win_size:      15        # optical flow window when it starts at the predicted pixel (px)
+    lk_max_level:     1         # pyramid levels above the base when it starts there
+    gate:             true      # true: the gate below replaces the essential-matrix RANSAC
+    gate_plane:       true      # whole threshold times cos²θ: down-weights fisheye edge tracks,
+                                # tighter than RANSAC there (docs/ekf_vio_math.md §19)
+    ecc:              false     # opt-in: track from the prediction by ECC, coarse to fine (§20);
+                                # better on rooms 1 and 3, worse on room 2 and corridor 1
+    ecc_min_score:    0.5       # ZNCC an ECC track needs; stricter drops faint distant points
+    gate_px:          1.0       # outlier gate: angle from the predicted epipolar arc, in px at f
+                                # at the image centre (times cos²θ with gate_plane)
+    gate_sigma_t:     0.003     # m, translation error of the prediction: gate + f λ σ_t
+    gate_sigma_td:    0.001     # s, time-offset error, as rotation error: gate + f |ω| σ_td
+    min_inlier_ratio: 0.5       # fewer tracks pass the gate: essential-matrix RANSAC this frame
+    min_tracked_ratio: 0.5      # fewer tracks survive the predicted flow and the outlier test:
+                                # the prior is suspect, track all points again without it
+
+# ── Initial Covariance (diagonal blocks, variances) ───────────
+# The runner starts from the ground-truth pose and velocity, which are tight.
+# The biases are not: prepare_tumvi.py writes zero biases into the ground
+# truth (the mocap does not estimate them), while the real accelerometer bias
+# is about 0.03-0.05 m/s^2. Their variances therefore stay loose.
+initial_covariance:
+  position:    1.0e-6    # ~1 mm
+  velocity:    1.0e-4    # ~1 cm/s
+  orientation: 1.0e-6    # ~0.06 deg
+  gyro_bias:   1.0e-4    # ~0.01 rad/s
+  accel_bias:  1.0e-2    # ~0.1 m/s^2
+  gyro_scale:  2.5e-5    # 0.5 %, always estimated from zero
+
+# ── Online calibration ────────────────────────────────────────
+# Each block: fixed (config value), consider (its uncertainty is used, the
+# value never moves) or estimate.  Zero process noise; priors in the
+# estimator (CalibrationParams).
+#
+# Estimated: IMU intrinsics, left camera <- IMU, right camera <- left camera and
+# the time offset.  The right camera <- IMU transform is their composition, so
+# the rig stays one rigid body by construction.  The left-to-right matcher
+# reads the current left-right estimate, and its gate follows that estimate's
+# covariance.  Camera intrinsics and distortion stay at the calibration.
+calibration:
+  imu_intrinsics:    estimate
+  imu_extrinsics:    estimate
+  stereo_extrinsics: estimate
+  time_offset:       estimate
+  intrinsics:        fixed
+  distortion:        fixed
+
+# ── First state of the filter ─────────────────────────────────
+# ground_truth: from the sequence's ground truth (default).
+# dynamic:      from the first 2 s in motion, without ground truth (ekf_vio_math.md 11.3).
+#               The bias priors are those of initial_covariance unless
+#               dynamic.gyro_bias_sigma and dynamic.accel_bias_sigma are set.
+# auto:         static and dynamic side by side; the first window either accepts (11.4).
+initialization:
+  mode: ground_truth
+  dynamic:
+    window:             2.0   # s of frames and IMU readings
+    retry_every:        4     # frames between attempts until a window is accepted
+    max_tilt_sigma_deg: 1.5   # refuse above this predicted tilt σ
+    max_velocity_sigma: 0.1   # m/s, refuse above this predicted velocity σ
+    pixel_sigma_scale:  10.0  # vision noise of the joint adjustment over the noise measured in
+                              # the window; calibrated on room 1 (docs/ekf_vio_math.md §11.3)

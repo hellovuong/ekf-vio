@@ -186,6 +186,29 @@ Sources: [1] [OpenVIO, Table IV](https://arxiv.org/abs/2610.41671) ·
 [5] [Sphere-VIO, Table II](https://arxiv.org/abs/2606.29910) ·
 [6] [TUM VI benchmark, Table IV](https://arxiv.org/abs/1804.06120)
 
+### TUM-VI — refitted right camera
+
+With the dataset's calibration the left-right disparity is off by an amount that depends on the image
+column, up to 0.13 px. `config/tumvi_refit.yaml` is `config/tumvi_room.yaml` with a refitted right camera
+(vertical centre −0.28 px, focal length −0.02 % / −0.07 %, distortion) and left-right rotation. ATE ratio, refitted over
+dataset calibration, geometric mean with 95 % bootstrap interval, `initialization.mode: auto`, one run each:
+
+| | Sequences | Ratio | Better on |
+|---|---|---|---|
+| Rooms | 6 | 0.79 (0.73–0.85) | 6 |
+| Corridors | 5 | 0.97 (0.68–1.54) | 3 |
+| Slides | 3 | 0.70 (0.23–1.77) | 2 |
+| Magistrales | 6 | 0.75 (0.52–0.99) | 5 |
+| All | 20 | 0.81 (0.65–0.99) | 16 |
+
+- The fit uses slides 1–3 and magistrales 1, 4 and 6. Each of these was tested with a fit that leaves it
+  out; the shipped file uses all six. The other 14 sequences alone give 0.80 (0.65–0.99).
+- Corridor 1 (0.133 to 0.305 m) and slides 1 (0.305 to 0.540 m) get clearly worse.
+- The dataset's calibration-board recordings mostly show the same direction but a smaller shift, so the exact values
+  are not confirmed independently.
+- The fit uses TUM-VI's own images and ground truth. The comparison with published systems above therefore keeps
+  the dataset's calibration.
+
 ### TUM-VI — sensor model
 
 These runs predate the frontend work (grid detection, predicted stereo matches) and start from ground
@@ -416,7 +439,8 @@ ekf-vio/
 │       └── baselines.json     # RPE regression thresholds per sequence
 ├── config/
 │   ├── euroc.yaml             # Parameters for EuRoC dataset
-│   └── tumvi_room.yaml        # TUM-VI rooms, raw fisheye pair
+│   ├── tumvi_room.yaml        # TUM-VI, raw fisheye pair, dataset calibration
+│   └── tumvi_refit.yaml       # The same with a refitted right camera
 ├── conan/profiles/           # Conan profiles: macos (Apple clang), linux (GCC)
 ├── scripts/
 │   ├── evaluate_euroc.py      # ATE/RPE evaluation + trajectory plots
