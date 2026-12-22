@@ -1064,7 +1064,8 @@ TEST(SchmidtMsckfTest, ZeroLandmarkCapIsWindowOnlyAndReproducible) {
 // drops a pair of ordinary frames, so the expected P goes through the same steps here,
 // with the update written as a dense Schmidt update.
 TEST(SchmidtMsckfTest, RemovingMiddleLandmarkKeepsTheOthersConsistent) {
-  const ekf_vio::SchmidtMsckf::Params params;
+  ekf_vio::SchmidtMsckf::Params params;
+  params.min_update_tracks = 0;  // the update under test has two landmark observations
   NoiseFreeRig rig(params);
   rig.points = {{10, {5.0, -1.0, 0.5}}, {20, {6.0, 1.2, -0.4}}, {30, {4.5, 0.3, 0.8}}};
   for (int frame = 0; frame < 4; ++frame) {

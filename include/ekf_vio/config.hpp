@@ -64,7 +64,7 @@ struct EstimatorConfig {
   int min_track_length = 3;             // observations needed to use a feature track
   int max_landmarks = 20;               // Schmidt landmark cap; 0 = window only
   double gate_rms_px = 0.0;             // reject tracks with a larger residual RMS [px]; 0 = off
-  int min_update_tracks = 0;            // skip an update with fewer accepted residuals; 0 = off
+  int min_update_tracks = 5;            // skip an update with fewer accepted residuals; 0 = off
 };
 
 struct TrackerConfig {
@@ -79,6 +79,7 @@ struct TrackerConfig {
   double ransac_thresh_px;
   double epipolar_thresh_px = 3.0;
   double min_zncc = 0.8;           // fisheye left-to-right matcher (stage 5)
+  double min_flow_zncc = 0.5;      // drop a temporal track whose patches match worse; 0 = off
   double max_detect_theta = 1.45;  // fisheye: detect within this angle of the axis [rad]
   // Motion prior from the filter (optional block tracker.motion_prior): predicted optical flow
   // and the epipolar-arc gate instead of RANSAC.  See StereoTracker::Params::Prior.
@@ -276,6 +277,7 @@ inline Config loadConfig(const std::string& path) {
   if (tr["epipolar_thresh_px"])
     cfg.tracker.epipolar_thresh_px = tr["epipolar_thresh_px"].as<double>();
   if (tr["min_zncc"]) cfg.tracker.min_zncc = tr["min_zncc"].as<double>();
+  if (tr["min_flow_zncc"]) cfg.tracker.min_flow_zncc = tr["min_flow_zncc"].as<double>();
   if (tr["stereo_retry_interval"])
     cfg.tracker.stereo_retry_interval = tr["stereo_retry_interval"].as<int>();
   if (tr["stereo_ecc"]) cfg.tracker.stereo_ecc = tr["stereo_ecc"].as<bool>();
@@ -376,6 +378,7 @@ inline StereoTracker::Params toTrackerParams(const TrackerConfig& tc) {
   p.use_lk_stereo = tc.use_lk_stereo;
   p.ransac_thresh_px = tc.ransac_thresh_px;
   p.epipolar_thresh_px = tc.epipolar_thresh_px;
+  p.min_flow_zncc = tc.min_flow_zncc;
   p.guided.min_zncc = tc.min_zncc;
   p.guided.direct_seed = tc.stereo_direct_seed;
   p.guided.ecc = tc.stereo_ecc;

@@ -41,6 +41,12 @@ class StereoTracker {
     double ransac_thresh_px = 1.5;    // for outlier rejection via E-matrix
     double epipolar_thresh_px = 3.0;  // max vertical disparity for rectified stereo match
     double min_track_quality = 0.001;
+    // Drop a temporal track whose patches in the two frames have a lower ZNCC (0 = off).  Optical
+    // flow assumes constant brightness; an exposure step (I → a I + b) can move its minimum to
+    // another place, where the ZNCC, which such a step does not change, is low.  0.5 is where the
+    // noise of a patch equals its texture; a stricter score drops faint, distant points that hold
+    // the heading (math doc §20).
+    double min_flow_zncc = 0.5;
     // Fisheye mode (setRig): left-to-right matcher along the epipolar curve
     GuidedMatchParams guided;
     // Fisheye mode: a tracked feature without a right match (no range) searches the whole
@@ -112,7 +118,7 @@ class StereoTracker {
   //                         disparity_failed + depth_failed + output
   struct TrackStats {
     int previous = 0;            // points carried over from the previous frame
-    int lk_lost = 0;             // temporal optical flow failed
+    int lk_lost = 0;             // temporal optical flow failed, or its patch does not match
     int ransac_rejected = 0;     // outliers: off the motion prior's epipolar arc, or RANSAC
     int detected = 0;            // new corners
     int stereo_failed = 0;       // no match in the right image

@@ -178,7 +178,7 @@ class SchmidtMsckf {
     // Skip an update with fewer accepted residuals (tracks plus landmark observations) than this;
     // 0 = off.  With one or two residuals no other one can expose a wrong match or a moving point.
     // The tracks used up in a skipped update are lost: nothing is applied later.
-    int min_update_tracks = 0;
+    int min_update_tracks = 5;
     CalibrationParams calibration;
     msckf::TriangulationParams triangulation;
   };
