@@ -64,6 +64,7 @@ struct EstimatorConfig {
   int min_track_length = 3;             // observations needed to use a feature track
   int max_landmarks = 20;               // Schmidt landmark cap; 0 = window only
   double gate_rms_px = 0.0;             // reject tracks with a larger residual RMS [px]; 0 = off
+  int min_update_tracks = 0;            // skip an update with fewer accepted residuals; 0 = off
 };
 
 struct TrackerConfig {
@@ -257,6 +258,8 @@ inline Config loadConfig(const std::string& path) {
   if (est["min_track_length"]) cfg.estimator.min_track_length = est["min_track_length"].as<int>();
   if (est["max_landmarks"]) cfg.estimator.max_landmarks = est["max_landmarks"].as<int>();
   if (est["gate_rms_px"]) cfg.estimator.gate_rms_px = est["gate_rms_px"].as<double>();
+  if (est["min_update_tracks"])
+    cfg.estimator.min_update_tracks = est["min_update_tracks"].as<int>();
 
   // Tracker
   const auto& tr = root["tracker"];
@@ -400,6 +403,7 @@ inline SchmidtMsckf::Params toEstimatorParams(const ImuConfig& imu, const Estima
   p.min_track_length = est.min_track_length;
   p.max_landmarks = est.max_landmarks;
   p.gate_rms_px = est.gate_rms_px;
+  p.min_update_tracks = est.min_update_tracks;
   p.calibration = calib;
   return p;
 }

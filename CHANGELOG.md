@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased: minimum support of an update
+
+- **`estimator.min_update_tracks`** (0 = off, the default): skip an update with fewer accepted
+  residuals (tracks plus landmark observations). `UpdateStats::update_skipped` reports it. With the
+  default, all outputs on TUM-VI rooms 1 and 2 are identical to before.
+- **No gain shown for a minimum of 5** with the shipped TUM-VI config: ATE ratio 5 / off 1.12 (95 %
+  interval 0.98–1.27) on room 1, 0.99 (0.93–1.05) on room 2 (six runs each with random 5 % dropouts of new
+  corners) and 1.07 (0.66–1.76) on corridor 1 (four runs). Before the accelerometer temperature term, with a
+  refitted right camera, it was 0.92 (0.84–1.01) and 0.89 (0.79–0.99) on rooms 1 and 2. So it stays off.
+
 ## Unreleased: IMU temperature (sensor model stage 6)
 
 - **Temperature study** (rooms 1–6 and magistrales 1–6, bias against mocap): the accelerometer x

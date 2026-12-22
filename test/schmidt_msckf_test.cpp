@@ -843,6 +843,54 @@ TEST(SchmidtMsckfTest, RmsGateRejectsTracksThatTheChi2GatePasses) {
   EXPECT_LT(good_rejected, 0.02 * good_passed_chi2);
 }
 
+// Fewer accepted residuals than min_update_tracks: the state stays at its prediction.  At the
+// minimum the update runs.  With and without Schmidt landmarks, whose observations count too.
+TEST(SchmidtMsckfTest, SkipsUpdatesWithTooFewTracks) {
+  constexpr int kMin = 5;
+  for (const int max_landmarks : {0, 20}) {
+    const sim::SimConfig cfg;
+    sim::VioSimulator simu(cfg, sim::defaultCamera(), 5U);
+    ekf_vio::SchmidtMsckf::Params params;
+    params.min_update_tracks = kMin;
+    params.max_landmarks = max_landmarks;
+    ekf_vio::SchmidtMsckf filter(simu.camera(), params);
+    filter.initialize(simu.truth(0.0), ImuMat::Identity() * 1e-6);
+
+    const double dt = simu.imuDt();
+    (void)simu.imu(0.0);
+    int skipped = 0;
+    int applied = 0;
+    for (int k = 1; k <= 1000; ++k) {
+      filter.predict(simu.imu(k * dt), dt);
+      if (k % 10 != 0) continue;
+      auto features = simu.stereoFeatures(k * dt);
+      // At most three features during part of the run, as in a dark tube
+      if (k > 400 && k <= 700 && features.size() > 3) {
+        std::ranges::sort(features, {}, &ekf_vio::Feature::id);
+        features.resize(3);
+      }
+      const ekf_vio::ImuState before = filter.state();
+      const ImuMat P_before = filter.imuCovariance();
+      filter.update(features);
+      const auto& s = filter.lastStats();
+      const int n = s.tracks_accepted + s.landmark_obs_accepted;
+      EXPECT_EQ(s.update_skipped, n > 0 && n < kMin);
+      if (n >= kMin) {
+        EXPECT_GT(s.rows, 0);
+        ++applied;
+        continue;
+      }
+      EXPECT_EQ(s.rows, 0);
+      EXPECT_EQ((before.T_wb.matrix() - filter.state().T_wb.matrix()).norm(), 0.0);
+      EXPECT_EQ((before.v - filter.state().v).norm(), 0.0);
+      EXPECT_EQ((P_before - filter.imuCovariance()).norm(), 0.0);
+      skipped += static_cast<int>(s.update_skipped);
+    }
+    EXPECT_GT(skipped, 3) << "max_landmarks " << max_landmarks;
+    EXPECT_GT(applied, 10) << "max_landmarks " << max_landmarks;
+  }
+}
+
 TEST(SchmidtMsckfTest, RejectsInvalidParameters) {
   const StereoCamera cam = sim::defaultCamera();
   ekf_vio::SchmidtMsckf::Params p;
@@ -868,6 +916,9 @@ TEST(SchmidtMsckfTest, RejectsInvalidParameters) {
   EXPECT_THROW(ekf_vio::SchmidtMsckf(cam, p), std::invalid_argument);
   p = {};
   p.gate_rms_px = -0.1;
+  EXPECT_THROW(ekf_vio::SchmidtMsckf(cam, p), std::invalid_argument);
+  p = {};
+  p.min_update_tracks = -1;
   EXPECT_THROW(ekf_vio::SchmidtMsckf(cam, p), std::invalid_argument);
   p = {};
   p.min_track_length = 2;

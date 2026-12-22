@@ -46,6 +46,7 @@ TEST(ConfigTest, ShippedConfigsLoadWithoutWarning) {
     EXPECT_DOUBLE_EQ(est.keyframe_min_overlap, 0.7) << name;
     EXPECT_DOUBLE_EQ(est.keyframe_min_parallax, 10.0) << name;
     EXPECT_DOUBLE_EQ(est.keyframe_max_interval, 1.0) << name;
+    EXPECT_EQ(est.min_update_tracks, 0) << name;  // opt-in
   }
   // TUM-VI runs on the raw fisheye images
   const auto tumvi =

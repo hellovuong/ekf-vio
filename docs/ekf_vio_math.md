@@ -728,6 +728,16 @@ algebraically the same as a SLAM update with the feature followed by marginalisi
   of tracks with a 2 px outlier and 0.05 % of good tracks. On TUM-VI magistrale 2, the gate together
   with the fix to the stereo sub-pixel step, `sigma_pixel` 1.0, ten keyframes and no landmarks took
   the end yaw error from 36.7° to 3.9° (ATE 12.1 m → 3.5 m).
+- **Minimum support** (`estimator.min_update_tracks`, off by default): an update with fewer accepted
+  residuals (tracks plus landmark observations) than this is skipped. One stereo track of k
+  observations gives `4k − 3` rows and is valid information if its matches are right and its point
+  is fixed, but with one or two tracks no other track can expose a wrong match or a moving point
+  that passes the gates. In a skipped update nothing is applied: `δx = 0`, `P` keeps its predicted
+  value and the residuals of the leaving frames are dropped, so information is lost, never counted
+  twice. A low count does not by itself mean a poor image: a track is used when it ends or its
+  frames leave the window, so with 300 points in view about a quarter of the updates on TUM-VI
+  slides 3 still use one to three tracks. A minimum of 5 showed no gain with the shipped TUM-VI config
+  (ATE ratio 1.12 on room 1, 95 % interval 0.98–1.27, and 0.99 on room 2, 0.93–1.05; six runs each).
 - **Compression**: if the stacked rows exceed `dim(x)`, thin QR `H = Q₁ T_H` and use
   `(T_H, Q₁ᵀ r)`. Lossless because `Q₁ᵀ n` keeps covariance σ²I.
 - **Update**. The clone measurement has zero IMU columns, so H is built over the clone

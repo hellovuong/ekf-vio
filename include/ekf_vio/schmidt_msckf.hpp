@@ -175,6 +175,10 @@ class SchmidtMsckf {
     // is above this [px]; 0 = off.  The χ² gate uses sigma_pixel, which is several times the
     // tracker error, so it passes tracks that sit on occlusion edges (residual ~1 px).
     double gate_rms_px = 0.0;
+    // Skip an update with fewer accepted residuals (tracks plus landmark observations) than this;
+    // 0 = off.  With one or two residuals no other one can expose a wrong match or a moving point.
+    // The tracks used up in a skipped update are lost: nothing is applied later.
+    int min_update_tracks = 0;
     CalibrationParams calibration;
     msckf::TriangulationParams triangulation;
   };
@@ -183,8 +187,8 @@ class SchmidtMsckf {
   static constexpr int kRecentFrames = 2;
 
   // Throws std::invalid_argument if min_track_length < 2, max_keyframes < 1,
-  // max_landmarks < 0, sigma_pixel <= 0, gate_rms_px < 0, keyframe_min_overlap outside [0, 1],
-  // keyframe_min_parallax <= 0 or keyframe_max_interval <= 0.
+  // max_landmarks < 0, sigma_pixel <= 0, gate_rms_px < 0, min_update_tracks < 0,
+  // keyframe_min_overlap outside [0, 1], keyframe_min_parallax <= 0 or keyframe_max_interval <= 0.
   SchmidtMsckf(StereoRig rig, const Params& params);
   // Rectified pinhole pair (see StereoRig::rectified)
   SchmidtMsckf(const StereoCamera& cam, const Params& params);
@@ -278,6 +282,9 @@ class SchmidtMsckf {
     int landmark_obs_accepted = 0;  // passed the χ² gate
     int landmarks_removed = 0;      // lost or rejected this frame
     int pair_tracks_accepted = 0;   // residuals of pairs of leaving ordinary frames used
+    // Fewer than min_update_tracks residuals passed the gates: none was applied (rows = 0).
+    // The accepted counts and the NIS still describe them.
+    bool update_skipped = false;
   };
   [[nodiscard]] const UpdateStats& lastStats() const { return stats_; }
 

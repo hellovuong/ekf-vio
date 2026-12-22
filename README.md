@@ -684,6 +684,7 @@ ctest --preset conan-release --output-on-failure
 | `sigma_accel` | Trust IMU accel | 2e-3 m/s²/√Hz |
 | `sigma_pixel` | Trust visual measurements, per row of `[u_l, v_l, u_r, v_r]` | 1.5 px (TUM-VI 1.0) |
 | `gate_rms_px` | Reject tracks whose residual RMS is above this; independent of `sigma_pixel` | 0 = off (TUM-VI 0.8) |
+| `min_update_tracks` | Skip an update with fewer accepted tracks and landmark observations | 0 = off; 5 showed no gain on TUM-VI |
 | `max_features` | More = more robust, slower | 200–400 |
 | `max_keyframes` | Keyframes in the window, besides the 2 newest frames | 5 |
 | `keyframe_min_overlap` | New keyframe when fewer of the last one's features are tracked | 0.7 |

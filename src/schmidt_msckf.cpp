@@ -78,6 +78,10 @@ SchmidtMsckf::SchmidtMsckf(StereoRig rig, const Params& params)
   if (!(params_.gate_rms_px >= 0.0)) {
     throw std::invalid_argument("SchmidtMsckf: gate_rms_px must be >= 0");
   }
+  if (params_.min_update_tracks < 0) {
+    throw std::invalid_argument("SchmidtMsckf: min_update_tracks must be >= 0, got " +
+                                std::to_string(params_.min_update_tracks));
+  }
   rig0_ = rig_;
   td_ = params_.calibration.initial_time_offset;
   if (params_.calibration.imu_intrinsics != CalibMode::kFixed) {
@@ -655,10 +659,6 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
     fej_.eps_sq_sum += t.eps_sq;
     fej_.eps_rows += t.eps_rows;
   };
-  if (fej_enabled_) {
-    for (const auto& t : track_res)
-      add_fej(t.fej, true, t.r.size());
-  }
 
   std::vector<LandmarkResidual> landmark_res;
   std::vector<int> rejected;
@@ -671,11 +671,24 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
     if (diagnostics_enabled_) landmark_diagnostics_.push_back(diag);
     if (accepted) {
       ++stats_.landmark_obs_accepted;
-      if (fej_enabled_) add_fej(res.fej, false, res.r.size());
       landmark_res.push_back(res);
     } else {
       rejected.push_back(j);
     }
+  }
+
+  // Too few residuals to check each other: apply none of them
+  if (const std::size_t n = track_res.size() + landmark_res.size();
+      n > 0 && std::cmp_less(n, params_.min_update_tracks)) {
+    stats_.update_skipped = true;
+    track_res.clear();
+    landmark_res.clear();
+  }
+  if (fej_enabled_) {
+    for (const auto& t : track_res)
+      add_fej(t.fej, true, t.r.size());
+    for (const auto& l : landmark_res)
+      add_fej(l.fej, false, l.r.size());
   }
 
   for (const auto& res : track_res)
