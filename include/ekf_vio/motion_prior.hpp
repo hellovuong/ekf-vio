@@ -9,6 +9,7 @@
 #include <sophus/se3.hpp>
 
 #include <deque>
+#include <limits>
 #include <optional>
 
 namespace ekf_vio {
@@ -44,10 +45,15 @@ class ImuMeanPredictor {
   // leaves x unchanged if the readings do not cover [t0, t1 − kMaxHold] without a gap.
   [[nodiscard]] bool predict(ImuState& x, double t0, double t1) const;
 
+  // Temperature that k_a of the predicted states is defined against: the filter's
+  // (SchmidtMsckf::temperatureReference)
+  void setTemperatureReference(double celsius) { temp_ref_ = celsius; }
+
   [[nodiscard]] bool empty() const { return buf_.empty(); }
 
  private:
   double gravity_;
+  double temp_ref_ = std::numeric_limits<double>::quiet_NaN();
   std::deque<ImuData> buf_;
 };
 
@@ -70,6 +76,7 @@ class MotionPriorSource {
   explicit MotionPriorSource(double gravity = GRAVITY) : predictor_(gravity) {}
 
   void addImu(const ImuData& m) { predictor_.addImu(m); }
+  void setTemperatureReference(double celsius) { predictor_.setTemperatureReference(celsius); }
   // The filter state is now at time t (after a prediction step, or at initialisation)
   void onFilterTime(double t) { filter_time_ = t; }
   // The filter updated with the frame of `stamp` at its exposure time; T_wb its posterior pose

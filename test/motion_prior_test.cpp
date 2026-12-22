@@ -50,6 +50,32 @@ TEST(ImuMeanPredictor, MatchesConstantRateAndVelocity) {
   EXPECT_LT((x.v - v).norm(), 1e-9);
 }
 
+// The accelerometer bias follows the temperature: with the filter's slope and reference the
+// prediction removes it, also at the interpolated start and end readings.
+TEST(ImuMeanPredictor, UsesTheTemperatureSlope) {
+  const Eigen::Vector3d slope(0.05, -0.02, 0.03);  // m/s²/K
+  const auto temperature = [](double t) { return 30.0 - (4.0 * t); };
+  constexpr double kReference = 34.0;
+  ImuMeanPredictor pred(kG);
+  for (int k = 0; k <= 200; ++k) {
+    const double t = k / 200.0;
+    pred.addImu({.timestamp = t,
+                 .gyro = Eigen::Vector3d::Zero(),
+                 .accel = Eigen::Vector3d(0.0, 0.0, kG) + ((temperature(t) - kReference) * slope),
+                 .temperature = temperature(t)});
+  }
+  const Eigen::Vector3d v(1.0, -0.5, 0.2);
+  ImuState x = movingState(v);
+  x.k_a = slope;
+  ImuState without = x;
+  ASSERT_TRUE(pred.predict(without, 0.0132, 0.9631));  // no reference: the slope has no effect
+  pred.setTemperatureReference(kReference);
+  ASSERT_TRUE(pred.predict(x, 0.0132, 0.9631));
+  EXPECT_LT((x.v - v).norm(), 1e-9);
+  EXPECT_LT((x.T_wb.translation() - (v * 0.9499)).norm(), 1e-9);
+  EXPECT_GT((without.v - v).norm(), 0.1);
+}
+
 TEST(ImuMeanPredictor, HoldsTheNewestReadingBriefly) {
   const double w = 0.4;
   const auto pred = spinningPredictor(w, 0.1);

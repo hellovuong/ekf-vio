@@ -108,7 +108,7 @@ class SchmidtMsckf {
   // State blocks in the order of P
   enum class StateBlock : std::uint8_t {
     kImu,            // p, v, θ, b_g, b_a, s_g (ERR_DIM)
-    kImuIntrinsics,  // m_g, d_a (0 or IMU_INTRINSICS_DIM)
+    kImuIntrinsics,  // m_g, d_a, k_a (0 or IMU_INTRINSICS_DIM)
     kCalibration,    // camera rig and time offset (0 or msckf::kCalibDim)
     kClone,          // 6 per clone
     kLandmark,       // 3 per Schmidt landmark
@@ -131,8 +131,10 @@ class SchmidtMsckf {
     CalibMode time_offset = CalibMode::kFixed;        // t_d: image stamp + t_d = IMU time
     CalibMode intrinsics = CalibMode::kFixed;         // fx, fy, cx, cy of both cameras
     CalibMode distortion = CalibMode::kFixed;         // k1..k4 of both (fisheye only)
-    // IMU intrinsics (stage 4): off-diagonal gyro m_g (6) and lower-triangular accel d_a (6).
-    // Their 12 states sit between the IMU block and the camera calibration block.
+    // IMU intrinsics (stage 4): off-diagonal gyro m_g (6), lower-triangular accel d_a (6) and
+    // the accel bias temperature slope k_a (3, stage 6).  Their 15 states sit between the IMU
+    // block and the camera calibration block.  k_a only moves when the IMU readings carry a
+    // temperature; without one its Jacobian columns are zero and it keeps its prior.
     CalibMode imu_intrinsics = CalibMode::kFixed;
     // Prior standard deviations
     double sigma_theta_ci = 5e-3;     // rad
@@ -147,6 +149,10 @@ class SchmidtMsckf {
     double sigma_gyro_misalign = 3e-3;   // off-diagonal entries of D_g
     double sigma_accel_scale = 5e-3;     // diagonal of D_a
     double sigma_accel_misalign = 3e-3;  // off-diagonal entries of D_a
+    // Accel bias temperature slope k_a [m/s²/K]: 3 mg/K, three times the typical offset
+    // temperature drift of a consumer MEMS accelerometer (BMI160 datasheet: ±1 mg/K).
+    // 0 keeps k_a at zero (no temperature term).
+    double sigma_accel_temp = 0.03;
     // Any camera calibration block (the 29 measurement states) not fixed
     [[nodiscard]] bool any() const {
       return imu_extrinsics != CalibMode::kFixed || stereo_extrinsics != CalibMode::kFixed ||
@@ -231,7 +237,9 @@ class SchmidtMsckf {
   // Number of calibration states in P (0 or msckf::kCalibDim) and their first column
   [[nodiscard]] int calibrationDim() const { return static_cast<int>(calib_dim_); }
   [[nodiscard]] Eigen::Index calibStart() const { return calib_start_; }
-  // IMU intrinsics: 0 or IMU_INTRINSICS_DIM states at columns ERR_DIM.., [m_g, d_a]
+  // IMU temperature that k_a is defined against [°C] (NaN before the first one)
+  [[nodiscard]] double temperatureReference() const { return propagator_.temperatureReference(); }
+  // IMU intrinsics: 0 or IMU_INTRINSICS_DIM states at columns ERR_DIM.., [m_g, d_a, k_a]
   static constexpr Eigen::Index kImuIntrinsicsStart = ERR_DIM;
   [[nodiscard]] int imuIntrinsicsDim() const { return static_cast<int>(imu_intr_dim_); }
   [[nodiscard]] Eigen::MatrixXd imuIntrinsicsCovariance() const {
@@ -514,7 +522,7 @@ class SchmidtMsckf {
   StereoRig rig_;
   StereoRig rig0_;                      // prior mean
   double td_ = 0.0;                     // camera-IMU time offset t_d [s]
-  Eigen::Index imu_intr_dim_ = 0;       // IMU intrinsics states in P: 0 or 12
+  Eigen::Index imu_intr_dim_ = 0;       // IMU intrinsics states in P: 0 or IMU_INTRINSICS_DIM
   Eigen::Index calib_start_ = ERR_DIM;  // first column of the camera calibration block
   Eigen::Index calib_dim_ = 0;          // calibration states in P: 0 or kCalibDim
   Eigen::Index fixed_dim_ = ERR_DIM;    // IMU block + IMU intrinsics + calibration block

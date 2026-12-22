@@ -191,7 +191,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/ekf-vio-data/${{ matrix.sequence }}
-          key: tumvi-testdata-v1-${{ matrix.sequence }}-${{ hashFiles('scripts/prepare_tumvi.py') }}
+          key: tumvi-testdata-v2-${{ matrix.sequence }}-${{ hashFiles('scripts/prepare_tumvi.py', 'scripts/tumvi_temperature.py') }}
 
       - name: Download and convert sequence
         if: steps.cache-data.outputs.cache-hit != 'true'

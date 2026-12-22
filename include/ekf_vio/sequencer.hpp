@@ -93,6 +93,7 @@ class Sequencer {
             const double a = (te - last_.timestamp) / (b.timestamp - last_.timestamp);
             at.gyro = last_.gyro + (a * (b.gyro - last_.gyro));
             at.accel = last_.accel + (a * (b.accel - last_.accel));
+            at.temperature = last_.temperature + (a * (b.temperature - last_.temperature));
           }
           at.timestamp = te;
           step(at);

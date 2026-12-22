@@ -124,8 +124,9 @@ void SchmidtMsckf::initialize(const ImuState& x0, const ImuMat& P0) {
     const auto& c = params_.calibration;
     Eigen::Matrix<double, IMU_INTRINSICS_DIM, 1> sd;
     sd.head<6>().setConstant(c.sigma_gyro_misalign);
-    sd.tail<6>() << c.sigma_accel_scale, c.sigma_accel_misalign, c.sigma_accel_scale,
+    sd.segment<6>(6) << c.sigma_accel_scale, c.sigma_accel_misalign, c.sigma_accel_scale,
         c.sigma_accel_misalign, c.sigma_accel_misalign, c.sigma_accel_scale;
+    sd.tail<3>().setConstant(c.sigma_accel_temp);
     P_.block<IMU_INTRINSICS_DIM, IMU_INTRINSICS_DIM>(kImuIntrinsicsStart, kImuIntrinsicsStart) =
         sd.cwiseAbs2().asDiagonal();
   }
@@ -1139,6 +1140,7 @@ void SchmidtMsckf::applyUpdate(const std::vector<TrackResidual>& tracks,
   if (imu_intr_dim_ > 0) {
     x.m_g += dx.segment<6>(kImuIntrinsicsStart);
     x.d_a += dx.segment<6>(kImuIntrinsicsStart + 6);
+    x.k_a += dx.segment<3>(kImuIntrinsicsStart + 12);
   }
   if (cd > 0) applyCalibrationCorrection(dx.segment(calib_start_, cd));
   for (int i = 0; i < numClones(); ++i) {

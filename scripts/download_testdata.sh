@@ -107,6 +107,8 @@ download_tumvi() {
   rm "$tmp/$name.tar"
   # Convert next to the target, so an interrupted run leaves no partial sequence.
   python3 "$SCRIPT_DIR/prepare_tumvi.py" --src "$tmp/$name" --dst "$tmp/converted"
+  # The export has no IMU temperature: read it from the raw bag (range requests, < 1 min)
+  python3 "$SCRIPT_DIR/tumvi_temperature.py" --seq "${seq#tumvi_}" --dst "$tmp/converted"
   mkdir -p "$dest"
   mv "$tmp/converted/mav0" "$dest/mav0"
   rm -rf "$tmp"
