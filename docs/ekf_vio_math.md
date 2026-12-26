@@ -728,6 +728,16 @@ algebraically the same as a SLAM update with the feature followed by marginalisi
   of tracks with a 2 px outlier and 0.05 % of good tracks. On TUM-VI magistrale 2, the gate together
   with the fix to the stereo sub-pixel step, `sigma_pixel` 1.0, ten keyframes and no landmarks took
   the end yaw error from 36.7° to 3.9° (ATE 12.1 m → 3.5 m).
+- **Minimum support** (`estimator.min_update_tracks` = 5; 0 turns it off): an update with fewer accepted
+  residuals (tracks plus landmark observations) than this is skipped. One stereo track of k
+  observations gives `4k − 3` rows and is valid information if its matches are right and its point
+  is fixed, but with one or two tracks no other track can expose a wrong match or a moving point
+  that passes the gates. In a skipped update nothing is applied: `δx = 0`, `P` keeps its predicted
+  value and the residuals of the leaving frames are dropped, so information is lost, never counted
+  twice. A low count does not by itself mean a poor image: a track is used when it ends or its
+  frames leave the window, so with 300 points in view about a quarter of the updates on TUM-VI
+  slides 3 still use one to three tracks. The minimum is there for the cross-check, not for a
+  measured gain: the ATE did not change significantly (section 18, last table).
 - **Compression**: if the stacked rows exceed `dim(x)`, thin QR `H = Q₁ T_H` and use
   `(T_H, Q₁ᵀ r)`. Lossless because `Q₁ᵀ n` keeps covariance σ²I.
 - **Update**. The clone measurement has zero IMU columns, so H is built over the clone
@@ -2022,6 +2032,33 @@ of the optical flow; weak-texture tracks suffer most. Two fixes were tried and d
 
 Stage 3 (predicted left-right matches, left-only retry every few frames) targets the stereo
 time, and a gain-invariant patch aligner (ECC, stage 4) the exposure steps.
+
+**Patch check** (`tracker.min_flow_zncc` = 0.5; 0 turns it off). Optical flow minimises
+`Σ (I₁(x + d) − I₀(x))²`. After an exposure step `I₁ = a I₀ + b` the residual at the true match is
+`(a − 1) I₀ + b`, not 0, and the minimum can move to another place. The ZNCC of the 15 px patches
+around both ends of a track does not change under `a` (> 0) and `b`, so it is high at the true match
+and usually low at a wrong one. A track below the limit is dropped as lost, before the outlier test, so wrong
+tracks no longer count in the gate's inlier ratio. The limit follows from noise: a patch with
+texture variance `σ_s²` and noise variance `σ_n²` in both frames has an expected ZNCC of about
+`σ_s² / (σ_s² + σ_n²)` at the true match, so 0.5 is where noise equals texture. A stricter limit drops
+faint, distant points, which hold the heading (section 20).
+
+On the 199 brightness steps above 15 % of TUM-VI slides 3 (one run) it lowers the kept matches that are more than
+3 px wrong from 1262 to 774 and those more than 30 px wrong from 434 to 118; the share of points kept
+within 1 px goes from 44.8 to 42.9 %. The reference is optical flow on a brightness-matched image that
+tracks back within 0.5 px. It does not bring back the tracks that a step loses.
+
+ATE relative to neither setting (shipped TUM-VI calibration, automatic start, each run drops a random
+5 % of the new corners; ratio and 95 % interval; six runs on the rooms, four on the others):
+
+| | room1 | room2 | room3 | corridor 1 | slides 3 |
+|---|---|---|---|---|---|
+| Minimum of 5 tracks (10.4) | 1.12 (0.98–1.27) | 0.99 (0.94–1.05) | 0.98 (0.95–1.00) | 1.07 (0.66–1.74) | 1.04 (0.96–1.12) |
+| Minimum of 5 and patch check | 1.08 (0.95–1.21) | 0.96 (0.91–1.01) | 1.04 (1.01–1.07) | 1.25 (0.85–1.85) | 1.07 (0.99–1.16) |
+
+Neither improves the ATE: the filter's own gates already reject almost all wrong matches. Both are
+on because they remove data that nothing else checks. A forward-backward check removes more wrong
+matches (92 left of 1262) but also a fifth of the right ones on those frames, and made room 1 1.4 times worse.
 
 ## 19. Predicted Stereo Matches and an Edge-weighted Gate
 

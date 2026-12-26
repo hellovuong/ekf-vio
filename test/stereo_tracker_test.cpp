@@ -585,6 +585,52 @@ TEST(StereoTrackerPrior, PriorIsUsedOnce) {
   EXPECT_FALSE(tracker.lastStats().prior_used);
 }
 
+// An exposure step breaks the constant brightness that optical flow assumes, and points land on
+// wrong places that the outlier test may pass.  The patch check removes those whose patch does
+// not match and keeps the right ones; without a step it removes next to nothing.
+TEST(StereoTrackerPrior, PatchCheckRemovesWrongFlowAfterAnExposureStep) {
+  const auto cam = makeCamera();
+  const TurnedScene sc = makeTurnedScene(cam, 0.02);
+  struct Count {
+    int right = 0;
+    int wrong = 0;
+  };
+  const auto run = [&](double min_zncc, double gain, double offset) {
+    auto params = priorTestParams();
+    params.min_flow_zncc = min_zncc;
+    params.ransac_thresh_px = 1e3;  // only the patch check rejects
+    ekf_vio::StereoTracker tracker(cam, params);
+    const auto f0 = tracker.track(sc.left0, sc.right0);
+    std::unordered_map<int, cv::Point2d> before;
+    for (const auto& f : f0)
+      before[f.id] = {f.u_l, f.v_l};
+    cv::Mat left;
+    cv::Mat right;
+    sc.left1.convertTo(left, CV_8U, gain, offset);
+    sc.right1.convertTo(right, CV_8U, gain, offset);
+    tracker.setMotionPrior(sc.T_c1_c0);
+    Count n;
+    for (const auto& f : tracker.track(left, right)) {
+      const auto it = before.find(f.id);
+      if (it == before.end()) continue;
+      const cv::Point2d q = apply(sc.H, it->second.x, it->second.y);
+      const double e = std::hypot(f.u_l - q.x, f.v_l - q.y);
+      n.right += static_cast<int>(e < 1.0);
+      n.wrong += static_cast<int>(e > 3.0);
+    }
+    return n;
+  };
+  const Count off = run(0.0, 0.45, 40.0);
+  const Count on = run(0.5, 0.45, 40.0);
+  ASSERT_GT(off.wrong, 10);
+  EXPECT_LT(on.wrong, 0.2 * off.wrong);
+  EXPECT_GE(on.right, 0.95 * off.right);
+  const Count same_off = run(0.0, 1.0, 0.0);
+  const Count same_on = run(0.5, 1.0, 0.0);
+  ASSERT_GT(same_off.right, 100);
+  EXPECT_GE(same_on.right, 0.98 * same_off.right);
+}
+
 // A prior that is off by 0.1 rad (~44 px here) starts the flow outside its reach, where it
 // converges to wrong places: the outlier test rejects most of them, so all points are tracked
 // again from their previous pixels with the full window and pyramid.  The frame keeps as many

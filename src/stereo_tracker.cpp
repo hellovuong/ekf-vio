@@ -21,6 +21,25 @@
 
 namespace ekf_vio {
 
+namespace {
+
+// ZNCC of the patches around p in `a` and q in `b`; -1 if one of them is flat
+double patchZncc(const cv::Mat& a, const cv::Point2f& p, const cv::Mat& b, const cv::Point2f& q) {
+  constexpr int kPatch = 15;
+  cv::Mat pa;
+  cv::Mat pb;
+  cv::getRectSubPix(a, cv::Size(kPatch, kPatch), p, pa, CV_32F);
+  cv::getRectSubPix(b, cv::Size(kPatch, kPatch), q, pb, CV_32F);
+  pa -= cv::mean(pa)[0];
+  pb -= cv::mean(pb)[0];
+  const double na = cv::norm(pa);
+  const double nb = cv::norm(pb);
+  if (na < 1e-3 * kPatch || nb < 1e-3 * kPatch) return -1.0;
+  return pa.dot(pb) / (na * nb);
+}
+
+}  // namespace
+
 // ---------------------------------------------------------------------------
 StereoTracker::StereoTracker(StereoCamera cam, const Params& p)
     : cam_(std::move(cam)),
@@ -53,6 +72,17 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
                               cv::Size(params_.lk_win_size, params_.lk_win_size),
                               params_.lk_max_level);
   const std::optional<Sophus::SE3d> prior = std::exchange(prior_, std::nullopt);
+
+  // Optical flow may converge to a wrong place, above all when the exposure changes: keep a
+  // point only if its patch still matches
+  const auto checkPatches = [&](const std::vector<cv::Point2f>& pts, std::vector<uchar>& status) {
+    if (params_.min_flow_zncc <= 0.0) return;
+    for (std::size_t i = 0; i < pts.size(); ++i) {
+      if (status[i] != 0 &&
+          patchZncc(prev_pyramid_[0], prev_pts_[i], img_left, pts[i]) < params_.min_flow_zncc)
+        status[i] = 0;
+    }
+  };
 
   if (!prev_pyramid_.empty() && !prev_pts_.empty()) {
     std::vector<float> err;
@@ -107,6 +137,8 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
           !cam.inImage(Eigen::Vector2d(curr_pts[i].x, curr_pts[i].y), 1.0))
         status_temporal[i] = 0;
     }
+
+    checkPatches(curr_pts, status_temporal);
 
     auto n_lk_ok = std::ranges::count_if(status_temporal, [](auto s) { return s > 0; });
     get_logger()->debug("[Tracker] temporal LK: {}/{} tracked{}", n_lk_ok, n_prev,
@@ -164,6 +196,7 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
         if (full_lk[i] != 0 && !cam.inImage(Eigen::Vector2d(full_pts[i].x, full_pts[i].y), 1.0))
           full_lk[i] = 0;
       }
+      checkPatches(full_pts, full_lk);
       // Where both flows converged, a sound prior lands where the flow without it does.  If
       // most agree to a pixel, the tracks were lost for another reason (an exposure step) and
       // the prior's result stands, without a second RANSAC.
