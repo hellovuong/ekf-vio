@@ -10,7 +10,6 @@
 #include <opencv2/features2d.hpp>
 
 #include <cstdint>
-#include <map>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -22,8 +21,11 @@ namespace ekf_vio {
 //  StereoTracker
 //
 //  Tracks features across:
-//    (a) Stereo pairs   : left ↔ right  (via block matching / LK flow)
-//    (b) Temporal pairs : prev ↔ curr   (via Lucas-Kanade optical flow)
+//    (a) Temporal pairs : prev ↔ curr   Lucas-Kanade optical flow, from the motion prior's
+//        prediction when there is one, then the epipolar gate or RANSAC
+//    (b) Stereo pairs   : left ↔ right  rectified pair: ZNCC along the row;
+//        fisheye pair (setRig): along the epipolar curve (guided_matcher.hpp)
+//  and refills the empty cells of a grid with new corners in every frame.
 //
 //  Output: vector<Feature> with stereo pixel coords + triangulated 3-D point
 // ===========================================================================
@@ -31,21 +33,17 @@ class StereoTracker {
  public:
   struct Params {
     int max_features = 300;
-    int fast_threshold = 20;
     int lk_win_size = 21;
     int lk_max_level = 3;        // pyramid levels
     double min_disparity = 1.0;  // pixels (reject degenerate stereo)
     double max_disparity = 200.0;
-    int stereo_search_radius = 50;    // ZNCC 1-D search half-width (px) around left position
-    bool use_lk_stereo = false;       // use LK optical-flow stereo instead of ZNCC
-    double ransac_thresh_px = 1.5;    // for outlier rejection via E-matrix
-    double epipolar_thresh_px = 3.0;  // max vertical disparity for rectified stereo match
-    double min_track_quality = 0.001;
+    int stereo_search_radius = 50;  // ZNCC 1-D search half-width (px) around left position
+    double ransac_thresh_px = 1.5;  // for outlier rejection via E-matrix
     // Drop a temporal track whose patches in the two frames have a lower ZNCC (0 = off).  Optical
     // flow assumes constant brightness; an exposure step (I → a I + b) can move its minimum to
     // another place, where the ZNCC, which such a step does not change, is low.  0.5 is where the
     // noise of a patch equals its texture; a stricter score drops faint, distant points that hold
-    // the heading (math doc §20).
+    // the heading (math doc §18).
     double min_flow_zncc = 0.5;
     // Fisheye mode (setRig): left-to-right matcher along the epipolar curve
     GuidedMatchParams guided;
@@ -60,40 +58,28 @@ class StereoTracker {
     struct Prior {
       int lk_win_size = 15;
       int lk_max_level = 1;  // pyramid levels above the base
-      // Off by default: on raw magistrale 2 the gate, uniform in angle, keeps fisheye edge
-      // tracks that the RANSAC threshold on x/z drops, and the error grows (math doc §17).
+      // The threshold is multiplied by c², c = max(min cos θ of the two rays, 0.2) (edgeScale):
+      // it down-weights fisheye edge tracks and is tighter than RANSAC there (math doc §19).
       bool gate = false;
       double gate_px = 1.0;           // gate at zero range [px]
       double gate_sigma_t = 0.003;    // m, translation error of the prior: + f λ σ_t
       double gate_sigma_td = 0.001;   // s, time-offset error: rotation error |ω| σ_td, + f |ω| σ_td
       double min_range = 0.3;         // m, nearest point the gate allows
       double min_inlier_ratio = 0.5;  // fewer tracks pass: RANSAC for this frame instead
-      // Edge weighting: the whole threshold times c², c = max(min cos θ of the two rays, 0.2)
-      // (edgeScale).  Down-weights fisheye edge tracks; tighter than RANSAC there (math doc §19).
-      bool gate_plane = false;
       // Fewer tracks than this share of the previous ones survive the predicted flow and the
       // outlier test (a bad prior): all are tracked again from their previous pixels with the
       // full window and pyramid (lk_win_size, lk_max_level above) and tested with RANSAC; the
       // result with more inliers is kept.
       double min_tracked_ratio = 0.5;
-      // ECC (gain- and offset-invariant, patch_aligner.hpp) from the predicted pixel instead of
-      // Lucas-Kanade, coarse to fine over the same levels (lk_max_level above), window
-      // lk_win_size; accepted at ZNCC ≥ ecc_min_score.  A strict score drops faint, distant
-      // points that hold the heading: 0.8 doubled the yaw drift on TUM-VI corridor 1 (§20).
-      bool ecc = false;
-      double ecc_min_score = 0.5;
     } prior;
 
-    // Grid detection: every frame, the best corner of each empty cell, so tracks stay spread
-    // over the image instead of bunching on the strongest texture.  Off: the strongest corners
-    // are added only when fewer than max_features / 2 are tracked.
+    // Detection: every frame, the best corner (smaller gradient eigenvalue) of each empty cell, so
+    // tracks stay spread over the image instead of bunching on the strongest texture.
     struct Grid {
-      bool enabled = false;
       int cell = 24;              // cell size [px]
-      int fast_threshold = 7;     // FAST threshold of the grid pass (weak-texture cells too)
+      int fast_threshold = 7;     // low, so that weak-texture cells get corners too
       int max_per_cell = 2;       // cap when cells are filled beyond one corner
       double min_distance = 8.0;  // [px] from every tracked or chosen corner
-      bool shi_tomasi = true;     // rank by the smaller gradient eigenvalue, not FAST response
     } grid;
 
     // Debug image saving (empty = disabled)
@@ -168,18 +154,41 @@ class StereoTracker {
   [[nodiscard]] const std::vector<PointDiagnostic>& lastDiagnostics() const { return diagnostics_; }
 
  private:
-  // Detect new FAST corners in regions sparse of existing tracks
-  void detectNew(const cv::Mat& img, std::vector<cv::Point2f>& pts);
-  void detectGrid(const cv::Mat& img, const std::vector<cv::Point2f>& tracked,
-                  std::vector<cv::Point2f>& pts);
+  // Result of one optical-flow pass over prev_pts_
+  struct Flow {
+    std::vector<cv::Point2f> px;
+    std::vector<uchar> ok;
+  };
+  // The previous points in the new frame (parallel to prev_pts_)
+  struct TemporalTracks {
+    std::vector<cv::Point2f> px;
+    std::vector<uchar> flow_ok;  // optical flow converged
+    std::vector<uchar> inlier;   // and the outlier test passed
+  };
+  // Left keypoints of this frame: tracked ones first, then new corners
+  struct LeftPoints {
+    std::vector<cv::Point2f> px;
+    std::vector<int> ids;              // −1: new corner
+    std::vector<cv::Point2f> origins;  // previous pixel (= px for new corners), for diagnostics
+  };
+  // What the motion prior says about the previous points
+  struct Prediction {
+    std::vector<cv::Point2f> px;
+    std::vector<double> inv_range;        // the point's own, else the median of the frame
+    std::vector<double> moved_inv_range;  // its own moved to the new frame; −1 if it has none
+  };
 
-  // Stereo match via horizontal LK optical flow (rectified stereo assumed).
-  // Fast pyramid-based; uses left pixel as initial guess for right.
-  // Followed by an epipolar row-consistency check (|Δv| ≤ epipolar_thresh_px).
-  void stereoMatchUsingOpticalFlowWithInitGuess(const cv::Mat& left, const cv::Mat& right,
-                                                const std::vector<cv::Point2f>& left_pts,
-                                                std::vector<cv::Point2f>& right_pts,
-                                                std::vector<uchar>& status) const;
+  // The steps of track()
+  [[nodiscard]] Flow opticalFlow(const CameraModel& cam, std::vector<cv::Point2f> start, int window,
+                                 int levels) const;
+  TemporalTracks trackTemporal(const cv::Size& size, const std::optional<Sophus::SE3d>& prior);
+  LeftPoints keepTracked(const TemporalTracks& tracks);
+  [[nodiscard]] std::vector<cv::Point2f> detectGrid(const cv::Mat& img,
+                                                    const std::vector<cv::Point2f>& tracked) const;
+  std::vector<Feature> matchRectified(const cv::Mat& left, const cv::Mat& right,
+                                      const LeftPoints& points);
+  std::vector<Feature> matchFisheye(const StereoRig& rig, const cv::Mat& left, const cv::Mat& right,
+                                    const LeftPoints& points);
 
   // Stereo match via Zero-mean Normalized Cross-Correlation (ZNCC) patch matching.
   //
@@ -203,23 +212,14 @@ class StereoTracker {
   //      the peak, achieving sub-pixel disparity accuracy.
   //   6. Refine the match in two dimensions with Lucas-Kanade (one pyramid level), which
   //      measures v_r and removes the bias of the parabola.
-  //
-  // Compared to stereoMatch() (LK optical flow):
-  //   + Illumination-invariant: handles left/right exposure mismatch robustly
-  //     (key advantage on challenging sequences such as V1_02_medium).
-  //   − Slower: O(N × max_disparity × win²) vs LK's pyramid convergence.
-  void stereoMatchUsingSAD(const cv::Mat& left, const cv::Mat& right,
-                           const std::vector<cv::Point2f>& left_pts,
-                           std::vector<cv::Point2f>& right_pts, std::vector<uchar>& status) const;
+  void matchZncc(const cv::Mat& left, const cv::Mat& right,
+                 const std::vector<cv::Point2f>& left_pts, std::vector<cv::Point2f>& right_pts,
+                 std::vector<uchar>& status) const;
 
   // Triangulate from stereo (assuming rectified cameras)
   [[nodiscard]] Eigen::Vector3d triangulate(double u_l, double v_l, double u_r) const;
 
-  // Predicted pixels of the previous points, the inverse range used for each (its own, else the
-  // frame's median) and, for points with their own range, that range moved to the new frame.
-  void predictWithPrior(const CameraModel& cam, const Sophus::SE3d& T,
-                        std::vector<cv::Point2f>& predicted, std::vector<double>& lambdas,
-                        std::vector<double>& moved) const;
+  [[nodiscard]] Prediction predictWithPrior(const CameraModel& cam, const Sophus::SE3d& T) const;
   // Reject tracks whose ray is off the prior's epipolar arc.  Returns the number that passed.
   int gateWithPrior(const CameraModel& cam, const Sophus::SE3d& T,
                     const std::vector<cv::Point2f>& curr, const std::vector<double>& lambdas,
@@ -227,45 +227,39 @@ class StereoTracker {
   // Left camera: the rig's, or the rectified pinhole of cam_
   [[nodiscard]] CameraModel leftCamera(const cv::Size& size) const;
 
-  // Outlier rejection with fundamental matrix RANSAC
-  void rejectOutliers(std::vector<cv::Point2f>& prev, std::vector<cv::Point2f>& curr,
+  // Essential-matrix RANSAC, on pixels or (fisheye mode) on normalised rays
+  void rejectOutliers(const std::vector<cv::Point2f>& prev, const std::vector<cv::Point2f>& curr,
                       std::vector<uchar>& status) const;
+  void rejectOutliersOnRays(const StereoRig& rig, const std::vector<cv::Point2f>& prev,
+                            const std::vector<cv::Point2f>& curr, std::vector<uchar>& status) const;
+
+  void record(int id, const cv::Point2f& previous, const cv::Point2f& current,
+              PointOutcome outcome);
+  [[nodiscard]] bool saveDebugImage() const;  // is this frame one of the debug frames?
 
   StereoCamera cam_;
   Params params_;
-
-  // Cached FAST detector — avoids create() allocation on every detectNew() call
   cv::Ptr<cv::FastFeatureDetector> fast_detector_;
-  cv::Ptr<cv::FastFeatureDetector> grid_detector_;  // Params::Grid::fast_threshold
 
-  // Previous frame data
-  // Pyramid is pre-built and stored so the next temporal LK call reuses it
-  // rather than rebuilding it from the raw image (saves one pyramid build/frame).
+  // Previous frame.  Its pyramid is kept, so the next temporal flow does not build it again.
   std::vector<cv::Mat> prev_pyramid_;
   std::vector<cv::Mat> cur_pyramid_;
   std::optional<Sophus::SE3d> prior_;
   double prior_rate_ = 0.0;  // |ω| of the prior [rad/s], 0 if unknown
   std::vector<cv::Point2f> prev_pts_;
-  std::vector<int> prev_ids_;            // persistent feature IDs (parallel to prev_pts_)
-  std::map<int, cv::Point2f> id_to_pt_;  // feature id → left pixel
+  std::vector<int> prev_ids_;  // persistent feature IDs (parallel to prev_pts_)
   int next_id_ = 0;
   TrackStats stats_;
   bool diagnostics_enabled_ = false;
   std::vector<PointDiagnostic> diagnostics_;
+  std::unordered_map<int, double> inv_range_;  // feature id → inverse range [1/m] along its ray
   // Fisheye mode
   std::optional<StereoRig> rig_;
   std::optional<Eigen::Matrix<double, 6, 6>> P_S_;
-  std::unordered_map<int, double> inv_range_;  // feature id → inverse range [1/m] along its ray
-  std::unordered_map<int, int> last_search_;   // feature id → frame of its last full stereo search
-  std::vector<cv::Mat> right_pyramid_;         // right image, for the left-right refinement
-  cv::Mat circle_mask_;                        // pixels within max_detect_theta
-  void rejectOutliersOnRays(const std::vector<cv::Point2f>& prev,
-                            const std::vector<cv::Point2f>& curr, std::vector<uchar>& status) const;
-  std::vector<Feature> buildGuidedFeatures(const cv::Mat& left, const cv::Mat& right,
-                                           const std::vector<cv::Point2f>& left_pts,
-                                           const std::vector<int>& ids,
-                                           std::vector<cv::Point2f>& kept_pts);
-  int frame_count_ = 0;  // incremented each track() call; used for debug save indexing
+  std::unordered_map<int, int> last_search_;  // feature id → frame of its last full stereo search
+  std::vector<cv::Mat> right_pyramid_;        // right image, for the left-right refinement
+  cv::Mat circle_mask_;                       // pixels within max_detect_theta
+  int frame_count_ = 0;                       // track() calls; also indexes the debug images
 
   void saveFlowImage(const cv::Mat& img_left, const std::vector<cv::Point2f>& prev_pts,
                      const std::vector<cv::Point2f>& curr_pts,

@@ -192,8 +192,7 @@ TEST(GuidedMatcherTest, DirectSeedFromSharedPyramids) {
     }
   }
   ASSERT_GT(left_px.size(), 150U);
-  ekf_vio::GuidedMatchParams params;
-  params.direct_seed = true;
+  const ekf_vio::GuidedMatchParams params;
   std::vector<cv::Mat> lp;
   std::vector<cv::Mat> rp;
   cv::buildOpticalFlowPyramid(scene.left, lp, cv::Size(21, 21), 3);
@@ -228,8 +227,8 @@ TEST(GuidedMatcherTest, DirectSeedFromSharedPyramids) {
   EXPECT_LT(far_ok, static_cast<int>(far.size() / 10));
 }
 
-// A direct seed whose refinement fails searches its seed window instead: every point the
-// windowed search matches, the direct one matches too (it is never worse).
+// A direct seed whose refinement fails searches its seed window instead, so
+// seeds 3× off still match when the window reaches the true range.
 TEST(GuidedMatcherTest, FailedDirectSeedSearchesTheWindow) {
   const StereoRig rig = tumviRig();
   const PlaneScene scene(rig);
@@ -245,26 +244,13 @@ TEST(GuidedMatcherTest, FailedDirectSeedSearchesTheWindow) {
       seeds.push_back(3.0 / P.norm());  // 25 px from the match on the curve
     }
   }
-  ekf_vio::GuidedMatchParams windowed;
-  windowed.seed_window = 0.8;  // reaches the true range, a third of the seed
-  ekf_vio::GuidedMatchParams direct = windowed;
-  direct.direct_seed = true;
+  ekf_vio::GuidedMatchParams params;
+  params.seed_window = 0.8;  // reaches the true range, a third of the seed
   const Eigen::Matrix<double, 6, 6> P_S = Eigen::Matrix<double, 6, 6>::Identity() * 1e-8;
-  const auto a =
-      ekf_vio::matchLeftToRight(scene.left, scene.right, rig, left_px, seeds, &P_S, windowed);
-  const auto b =
-      ekf_vio::matchLeftToRight(scene.left, scene.right, rig, left_px, seeds, &P_S, direct);
-  int na = 0;
-  int nb = 0;
-  for (std::size_t i = 0; i < a.size(); ++i) {
-    na += a[i].ok ? 1 : 0;
-    nb += b[i].ok ? 1 : 0;
-    if (a[i].ok) {
-      EXPECT_TRUE(b[i].ok) << i;
-    }
-  }
-  EXPECT_GT(na, static_cast<int>(0.9 * static_cast<double>(a.size())));
-  EXPECT_GE(nb, na);
+  const auto matches =
+      ekf_vio::matchLeftToRight(scene.left, scene.right, rig, left_px, seeds, &P_S, params);
+  const auto ok = std::ranges::count_if(matches, &ekf_vio::GuidedMatch::ok);
+  EXPECT_GT(ok, static_cast<int>(0.9 * static_cast<double>(matches.size())));
 }
 
 // A wrong left-right transform with a tight covariance must not lose every match: the gate

@@ -3,10 +3,12 @@
 
 #include "ekf_vio/stereo_window.hpp"
 
+#include "ekf_vio/math_utils.hpp"
+#include "ekf_vio/profiler.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <ekf_vio/math_utils.hpp>
 #include <numbers>
 #include <unordered_map>
 #include <utility>
@@ -15,6 +17,8 @@ namespace ekf_vio {
 
 namespace {
 
+using math::huberCost;
+using math::huberWeight;
 using math::skew;
 using Matrix6 = Eigen::Matrix<double, 6, 6>;
 using Vector6 = Eigen::Matrix<double, 6, 1>;
@@ -58,17 +62,9 @@ int rows(const Observation& o, const Sophus::SE3d& T, const Eigen::Vector3d& X,
   return n;
 }
 
-// Huber: weight of a row and its contribution to the cost
 // First column of the pose of frame f (frame 0 is fixed and has none)
 Eigen::Index col(int f) {
   return 6 * static_cast<Eigen::Index>(f - 1);
-}
-
-double huberWeight(double norm, double k) {
-  return norm <= k ? 1.0 : k / norm;
-}
-double huberCost(double norm, double k) {
-  return norm <= k ? norm * norm : (2.0 * k * norm) - (k * k);
 }
 
 Sophus::SE3d retract(const Sophus::SE3d& T, const Vector6& d) {
@@ -82,9 +78,9 @@ double totalCost(const std::vector<Landmark>& lms, const std::vector<Sophus::SE3
   for (const Landmark& lm : lms) {
     if (!lm.known) continue;
     for (const Observation& o : lm.obs) {
-      const int n = rows(o, poses[static_cast<std::size_t>(o.frame)], lm.X, rig, inv_sigma, row);
+      const int n = rows(o, poses[o.frame], lm.X, rig, inv_sigma, row);
       for (int i = 0; i < n; ++i)
-        cost += huberCost(row[static_cast<std::size_t>(i)].r.norm(), k);
+        cost += huberCost(row[i].r.norm(), k);
     }
   }
   return cost;
@@ -94,6 +90,7 @@ double totalCost(const std::vector<Landmark>& lms, const std::vector<Sophus::SE3
 
 StereoWindow::Result StereoWindow::solve(const std::vector<Frame>& frames,
                                          const StereoRig& rig) const {
+  EASY_BLOCK("Stereo bundle adjustment", profiler::colors::Purple);
   Result out;
   const int n_frames = static_cast<int>(frames.size());
   if (n_frames < 2) return out;
@@ -104,7 +101,7 @@ StereoWindow::Result StereoWindow::solve(const std::vector<Frame>& frames,
   std::unordered_map<int, std::size_t> index;
   std::vector<Landmark> all;
   for (int f = 0; f < n_frames; ++f) {
-    for (const Feature& ft : frames[static_cast<std::size_t>(f)].features) {
+    for (const Feature& ft : frames[f].features) {
       auto [it, added] = index.try_emplace(ft.id, all.size());
       if (added) all.emplace_back();
       Observation o;
@@ -136,7 +133,7 @@ StereoWindow::Result StereoWindow::solve(const std::vector<Frame>& frames,
     std::vector<Landmark> kept;
     const auto take = [&](Landmark& lm) {
       for (const Observation& o : lm.obs) {
-        ++per_frame[static_cast<std::size_t>(o.frame)];
+        ++per_frame[o.frame];
       }
       kept.push_back(lm);
       lm.obs.clear();  // marks it as taken
@@ -145,7 +142,7 @@ StereoWindow::Result StereoWindow::solve(const std::vector<Frame>& frames,
       take(lms[i]);
     for (auto i = static_cast<std::size_t>(params_.max_landmarks); i < lms.size(); ++i) {
       const bool needed = std::ranges::any_of(lms[i].obs, [&](const Observation& o) {
-        return per_frame[static_cast<std::size_t>(o.frame)] < 2 * params_.min_points;
+        return per_frame[o.frame] < 2 * params_.min_points;
       });
       if (needed) take(lms[i]);
     }
@@ -158,7 +155,7 @@ StereoWindow::Result StereoWindow::solve(const std::vector<Frame>& frames,
       static_cast<std::size_t>(n_frames));  // per frame: (landmark, observation)
   for (std::size_t l = 0; l < lms.size(); ++l) {
     for (std::size_t j = 0; j < lms[l].obs.size(); ++j)
-      seen[static_cast<std::size_t>(lms[l].obs[j].frame)].emplace_back(l, j);
+      seen[lms[l].obs[j].frame].emplace_back(l, j);
   }
 
   std::array<Row, 2> row;
@@ -177,7 +174,7 @@ StereoWindow::Result StereoWindow::solve(const std::vector<Frame>& frames,
           const int n = rows(lms[l].obs[j], T, lms[l].X, rig, inv_sigma, row);
           used += static_cast<int>(n > 0);
           for (int i = 0; i < n; ++i) {
-            const Row& r = row[static_cast<std::size_t>(i)];
+            const Row& r = row[i];
             const double w = huberWeight(r.r.norm(), k);
             H += w * r.J_pose.transpose() * r.J_pose;
             b -= w * r.J_pose.transpose() * r.r;
@@ -220,12 +217,11 @@ StereoWindow::Result StereoWindow::solve(const std::vector<Frame>& frames,
       bl[l].setZero();
       if (!lms[l].known) continue;
       for (const Observation& o : lms[l].obs) {
-        const int n =
-            rows(o, poses[static_cast<std::size_t>(o.frame)], lms[l].X, rig, inv_sigma, row);
+        const int n = rows(o, poses[o.frame], lms[l].X, rig, inv_sigma, row);
         if (n == 0) continue;
         Block blk{.frame = o.frame, .W = Eigen::Matrix<double, 6, 3>::Zero()};
         for (int i = 0; i < n; ++i) {
-          const Row& r = row[static_cast<std::size_t>(i)];
+          const Row& r = row[i];
           const double w = huberWeight(r.r.norm(), k);
           V[l] += w * r.J_point.transpose() * r.J_point;
           bl[l] -= w * r.J_point.transpose() * r.r;
@@ -265,8 +261,7 @@ StereoWindow::Result StereoWindow::solve(const std::vector<Frame>& frames,
       if (!dp.allFinite()) return false;
       std::vector<Sophus::SE3d> new_poses = poses;
       for (int f = 1; f < n_frames; ++f) {
-        new_poses[static_cast<std::size_t>(f)] =
-            retract(poses[static_cast<std::size_t>(f)], dp.segment<6>(col(f)));
+        new_poses[f] = retract(poses[f], dp.segment<6>(col(f)));
       }
       std::vector<Landmark> new_lms = lms;
       double max_dx = 0.0;
@@ -302,9 +297,9 @@ StereoWindow::Result StereoWindow::solve(const std::vector<Frame>& frames,
     for (const Landmark& lm : lms) {
       if (!lm.known) continue;
       for (const Observation& o : lm.obs) {
-        const int n = rows(o, poses[static_cast<std::size_t>(o.frame)], lm.X, rig, inv_sigma, row);
+        const int n = rows(o, poses[o.frame], lm.X, rig, inv_sigma, row);
         for (int i = 0; i < n; ++i) {
-          const double norm = row[static_cast<std::size_t>(i)].r.norm();
+          const double norm = row[i].r.norm();
           sq += huberWeight(norm, k) * norm * norm;
           ++n_rows;
         }
@@ -320,7 +315,7 @@ StereoWindow::Result StereoWindow::solve(const std::vector<Frame>& frames,
       int left = 0;
       int stereo = 0;
       for (Observation& o : lm.obs) {
-        const Sophus::SE3d& T = poses[static_cast<std::size_t>(o.frame)];
+        const Sophus::SE3d& T = poses[o.frame];
         const Eigen::Vector3d p0 = T.rotationMatrix().transpose() * (lm.X - T.translation());
         Eigen::Vector2d uv;
         if (o.use_left && (!rig.cam0.project(p0, uv) || (uv - o.uv_l).norm() * inv_sigma > limit)) {
@@ -364,10 +359,10 @@ StereoWindow::Result StereoWindow::solve(const std::vector<Frame>& frames,
     if (!lm.known) continue;
     ++n_lm;
     for (const Observation& o : lm.obs) {
-      const int n = rows(o, poses[static_cast<std::size_t>(o.frame)], lm.X, rig, inv_sigma, row);
-      per_frame[static_cast<std::size_t>(o.frame)] += static_cast<int>(n > 0);
+      const int n = rows(o, poses[o.frame], lm.X, rig, inv_sigma, row);
+      per_frame[o.frame] += static_cast<int>(n > 0);
       for (int i = 0; i < n; ++i) {
-        const double norm = row[static_cast<std::size_t>(i)].r.norm();
+        const double norm = row[i].r.norm();
         const double w = huberWeight(norm, k);
         sq += w * norm * norm;
         wsum += w;
@@ -400,7 +395,7 @@ StereoWindow::BodyPoses StereoWindow::toBody(const Result& result, const StereoR
   const Eigen::Vector3d p_ci = rig.T_c0_i.translation();
   Eigen::MatrixXd M = Eigen::MatrixXd::Zero(6 * (n - 1), 6 * (n - 1));
   for (Eigen::Index i = 0; i < n; ++i) {
-    const Sophus::SE3d& T = result.T_c0_c[static_cast<std::size_t>(i)];
+    const Sophus::SE3d& T = result.T_c0_c[i];
     out.T_b0_b.push_back(T_i_c * T * rig.T_c0_i);
     if (i == 0) continue;
     const Eigen::Index a = 6 * (i - 1);

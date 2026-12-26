@@ -54,7 +54,6 @@ class Sequencer {
     while (!imu_.empty() && imu_.front().timestamp <= t0)
       imu_.pop_front();
   }
-  [[nodiscard]] bool started() const { return started_; }
 
   void pushImu(const ImuData& m) {
     imu_.push_back(m);
@@ -73,7 +72,6 @@ class Sequencer {
   [[nodiscard]] int lateFrames() const { return late_; }
   [[nodiscard]] int skippedGaps() const { return gaps_; }
   static constexpr double kMaxImuGap = 0.5;  // s
-  [[nodiscard]] std::size_t queuedFrames() const { return frames_.size(); }
 
  private:
   void process(double t_limit) {

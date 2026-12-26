@@ -187,7 +187,7 @@ TEST(ImuPropagatorTest, TransitionMatchesFiniteDifference) {
     prop.propagate(scratch, stream[0], dt);
     if (Phi_total != nullptr) Phi_total->setIdentity();
     for (int k = 1; k <= steps; ++k) {
-      const auto tr = prop.propagate(x, stream[static_cast<std::size_t>(k)], dt);
+      const auto tr = prop.propagate(x, stream[k], dt);
       if (Phi_total != nullptr) *Phi_total = tr.Phi * *Phi_total;
     }
     return x;
@@ -250,7 +250,7 @@ TEST(ImuPropagatorTest, IntrinsicsTransitionMatchesFiniteDifference) {
     }
     for (int k = 1; k <= steps; ++k) {
       // b_lin, s_lin at the start values: the columns of the perturbed runs are not used
-      const auto tr = prop.propagate(x, stream[static_cast<std::size_t>(k)], dt);
+      const auto tr = prop.propagate(x, stream[k], dt);
       if (Phi_total != nullptr) {
         *Gamma_total = (tr.Phi * *Gamma_total + tr.Gamma).eval();
         *Phi_total = (tr.Phi * *Phi_total).eval();

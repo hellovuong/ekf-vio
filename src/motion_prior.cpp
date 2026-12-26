@@ -4,6 +4,7 @@
 #include "ekf_vio/motion_prior.hpp"
 
 #include "ekf_vio/imu_propagator.hpp"
+#include "ekf_vio/profiler.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -67,6 +68,7 @@ void MotionPriorSource::onUpdate(double stamp, double exposure_time, const Sophu
 std::optional<MotionPriorSource::Prior> MotionPriorSource::prior(double stamp, const ImuState& x,
                                                                  double td,
                                                                  const Sophus::SE3d& T_ci) const {
+  EASY_BLOCK("Predict camera motion", profiler::colors::Amber);
   if (tracked_stamp_ < 0.0 || filter_time_ < 0.0 || stamp <= tracked_stamp_) return std::nullopt;
   const double te0 = tracked_stamp_ + td;
   const double te1 = stamp + td;

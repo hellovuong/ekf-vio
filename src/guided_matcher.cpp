@@ -3,7 +3,7 @@
 
 #include "ekf_vio/guided_matcher.hpp"
 
-#include "ekf_vio/patch_aligner.hpp"
+#include "ekf_vio/profiler.hpp"
 
 #include <opencv2/imgproc.hpp>
 #include <opencv2/video/tracking.hpp>
@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <ranges>
 #include <utility>
 
 namespace ekf_vio {
@@ -130,12 +131,13 @@ std::vector<std::pair<double, Eigen::Vector2d>> sampleEpipolarCurve(const Stereo
 
 namespace {
 
-// Steps 1 to 3 of matchLeftToRight: seed, refine, check
+// Steps 1 to 3 of matchLeftToRight: seed, refine, check.  With `direct` the refinement of a
+// seeded point starts at c(seed), without the ZNCC search.
 std::vector<GuidedMatch> matchOnce(const cv::Mat& left, const cv::Mat& right, const StereoRig& rig,
                                    const std::vector<Eigen::Vector2d>& left_px,
                                    const std::vector<double>& seeds,
                                    const Eigen::Matrix<double, 6, 6>* P_S,
-                                   const GuidedMatchParams& params,
+                                   const GuidedMatchParams& params, bool direct,
                                    const std::vector<cv::Mat>* left_pyr,
                                    const std::vector<cv::Mat>* right_pyr) {
   const std::size_t n = left_px.size();
@@ -158,7 +160,7 @@ std::vector<GuidedMatch> matchOnce(const cv::Mat& left, const cv::Mat& right, co
     double lo = 0.0;
     double hi = lambda_max;
     const bool seeded = i < seeds.size() && seeds[i] > 0.0;
-    if (seeded && params.direct_seed) {
+    if (seeded && direct) {
       Eigen::Vector2d uv;
       if (curvePoint(rig, rays[i], std::min(seeds[i], lambda_max), uv) &&
           rig.cam1.inImage(uv, margin)) {
@@ -196,30 +198,7 @@ std::vector<GuidedMatch> matchOnce(const cv::Mat& left, const cv::Mat& right, co
   std::vector<uchar> status;
   std::vector<float> err;
   const cv::TermCriteria crit(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 30, 0.01);
-  if (params.ecc) {
-    EccParams ep;
-    ep.win = params.lk_win;
-    ep.min_score = params.min_zncc - 0.2;  // the ZNCC check below decides
-    status.assign(lk_left.size(), 0);
-    // Coarse to fine over the shared pyramids' image levels (even indices: built with
-    // derivatives), as in temporal tracking; one level only without them
-    std::vector<cv::Mat> left_levels{left};
-    std::vector<cv::Mat> right_levels{right};
-    if (left_pyr != nullptr && right_pyr != nullptr) {
-      for (std::size_t lvl = 1; std::cmp_less_equal(lvl, params.lk_levels) &&
-                                (2 * lvl) < left_pyr->size() && (2 * lvl) < right_pyr->size();
-           ++lvl) {
-        left_levels.push_back((*left_pyr)[2 * lvl]);
-        right_levels.push_back((*right_pyr)[2 * lvl]);
-      }
-    }
-    for (std::size_t k = 0; k < lk_left.size(); ++k) {
-      const EccResult r = alignEccPyramid(left_levels, lk_left[k], right_levels, lk_right[k], ep);
-      if (!r.ok) continue;
-      lk_right[k] = r.p;
-      status[k] = 1;
-    }
-  } else if (left_pyr != nullptr && right_pyr != nullptr) {
+  if (left_pyr != nullptr && right_pyr != nullptr) {
     cv::calcOpticalFlowPyrLK(*left_pyr, *right_pyr, lk_left, lk_right, status, err,
                              cv::Size(params.lk_win, params.lk_win), params.lk_levels, crit,
                              cv::OPTFLOW_USE_INITIAL_FLOW);
@@ -293,28 +272,25 @@ std::vector<GuidedMatch> matchLeftToRight(
     const std::vector<Eigen::Vector2d>& left_px, const std::vector<double>& seeds,
     const Eigen::Matrix<double, 6, 6>* P_S, const GuidedMatchParams& params,
     const std::vector<cv::Mat>* left_pyr, const std::vector<cv::Mat>* right_pyr) {
-  auto out = matchOnce(left, right, rig, left_px, seeds, P_S, params, left_pyr, right_pyr);
+  EASY_FUNCTION(profiler::colors::Blue);
+  auto out = matchOnce(left, right, rig, left_px, seeds, P_S, params, true, left_pyr, right_pyr);
   // 4. A direct seed that failed (a wrong or drifted range) searches its seed window instead,
   // so a bad seed cannot keep a track mono for good.  This costs time only on failures.
-  if (params.direct_seed) {
-    std::vector<std::size_t> retry;
-    std::vector<Eigen::Vector2d> retry_px;
-    std::vector<double> retry_seeds;
-    for (std::size_t i = 0; i < out.size(); ++i) {
-      if (out[i].ok || !out[i].direct) continue;
-      retry.push_back(i);
-      retry_px.push_back(left_px[i]);
-      retry_seeds.push_back(seeds[i]);
-    }
-    if (!retry.empty()) {
-      GuidedMatchParams windowed = params;
-      windowed.direct_seed = false;
-      const auto again =
-          matchOnce(left, right, rig, retry_px, retry_seeds, P_S, windowed, left_pyr, right_pyr);
-      for (std::size_t k = 0; k < retry.size(); ++k)
-        out[retry[k]] = again[k];
-    }
+  std::vector<std::size_t> retry;
+  std::vector<Eigen::Vector2d> retry_px;
+  std::vector<double> retry_seeds;
+  for (std::size_t i = 0; i < out.size(); ++i) {
+    if (out[i].ok || !out[i].direct) continue;
+    retry.push_back(i);
+    retry_px.push_back(left_px[i]);
+    retry_seeds.push_back(seeds[i]);
   }
+  if (retry.empty()) return out;
+  EASY_BLOCK("Seed window search", profiler::colors::Blue);
+  const auto again =
+      matchOnce(left, right, rig, retry_px, retry_seeds, P_S, params, false, left_pyr, right_pyr);
+  for (const auto& [i, match] : std::views::zip(retry, again))
+    out[i] = match;
   return out;
 }
 

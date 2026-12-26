@@ -3,17 +3,21 @@
 
 #include "ekf_vio/vi_window.hpp"
 
+#include "ekf_vio/math_utils.hpp"
+#include "ekf_vio/profiler.hpp"
+
 #include <Eigen/Eigenvalues>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <ekf_vio/math_utils.hpp>
 
 namespace ekf_vio {
 
 namespace {
 
+using math::huberCost;
+using math::huberWeight;
 using math::skew;
 using Matrix9 = Eigen::Matrix<double, 9, 9>;
 using Observation = StereoWindow::Observation;
@@ -55,28 +59,21 @@ int pixelRows(const Observation& o, const Sophus::SE3d& T, const Eigen::Vector3d
   Eigen::Vector2d uv;
   Eigen::Matrix<double, 2, 3> J;
   if (o.use_left && rig.cam0.project(p0, uv, &J)) {
-    out[static_cast<std::size_t>(n)] = {.r = (uv - o.uv_l) * inv_sigma,
-                                        .J_pose = J * dp0 * inv_sigma,
-                                        .J_point = J * dX * inv_sigma};
+    out[n] = {.r = (uv - o.uv_l) * inv_sigma,
+              .J_pose = J * dp0 * inv_sigma,
+              .J_point = J * dX * inv_sigma};
     ++n;
   }
   if (o.stereo && o.use_right) {
     const Eigen::Matrix3d R_s = rig.T_c1_c0.rotationMatrix();
     if (rig.cam1.project(rig.T_c1_c0 * p0, uv, &J)) {
-      out[static_cast<std::size_t>(n)] = {.r = (uv - o.uv_r) * inv_sigma,
-                                          .J_pose = J * R_s * dp0 * inv_sigma,
-                                          .J_point = J * R_s * dX * inv_sigma};
+      out[n] = {.r = (uv - o.uv_r) * inv_sigma,
+                .J_pose = J * R_s * dp0 * inv_sigma,
+                .J_point = J * R_s * dX * inv_sigma};
       ++n;
     }
   }
   return n;
-}
-
-double huberWeight(double norm, double k) {
-  return norm <= k ? 1.0 : k / norm;
-}
-double huberCost(double norm, double k) {
-  return norm <= k ? norm * norm : (2.0 * k * norm) - (k * k);
 }
 
 // IMU residual of the pair (i, j) in the order (p, v, θ)
@@ -100,6 +97,7 @@ Eigen::Matrix<double, 9, 1> imuResidual(const State& s, const ImuPreintegration&
 VisualInertialWindow::Result VisualInertialWindow::solve(
     const std::vector<double>& stamps, const StereoWindow::Result& vision, const StereoRig& rig,
     const std::vector<ImuPreintegration>& pre, const DynamicInitializer::Result& start) const {
+  EASY_BLOCK("Visual-inertial bundle adjustment", profiler::colors::Purple);
   Result out;
   const std::size_t nf = stamps.size();
   if (nf < 3 || !vision.ok || vision.T_c0_c.size() != nf || pre.size() + 1 != nf ||
@@ -153,10 +151,9 @@ VisualInertialWindow::Result VisualInertialWindow::solve(
     double c = 0.0;
     for (std::size_t l = 0; l < lms.size(); ++l) {
       for (const Observation& o : lms[l].obs) {
-        const int m =
-            pixelRows(o, st.T[static_cast<std::size_t>(o.frame)], st.X[l], rig, inv_sigma, row);
+        const int m = pixelRows(o, st.T[o.frame], st.X[l], rig, inv_sigma, row);
         for (int q = 0; q < m; ++q)
-          c += huberCost(row[static_cast<std::size_t>(q)].r.norm(), k);
+          c += huberCost(row[q].r.norm(), k);
       }
     }
     return c;
@@ -223,13 +220,12 @@ VisualInertialWindow::Result VisualInertialWindow::solve(
       W[l].clear();
       bl[l].setZero();
       for (const Observation& o : lms[l].obs) {
-        const int m =
-            pixelRows(o, st.T[static_cast<std::size_t>(o.frame)], st.X[l], rig, inv_sigma, row);
+        const int m = pixelRows(o, st.T[o.frame], st.X[l], rig, inv_sigma, row);
         if (m == 0) continue;
         Block blk{.frame = o.frame, .W = Eigen::Matrix<double, 6, 3>::Zero()};
         const Eigen::Index a = 9 * static_cast<Eigen::Index>(o.frame);
         for (int q = 0; q < m; ++q) {
-          const Row& r = row[static_cast<std::size_t>(q)];
+          const Row& r = row[q];
           const double w = huberWeight(r.r.norm(), k);
           V[l] += w * r.J_point.transpose() * r.J_point;
           bl[l] -= w * r.J_point.transpose() * r.r;
@@ -319,18 +315,18 @@ VisualInertialWindow::Result VisualInertialWindow::solve(
   const Eigen::Index aN = 9 * (n_frames - 1);
   std::array<Eigen::Index, 14> idx{};
   for (Eigen::Index q = 0; q < 3; ++q) {
-    idx[static_cast<std::size_t>(q)] = aN + q;          // φ_N
-    idx[static_cast<std::size_t>(3 + q)] = aN + 6 + q;  // v_N
+    idx[q] = aN + q;          // φ_N
+    idx[3 + q] = aN + 6 + q;  // v_N
   }
   for (Eigen::Index q = 0; q < 8; ++q)
-    idx[static_cast<std::size_t>(6 + q)] = ng + q;
+    idx[6 + q] = ng + q;
   Eigen::MatrixXd rhs = Eigen::MatrixXd::Zero(n, 14);
   for (Eigen::Index q = 0; q < 14; ++q)
-    rhs(idx[static_cast<std::size_t>(q)], q) = 1.0;
+    rhs(idx[q], q) = 1.0;
   const Eigen::MatrixXd cols = H_ldlt.solve(rhs);
   Eigen::Matrix<double, 14, 14> S;
   for (Eigen::Index q = 0; q < 14; ++q)
-    S.row(q) = cols.row(idx[static_cast<std::size_t>(q)]);
+    S.row(q) = cols.row(idx[q]);
   S = 0.5 * (S + S.transpose()).eval();
   if (!S.allFinite()) return out;
 
@@ -380,10 +376,9 @@ VisualInertialWindow::Result VisualInertialWindow::solve(
   double px_w = 0.0;
   for (std::size_t l = 0; l < lms.size(); ++l) {
     for (const Observation& o : lms[l].obs) {
-      const int m =
-          pixelRows(o, s.T[static_cast<std::size_t>(o.frame)], s.X[l], rig, inv_sigma, row);
+      const int m = pixelRows(o, s.T[o.frame], s.X[l], rig, inv_sigma, row);
       for (int q = 0; q < m; ++q) {
-        const double norm = row[static_cast<std::size_t>(q)].r.norm();
+        const double norm = row[q].r.norm();
         const double w = huberWeight(norm, k);
         px_sq += w * norm * norm;
         px_w += w;

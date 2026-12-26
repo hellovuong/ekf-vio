@@ -3,14 +3,16 @@
 
 #include "ekf_vio/euroc_reader.hpp"
 
+#include "ekf_vio/logging.hpp"
+#include "ekf_vio/profiler.hpp"
+
 #include <opencv2/imgcodecs.hpp>
 
 #include <algorithm>
 #include <cmath>
-#include <ekf_vio/logging.hpp>
 #include <filesystem>
 #include <fstream>
-#include <sstream>
+#include <iterator>
 
 namespace ekf_vio {
 
@@ -18,142 +20,94 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// Nanosecond integer timestamp → seconds (double)
-double ns_to_sec(int64_t ns) {
-  return static_cast<double>(ns) * 1e-9;
+// One line of a CSV file: a timestamp [ns] and what follows it
+struct CsvRow {
+  double timestamp = 0.0;  // seconds
+  std::vector<std::string> fields;
+
+  [[nodiscard]] double number(std::size_t i) const { return std::stod(fields[i]); }
+  [[nodiscard]] Eigen::Vector3d vector(std::size_t first) const {
+    return {number(first), number(first + 1), number(first + 2)};
+  }
+};
+
+std::string trim(const std::string& s) {
+  constexpr const char* kSpace = " \t\r\n";
+  const auto start = s.find_first_not_of(kSpace);
+  return start == std::string::npos ? "" : s.substr(start, s.find_last_not_of(kSpace) - start + 1);
 }
 
-// Trim leading/trailing whitespace
-std::string trim(const std::string& s) {
-  auto start = s.find_first_not_of(" \t\r\n");
-  auto end = s.find_last_not_of(" \t\r\n");
-  return (start == std::string::npos) ? "" : s.substr(start, end - start + 1);
+// Rows with at least `min_fields` after the timestamp; none if the file cannot be read.  Empty
+// lines and comments (#) are skipped.
+std::vector<CsvRow> readCsv(const std::string& path, std::size_t min_fields) {
+  std::vector<CsvRow> rows;
+  std::ifstream file(path);
+  std::string line;
+  while (std::getline(file, line)) {
+    line = trim(line);
+    if (line.empty() || line.starts_with('#')) continue;
+    CsvRow row;
+    std::size_t end = line.find(',');
+    const std::string stamp = line.substr(0, end);
+    while (end != std::string::npos) {
+      const std::size_t start = end + 1;
+      end = line.find(',', start);
+      row.fields.push_back(trim(line.substr(start, end - start)));
+    }
+    if (row.fields.size() < min_fields) continue;
+    row.timestamp = static_cast<double>(std::stoll(stamp)) * 1e-9;
+    rows.push_back(std::move(row));
+  }
+  return rows;
 }
 
 }  // namespace
 
 // ---------------------------------------------------------------------------
 EurocReader::EurocReader(const std::string& sequence_path) {
-  // Accept either "<seq>" or "<seq>/mav0"
   const fs::path p(sequence_path);
-  if (fs::exists(p / "mav0")) {
-    base_path_ = (p / "mav0").string();
-  } else {
-    base_path_ = p.string();
-  }
+  base_path_ = (fs::exists(p / "mav0") ? p / "mav0" : p).string();
 }
 
 // ---------------------------------------------------------------------------
-bool EurocReader::load() {
-  if (!loadImu()) {
-    get_logger()->warn("Failed to load IMU data");
-    return false;
-  }
+std::expected<void, std::string> EurocReader::load() {
+  loadImu();
+  if (imu_data_.empty()) return std::unexpected("no IMU data in " + base_path_);
   loadTemperature();
 
-  if (!loadCameraTimestamps(base_path_ + "/cam0", cam0_entries_)) {
-    get_logger()->warn("Failed to load cam0 data");
-    return false;
+  const CameraEntries cam0 = loadCamera("cam0");
+  const CameraEntries cam1 = loadCamera("cam1");
+  if (cam0.empty() || cam1.empty()) {
+    return std::unexpected(std::string("no images listed for ") + (cam0.empty() ? "cam0" : "cam1"));
   }
+  pairCameras(cam0, cam1);
+  if (stereo_.empty()) return std::unexpected("no cam0 and cam1 images with the same timestamp");
 
-  if (!loadCameraTimestamps(base_path_ + "/cam1", cam1_entries_)) {
-    get_logger()->warn("Failed to load cam1 data");
-    return false;
-  }
-
-  // Pair cam0/cam1 by timestamp (not by CSV row index).  Index pairing silently
-  // mis-registers stereo when one stream is truncated or has a dropped frame,
-  // and crashes when cam1 is shorter than cam0.
-  constexpr double kStereoSyncTolSec = 1e-4;  // 0.1 ms
-  std::vector<std::pair<double, std::string>> synced0;
-  std::vector<std::pair<double, std::string>> synced1;
-  synced0.reserve(cam0_entries_.size());
-  synced1.reserve(cam0_entries_.size());
-  stereo_timestamps_.clear();
-  stereo_timestamps_.reserve(cam0_entries_.size());
-
-  size_t j = 0;
-  size_t n_unmatched = 0;
-  for (const auto& [t0, path0] : cam0_entries_) {
-    while (j < cam1_entries_.size() && cam1_entries_[j].first < t0 - kStereoSyncTolSec)
-      ++j;
-    if (j < cam1_entries_.size() && std::abs(cam1_entries_[j].first - t0) <= kStereoSyncTolSec) {
-      synced0.emplace_back(t0, path0);
-      synced1.push_back(cam1_entries_[j]);
-      stereo_timestamps_.push_back(t0);
-      ++j;
-    } else {
-      ++n_unmatched;
-    }
-  }
-
-  if (synced0.empty()) {
-    get_logger()->warn("No temporally matched cam0/cam1 stereo pairs (tol={:.1e}s)",
-                       kStereoSyncTolSec);
-    return false;
-  }
-  if (n_unmatched > 0) {
-    get_logger()->warn("Dropped {} cam0 frames with no matching cam1 timestamp", n_unmatched);
-  }
-
-  cam0_entries_ = std::move(synced0);
-  cam1_entries_ = std::move(synced1);
-
-  // Ground truth is optional
   loadGroundTruth();
-
   buildTimeline();
-
   get_logger()->info("Loaded: {} IMU, {} stereo, {} GT, {} total events", imu_data_.size(),
-                     stereo_timestamps_.size(), ground_truth_.size(), events_.size());
-  return true;
+                     stereo_.size(), ground_truth_.size(), events_.size());
+  return {};
 }
 
 // ---------------------------------------------------------------------------
-bool EurocReader::loadImu() {
-  const std::string path = base_path_ + "/imu0/data.csv";
-  std::ifstream ifs(path);
-  if (!ifs.is_open()) return false;
-
-  std::string line;
-  while (std::getline(ifs, line)) {
-    line = trim(line);
-    if (line.empty() || line[0] == '#') continue;
-
-    std::istringstream ss(line);
-    std::string token;
-    std::vector<std::string> tokens;
-    while (std::getline(ss, token, ','))
-      tokens.push_back(trim(token));
-
-    if (tokens.size() < 7) continue;
-
+void EurocReader::loadImu() {
+  for (const CsvRow& row : readCsv(base_path_ + "/imu0/data.csv", 6)) {
     ImuData d;
-    d.timestamp = ns_to_sec(std::stoll(tokens[0]));
-    d.gyro = {std::stod(tokens[1]), std::stod(tokens[2]), std::stod(tokens[3])};
-    d.accel = {std::stod(tokens[4]), std::stod(tokens[5]), std::stod(tokens[6])};
+    d.timestamp = row.timestamp;
+    d.gyro = row.vector(0);
+    d.accel = row.vector(3);
     imu_data_.push_back(d);
   }
-
-  return !imu_data_.empty();
 }
 
 // ---------------------------------------------------------------------------
 // Optional IMU temperature (TUM-VI raw bags carry it, ~5 Hz).  Linear interpolation onto the
 // IMU samples, held constant past either end.  Without the file the readings keep NaN.
 void EurocReader::loadTemperature() {
-  std::ifstream ifs(base_path_ + "/imu0/temperature.csv");
-  if (!ifs.is_open()) return;
   std::vector<std::pair<double, double>> temps;
-  std::string line;
-  while (std::getline(ifs, line)) {
-    line = trim(line);
-    if (line.empty() || line[0] == '#') continue;
-    const auto comma = line.find(',');
-    if (comma == std::string::npos) continue;
-    temps.emplace_back(ns_to_sec(std::stoll(line.substr(0, comma))),
-                       std::stod(line.substr(comma + 1)));
-  }
+  for (const CsvRow& row : readCsv(base_path_ + "/imu0/temperature.csv", 1))
+    temps.emplace_back(row.timestamp, row.number(0));
   if (temps.empty()) return;
   std::ranges::sort(temps);
   std::size_t j = 0;
@@ -175,146 +129,93 @@ void EurocReader::loadTemperature() {
 }
 
 // ---------------------------------------------------------------------------
-bool EurocReader::loadCameraTimestamps(const std::string& cam_dir,
-                                       std::vector<std::pair<double, std::string>>& out) {
-  const std::string csv_path = cam_dir + "/data.csv";
-  std::ifstream ifs(csv_path);
-  if (!ifs.is_open()) return false;
-
-  std::string line;
-  while (std::getline(ifs, line)) {
-    line = trim(line);
-    if (line.empty() || line[0] == '#') continue;
-
-    std::istringstream ss(line);
-    std::string ts_str;
-    std::string filename;
-    if (!std::getline(ss, ts_str, ',')) continue;
-    if (!std::getline(ss, filename, ',')) continue;
-
-    ts_str = trim(ts_str);
-    filename = trim(filename);
-
-    const double t = ns_to_sec(std::stoll(ts_str));
-    std::string img_path = cam_dir + "/data/";
-    img_path += filename;
-    out.emplace_back(t, img_path);
-  }
-
-  return !out.empty();
+EurocReader::CameraEntries EurocReader::loadCamera(const std::string& name) const {
+  const std::string dir = base_path_ + "/" + name;
+  CameraEntries entries;
+  for (const CsvRow& row : readCsv(dir + "/data.csv", 1))
+    entries.emplace_back(row.timestamp, dir + "/data/" + row.fields[0]);
+  return entries;
 }
 
 // ---------------------------------------------------------------------------
-bool EurocReader::loadGroundTruth() {
-  const std::string path = base_path_ + "/state_groundtruth_estimate0/data.csv";
-  std::ifstream ifs(path);
-  if (!ifs.is_open()) return false;  // optional — not an error
+// Pair cam0 and cam1 by timestamp, not by row: rows shift when one stream is truncated or has a
+// dropped frame.
+void EurocReader::pairCameras(const CameraEntries& cam0, const CameraEntries& cam1) {
+  constexpr double kSyncTolerance = 1e-4;  // s
+  auto right = cam1.begin();
+  for (const auto& [t, path] : cam0) {
+    while (right != cam1.end() && right->first < t - kSyncTolerance)
+      ++right;
+    if (right != cam1.end() && std::abs(right->first - t) <= kSyncTolerance) {
+      stereo_.push_back({.timestamp = t, .left = path, .right = right->second});
+      ++right;
+    }
+  }
+  if (stereo_.size() < cam0.size()) {
+    get_logger()->warn("Dropped {} cam0 frames with no matching cam1 timestamp",
+                       cam0.size() - stereo_.size());
+  }
+}
 
-  std::string line;
-  while (std::getline(ifs, line)) {
-    line = trim(line);
-    if (line.empty() || line[0] == '#') continue;
-
-    std::istringstream ss(line);
-    std::string token;
-    std::vector<std::string> tokens;
-    while (std::getline(ss, token, ','))
-      tokens.push_back(trim(token));
-
-    // EuRoC GT format:
-    //   timestamp, p_x, p_y, p_z, q_w, q_x, q_y, q_z,
-    //   v_x, v_y, v_z, bw_x, bw_y, bw_z, ba_x, ba_y, ba_z
-    if (tokens.size() < 17) continue;
-
+// ---------------------------------------------------------------------------
+// Columns: timestamp, p (x, y, z), q (w, x, y, z), v, gyro bias, accelerometer bias
+void EurocReader::loadGroundTruth() {
+  for (const CsvRow& row : readCsv(base_path_ + "/state_groundtruth_estimate0/data.csv", 16)) {
     GroundTruth gt;
-    gt.timestamp = ns_to_sec(std::stoll(tokens[0]));
-    gt.p = {std::stod(tokens[1]), std::stod(tokens[2]), std::stod(tokens[3])};
-    gt.q = Eigen::Quaterniond(std::stod(tokens[4]),   // w
-                              std::stod(tokens[5]),   // x
-                              std::stod(tokens[6]),   // y
-                              std::stod(tokens[7]));  // z
-    gt.v = {std::stod(tokens[8]), std::stod(tokens[9]), std::stod(tokens[10])};
-    gt.b_g = {std::stod(tokens[11]), std::stod(tokens[12]), std::stod(tokens[13])};
-    gt.b_a = {std::stod(tokens[14]), std::stod(tokens[15]), std::stod(tokens[16])};
+    gt.timestamp = row.timestamp;
+    gt.p = row.vector(0);
+    gt.q = Eigen::Quaterniond(row.number(3), row.number(4), row.number(5), row.number(6));
+    gt.v = row.vector(7);
+    gt.b_g = row.vector(10);
+    gt.b_a = row.vector(13);
     ground_truth_.push_back(gt);
   }
-
-  return !ground_truth_.empty();
 }
 
 // ---------------------------------------------------------------------------
 void EurocReader::buildTimeline() {
-  events_.clear();
-  events_.reserve(imu_data_.size() + stereo_timestamps_.size());
-
-  for (size_t i = 0; i < imu_data_.size(); ++i)
-    events_.push_back({.type = DataEvent::IMU, .index = i});
-
-  for (size_t i = 0; i < stereo_timestamps_.size(); ++i)
-    events_.push_back({.type = DataEvent::STEREO, .index = i});
-
-  // Sort by timestamp
-  std::ranges::sort(events_, [this](const DataEvent& a, const DataEvent& b) {
-    const double ta =
-        (a.type == DataEvent::IMU) ? imu_data_[a.index].timestamp : stereo_timestamps_[a.index];
-    const double tb =
-        (b.type == DataEvent::IMU) ? imu_data_[b.index].timestamp : stereo_timestamps_[b.index];
-    return ta < tb;
+  events_.reserve(imu_data_.size() + stereo_.size());
+  for (std::size_t i = 0; i < imu_data_.size(); ++i)
+    events_.push_back({.type = Event::Type::kImu, .index = i});
+  for (std::size_t i = 0; i < stereo_.size(); ++i)
+    events_.push_back({.type = Event::Type::kStereo, .index = i});
+  std::ranges::sort(events_, {}, [this](const Event& e) {
+    return e.type == Event::Type::kImu ? imu_data_[e.index].timestamp : stereo_[e.index].timestamp;
   });
 }
 
 // ---------------------------------------------------------------------------
-StereoImages EurocReader::loadStereo(size_t stereo_index) const {
-  StereoImages si;
-  si.timestamp = stereo_timestamps_.at(stereo_index);
-
-  // Entries are equal-length and timestamp-matched after load().
-  si.left = cv::imread(cam0_entries_.at(stereo_index).second, cv::IMREAD_GRAYSCALE);
-  si.right = cv::imread(cam1_entries_.at(stereo_index).second, cv::IMREAD_GRAYSCALE);
-
-  if (si.left.empty())
-    get_logger()->warn("Failed to load left image: {}", cam0_entries_.at(stereo_index).second);
-  if (si.right.empty())
-    get_logger()->warn("Failed to load right image: {}", cam1_entries_.at(stereo_index).second);
-
-  return si;
+StereoImages EurocReader::loadStereo(std::size_t index) const {
+  EASY_FUNCTION(profiler::colors::Grey);
+  const StereoEntry& entry = stereo_.at(index);
+  const auto read = [](const std::string& path) {
+    cv::Mat image = cv::imread(path, cv::IMREAD_GRAYSCALE);
+    if (image.empty()) get_logger()->warn("Failed to load image: {}", path);
+    return image;
+  };
+  return {.timestamp = entry.timestamp, .left = read(entry.left), .right = read(entry.right)};
 }
 
 // ---------------------------------------------------------------------------
-bool EurocReader::closestGroundTruth(double t, GroundTruth& out, double max_dt) const {
-  if (ground_truth_.empty()) return false;
-
-  // Binary search for closest timestamp
-  auto it = std::ranges::lower_bound(
-      ground_truth_,           // 1. The range of objects
-      t,                       // 2. The value to search for (double)
-      std::ranges::less{},     // 3. How to compare ( < )
-      &GroundTruth::timestamp  // 4. PROJECTION: Extract this for comparison
-  );
-
-  if (it == ground_truth_.end()) {
-    out = ground_truth_.back();
-  } else if (it == ground_truth_.begin()) {
-    out = ground_truth_.front();
-  } else {
-    auto prev = std::prev(it);
-    out = (std::abs(it->timestamp - t) < std::abs(prev->timestamp - t)) ? *it : *prev;
+std::optional<GroundTruth> EurocReader::closestGroundTruth(double t, double max_dt) const {
+  if (ground_truth_.empty()) return std::nullopt;
+  auto it = std::ranges::lower_bound(ground_truth_, t, {}, &GroundTruth::timestamp);
+  if (it == ground_truth_.end() ||
+      (it != ground_truth_.begin() &&
+       std::abs(it->timestamp - t) >= std::abs(std::prev(it)->timestamp - t))) {
+    --it;
   }
-
-  // Reject associations that are too far in time (e.g. EuRoC GT often starts
-  // ~1–2 s after the cameras).  Callers that need a hard sync — especially
-  // state initialisation — must not silently adopt a future/past pose.
-  if (max_dt >= 0.0 && std::abs(out.timestamp - t) > max_dt) return false;
-  return true;
+  if (std::abs(it->timestamp - t) > max_dt) return std::nullopt;
+  return *it;
 }
 
 // ---------------------------------------------------------------------------
 void EurocReader::replay(const ImuCallback& on_imu, const StereoCallback& on_stereo) const {
-  for (const auto& ev : events_) {
-    if (ev.type == DataEvent::IMU) {
-      on_imu(imu_data_[ev.index]);
+  for (const auto& [type, index] : events_) {
+    if (type == Event::Type::kImu) {
+      on_imu(imu_data_[index]);
     } else {
-      on_stereo(loadStereo(ev.index));
+      on_stereo(loadStereo(index));
     }
   }
 }

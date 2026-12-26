@@ -4,6 +4,7 @@
 #include "ekf_vio/schmidt_msckf.hpp"
 
 #include "ekf_vio/logging.hpp"
+#include "ekf_vio/profiler.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -98,7 +99,7 @@ SchmidtMsckf::SchmidtMsckf(StereoRig rig, const Params& params)
     calib_active_.assign(static_cast<std::size_t>(calib_dim_), false);
     const auto mark = [&](int start, int size, CalibMode mode) {
       for (int i = start; i < start + size; ++i)
-        calib_active_[static_cast<std::size_t>(i)] = mode == CalibMode::kEstimate;
+        calib_active_[i] = mode == CalibMode::kEstimate;
       calib_consider_ = calib_consider_ || mode == CalibMode::kConsider;
     };
     mark(msckf::kCalibThetaCI, 6, c.imu_extrinsics);
@@ -219,6 +220,7 @@ Eigen::Index SchmidtMsckf::landmarkCol(int j) const {
 // which are static.
 // ---------------------------------------------------------------------------
 void SchmidtMsckf::predict(const ImuData& imu, double dt) {
+  EASY_FUNCTION(profiler::colors::Amber);
   LinearizationView before;
   if (recorder_) before = linearizationView();
   ImuPropagator::Transition tr = propagator_.propagate(imu_.value, imu, dt, imu_lin_);
@@ -334,12 +336,13 @@ void SchmidtMsckf::removeBlock(Eigen::Index pos, Eigen::Index size) {
 }
 
 void SchmidtMsckf::removeLandmark(int j) {
+  EASY_FUNCTION(profiler::colors::Green);
   LinearizationView before;
   if (recorder_) before = linearizationView();
   const Eigen::Index n = dim();
   const Eigen::Index pos = landmarkCol(j);
   removeBlock(pos, kLandmarkDim);
-  landmark_of_feature_.erase(landmarks_[static_cast<std::size_t>(j)].feature_id);
+  landmark_of_feature_.erase(landmarks_[j].feature_id);
   landmarks_.erase(landmarks_.begin() + j);
   for (auto& [id, k] : landmark_of_feature_) {
     if (k > j) --k;
@@ -359,6 +362,7 @@ void SchmidtMsckf::removeLandmark(int j) {
 // The new clone goes after the existing clones, before the landmarks.
 // ---------------------------------------------------------------------------
 void SchmidtMsckf::augmentClone() {
+  EASY_FUNCTION(profiler::colors::Green);
   const Eigen::Index n = dim();
   const Eigen::Index pos = numActive();  // the new clone's first column
   LinearizationView before;
@@ -464,10 +468,11 @@ int SchmidtMsckf::leastCovisibleKeyframe() const {
 }
 
 SchmidtMsckf::WindowPlan SchmidtMsckf::planWindow() {
+  EASY_FUNCTION(profiler::colors::Green);
   WindowPlan plan;
   const int older = numClones() - kRecentFrames;  // clones that are not among the newest
   if (older >= 1) {
-    Clone& frame = clones_[static_cast<std::size_t>(older - 1)];
+    Clone& frame = clones_[older - 1];
     if (!frame.keyframe) {
       const Clone* last_keyframe = nullptr;
       for (const auto& c : clones_) {
@@ -479,7 +484,7 @@ SchmidtMsckf::WindowPlan SchmidtMsckf::planWindow() {
     }
   }
   for (int i = 0; i < older; ++i) {
-    const Clone& c = clones_[static_cast<std::size_t>(i)];
+    const Clone& c = clones_[i];
     if (!c.keyframe) plan.regular.push_back(c.id);
   }
   // Two frames of a track are the fewest that a pair residual can use, so
@@ -496,6 +501,7 @@ SchmidtMsckf::WindowPlan SchmidtMsckf::planWindow() {
 // ---------------------------------------------------------------------------
 std::pair<std::vector<SchmidtMsckf::TrackTask>, std::vector<int>> SchmidtMsckf::selectTracks(
     const std::unordered_set<int>& seen, const WindowPlan& plan) {
+  EASY_FUNCTION(profiler::colors::Green);
   std::vector<TrackTask> tasks;
   std::vector<int> ended;
   std::vector<int> candidates;
@@ -555,6 +561,7 @@ std::pair<std::vector<SchmidtMsckf::TrackTask>, std::vector<int>> SchmidtMsckf::
 // ---------------------------------------------------------------------------
 std::vector<std::pair<int, SchmidtMsckf::Track>> SchmidtMsckf::pairTracks(
     const std::vector<int>& used, const std::vector<int>& regular) const {
+  EASY_FUNCTION(profiler::colors::Green);
   std::vector<std::pair<int, Track>> out;
   if (regular.empty()) return out;
   const std::unordered_set<int> skip(used.begin(), used.end());
@@ -577,6 +584,7 @@ std::vector<std::pair<int, SchmidtMsckf::Track>> SchmidtMsckf::pairTracks(
 // Update
 // ---------------------------------------------------------------------------
 void SchmidtMsckf::update(const std::vector<Feature>& features) {
+  EASY_FUNCTION(profiler::colors::Green);
   stats_ = UpdateStats{};
   diagnostics_.clear();
   landmark_diagnostics_.clear();
@@ -616,7 +624,7 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
 
   // 2. Marginalise landmarks the tracker lost (ids are not reused)
   for (int j = numLandmarks() - 1; j >= 0; --j) {
-    if (!seen.contains(landmarks_[static_cast<std::size_t>(j)].feature_id)) removeLandmark(j);
+    if (!seen.contains(landmarks_[j].feature_id)) removeLandmark(j);
   }
 
   // 3. Window and tracks to process
@@ -626,6 +634,7 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
   const auto [tasks, ended] = selectTracks(seen, plan);
 
   // 4. Residuals
+  EASY_BLOCK("Track residuals", profiler::colors::Green);
   std::vector<TrackResidual> track_res;
   const auto process = [&](int id, const Track& track, int min_observations, bool promote) {
     ++stats_.tracks_processed;
@@ -646,6 +655,7 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
     process(id, part, 2, false);
     if (track_res.size() > used) ++stats_.pair_tracks_accepted;
   }
+  EASY_END_BLOCK;
   // Landmarks promoted above already used this frame's observation in their
   // track; the landmark observations below are of older landmarks only.
   for (const int id : ended)
@@ -660,6 +670,7 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
     fej_.eps_rows += t.eps_rows;
   };
 
+  EASY_BLOCK("Landmark residuals", profiler::colors::Green);
   std::vector<LandmarkResidual> landmark_res;
   std::vector<int> rejected;
   for (const auto& [id, z, stereo] : landmark_obs) {
@@ -676,6 +687,8 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
       rejected.push_back(j);
     }
   }
+
+  EASY_END_BLOCK;
 
   // Too few residuals to check each other: apply none of them
   if (const std::size_t n = track_res.size() + landmark_res.size();
@@ -758,6 +771,7 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
 // ---------------------------------------------------------------------------
 bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool promote,
                                  TrackResidual& res, TrackDiagnostic& diag) {
+  EASY_FUNCTION(profiler::colors::Green);
   // Observations whose clone is still in the window
   std::vector<msckf::RigObservation> obs;
   std::vector<int> idx;
@@ -766,22 +780,22 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
   for (const auto& o : track) {
     const int k = cloneIndex(o.clone_id);
     if (k < 0) continue;
-    obs.push_back(
-        {.T_wb = clones_[static_cast<std::size_t>(k)].pose.value, .z = o.z, .stereo = o.stereo});
+    obs.push_back({.T_wb = clones_[k].pose.value, .z = o.z, .stereo = o.stereo});
     idx.push_back(k);
   }
   if (std::cmp_less(obs.size(), min_observations)) return false;
 
   diag.outcome = TrackOutcome::kTriangulationFailed;
-  Eigen::Vector3d p_f;
   // Seed with the stereo point of the first in-window observation
   const auto first =
       std::ranges::find_if(track, [&](const TrackObs& o) { return cloneIndex(o.clone_id) >= 0; });
-  if (!msckf::triangulateRig(rig_, obs, first->p_c, params_.triangulation, p_f)) return false;
+  const auto triangulated = msckf::triangulateRig(rig_, obs, first->p_c, params_.triangulation);
+  if (!triangulated) return false;
+  const Eigen::Vector3d& p_f = *triangulated;
   ++stats_.tracks_triangulated;
   diag.p_w = p_f;
   {
-    const Clone& newest = clones_[static_cast<std::size_t>(idx.back())];
+    const Clone& newest = clones_[idx.back()];
     diag.depth = (rig_.T_c0_i * (newest.pose.value.inverse() * p_f)).z();
   }
   diag.outcome = TrackOutcome::kBehindCamera;
@@ -815,7 +829,7 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
     Eigen::MatrixXd Hp;
     Eigen::MatrixXd Hf;
     Eigen::MatrixXd Hc;
-    const Clone& c = clones_[static_cast<std::size_t>(idx[ui])];
+    const Clone& c = clones_[idx[ui]];
     if (!linearizeFor(c, p_f, p_f, diag.feature_id, obs[ui].z, obs[ui].stereo, ri, Hp, Hf,
                       cd > 0 ? &Hc : nullptr)) {
       return false;
@@ -867,7 +881,7 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
     cols.push_back(calib_start_ + i);
   for (Eigen::Index i = 0; i < k; ++i) {
     for (Eigen::Index j = 0; j < kCloneDim; ++j)
-      cols.push_back(cloneCol(idx[static_cast<std::size_t>(i)]) + j);
+      cols.push_back(cloneCol(idx[i]) + j);
   }
   const Eigen::MatrixXd P_rows = P_(cols, Eigen::all);  // local rows of P
   const Eigen::MatrixXd P_loc = P_rows(Eigen::all, cols);
@@ -909,7 +923,7 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
   res.H_c = Eigen::MatrixXd::Zero(r.size(), cd + nc);
   if (cd > 0) res.H_c.leftCols(cd) = H_loc.leftCols(cd);
   for (Eigen::Index i = 0; i < k; ++i) {
-    res.H_c.middleCols<kCloneDim>(cd + (kCloneDim * idx[static_cast<std::size_t>(i)])) =
+    res.H_c.middleCols<kCloneDim>(cd + (kCloneDim * idx[i])) =
         H_loc.middleCols<kCloneDim>(cd + (kCloneDim * i));
   }
   res.r = std::move(r);
@@ -958,8 +972,9 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
 // ---------------------------------------------------------------------------
 bool SchmidtMsckf::landmarkResidual(int j, const Eigen::Vector4d& z, bool stereo,
                                     LandmarkResidual& res, LandmarkDiagnostic& diag) {
+  EASY_FUNCTION(profiler::colors::Green);
   const int c = numClones() - 1;
-  const Landmark& lm = landmarks_[static_cast<std::size_t>(j)];
+  const Landmark& lm = landmarks_[j];
   const Clone& clone = clones_.back();
   Eigen::VectorXd r;
   Eigen::MatrixXd Hp;
@@ -1041,6 +1056,7 @@ bool SchmidtMsckf::landmarkResidual(int j, const Eigen::Vector4d& z, bool stereo
 // ---------------------------------------------------------------------------
 void SchmidtMsckf::applyUpdate(const std::vector<TrackResidual>& tracks,
                                const std::vector<LandmarkResidual>& landmarks) {
+  EASY_FUNCTION(profiler::colors::Green);
   const Eigen::Index n = dim();
   const Eigen::Index cd = calib_dim_;
   const Eigen::Index nc = kCloneDim * numClones();
@@ -1072,12 +1088,13 @@ void SchmidtMsckf::applyUpdate(const std::vector<TrackResidual>& tracks,
   }
   const Eigen::Index cc = cloneCol(numClones() - 1);  // newest clone column
 
+  EASY_BLOCK("Innovation covariance", profiler::colors::Green);
   // P Hᵀ  (n × m)
   Eigen::MatrixXd PHt(n, m);
   PHt.leftCols(rt).noalias() = P_.middleCols(calib_start_, nx) * H_t.transpose();
   for (Eigen::Index l = 0; l < nl; ++l) {
-    const auto& L = landmarks[static_cast<std::size_t>(l)];
-    auto block = PHt.middleCols(lrow[static_cast<std::size_t>(l)], L.r.size());
+    const auto& L = landmarks[l];
+    auto block = PHt.middleCols(lrow[l], L.r.size());
     block.noalias() = (P_.middleCols<kCloneDim>(cc) * L.H_pose.transpose()) +
                       (P_.middleCols<kLandmarkDim>(landmarkCol(L.landmark)) * L.H_f.transpose());
     if (cd > 0) block.noalias() += P_.middleCols(calib_start_, cd) * L.H_calib.transpose();
@@ -1087,8 +1104,8 @@ void SchmidtMsckf::applyUpdate(const std::vector<TrackResidual>& tracks,
   Eigen::MatrixXd S(m, m);
   S.topRows(rt).noalias() = H_t * PHt.middleRows(calib_start_, nx);
   for (Eigen::Index l = 0; l < nl; ++l) {
-    const auto& L = landmarks[static_cast<std::size_t>(l)];
-    auto block = S.middleRows(lrow[static_cast<std::size_t>(l)], L.r.size());
+    const auto& L = landmarks[l];
+    auto block = S.middleRows(lrow[l], L.r.size());
     block.noalias() = (L.H_pose * PHt.middleRows<kCloneDim>(cc)) +
                       (L.H_f * PHt.middleRows<kLandmarkDim>(landmarkCol(L.landmark)));
     if (cd > 0) block.noalias() += L.H_calib * PHt.middleRows(calib_start_, cd);
@@ -1096,14 +1113,16 @@ void SchmidtMsckf::applyUpdate(const std::vector<TrackResidual>& tracks,
   S = 0.5 * (S + S.transpose()).eval();
   S.diagonal().array() += sig2;
 
+  EASY_END_BLOCK;
+
   // Recorded before the solve: an update that is then skipped (S not positive definite) is
   // still checked, since its H was formed at the same first estimates.
   if (recorder_) {
     Eigen::MatrixXd H = Eigen::MatrixXd::Zero(m, n);
     H.block(0, calib_start_, rt, nx) = H_t;
     for (Eigen::Index l = 0; l < nl; ++l) {
-      const auto& L = landmarks[static_cast<std::size_t>(l)];
-      const Eigen::Index r0 = lrow[static_cast<std::size_t>(l)];
+      const auto& L = landmarks[l];
+      const Eigen::Index r0 = lrow[l];
       H.block(r0, cc, L.r.size(), kCloneDim) = L.H_pose;
       H.block(r0, landmarkCol(L.landmark), L.r.size(), kLandmarkDim) = L.H_f;
       if (cd > 0) H.block(r0, calib_start_, L.r.size(), cd) = L.H_calib;
@@ -1116,28 +1135,29 @@ void SchmidtMsckf::applyUpdate(const std::vector<TrackResidual>& tracks,
   for (std::size_t l = 0; l < landmarks.size(); ++l)
     r.segment(lrow[l], landmarks[l].r.size()) = landmarks[l].r;
 
-  Eigen::VectorXd dx;
-  bool ok = false;
+  EASY_BLOCK("Schmidt update", profiler::colors::Green);
+  std::optional<Eigen::VectorXd> correction;
   if (calib_consider_) {
     // Consider-mode calibration states sit between active states
     std::vector<bool> active(static_cast<std::size_t>(n), false);
     for (Eigen::Index i = 0; i < numActive(); ++i)
-      active[static_cast<std::size_t>(i)] = true;
+      active[i] = true;
     for (Eigen::Index i = 0; i < imu_intr_dim_; ++i)
-      active[static_cast<std::size_t>(kImuIntrinsicsStart + i)] = imu_intr_active_;
+      active[kImuIntrinsicsStart + i] = imu_intr_active_;
     for (Eigen::Index i = 0; i < cd; ++i) {
-      active[static_cast<std::size_t>(calib_start_ + i)] =
-          calib_active_[static_cast<std::size_t>(i)] ||
-          P_(calib_start_ + i, calib_start_ + i) == 0.0;  // fixed: zero gain anyway
+      active[calib_start_ + i] = calib_active_[i] || P_(calib_start_ + i, calib_start_ + i) ==
+                                                         0.0;  // fixed: zero gain anyway
     }
-    ok = msckf::schmidtUpdateMasked(P_, active, PHt, S, r, dx);
+    correction = msckf::schmidtUpdateMasked(P_, active, PHt, S, r);
   } else {
-    ok = msckf::schmidtUpdate(P_, numActive(), PHt, S, r, dx);
+    correction = msckf::schmidtUpdate(P_, numActive(), PHt, S, r);
   }
-  if (!ok) {
+  EASY_END_BLOCK;
+  if (!correction) {
     get_logger()->warn("[MSCKF] update skipped (S not positive definite or non-finite correction)");
     return;
   }
+  const Eigen::VectorXd& dx = *correction;
 
   if (fej_enabled_) {
     fej_.jump_p = dx.segment<3>(0).norm();
@@ -1158,7 +1178,7 @@ void SchmidtMsckf::applyUpdate(const std::vector<TrackResidual>& tracks,
   if (cd > 0) applyCalibrationCorrection(dx.segment(calib_start_, cd));
   for (int i = 0; i < numClones(); ++i) {
     const Eigen::Index c = cloneCol(i);
-    auto& T = clones_[static_cast<std::size_t>(i)].pose.value;
+    auto& T = clones_[i].pose.value;
     T.translation() += dx.segment<3>(c);
     T.so3() = T.so3() * Sophus::SO3d::exp(dx.segment<3>(c + 3));
   }
@@ -1167,11 +1187,12 @@ void SchmidtMsckf::applyUpdate(const std::vector<TrackResidual>& tracks,
 
 // ---------------------------------------------------------------------------
 void SchmidtMsckf::marginalizeClone(int clone_id) {
+  EASY_FUNCTION(profiler::colors::Green);
   const int i = cloneIndex(clone_id);
   if (i < 0) return;
   LinearizationView before;
   if (recorder_) before = linearizationView();
-  const bool keyframe = clones_[static_cast<std::size_t>(i)].keyframe;
+  const bool keyframe = clones_[i].keyframe;
   const Eigen::Index n = dim();
   const Eigen::Index pos = cloneCol(i);
   removeBlock(pos, kCloneDim);

@@ -41,7 +41,6 @@ imu:
   gyro_walk:   1.9393e-5    # rad/s²/√Hz
   accel_walk:  3.0e-3       # m/s³/√Hz
   gyro_scale_walk: 1.0e-5   # 1/s/√Hz, scale drift (temperature); chosen on TUM-VI
-  frequency:   200.0        # Hz
 
 # ── Estimator (Schmidt-MSCKF) ─────────────────────────────────
 estimator:
@@ -57,35 +56,27 @@ estimator:
 # ── Feature Tracker ───────────────────────────────────────────
 tracker:
   max_features:      300
-  fast_threshold:    20
   lk_win_size:       21
   lk_max_level:      3
   min_disparity:        1.0   # pixels
   max_disparity:      200.0   # pixels
   stereo_search_radius: 40   # ZNCC 1-D search half-width around left x (px); raise for close objects
-  use_lk_stereo:      false  # true = LK optical-flow stereo; false = ZNCC patch matching (default)
   ransac_thresh_px:     1.0   # E-matrix RANSAC inlier threshold (px)
   min_flow_zncc:        0.5   # drop an optical-flow track whose patches in the two frames match
                               # worse (ZNCC; exposure steps); 0 = off (docs/ekf_vio_math.md §18)
-  epipolar_thresh_px: 3.0   # max vertical disparity for rectified stereo (px)
   grid:                       # keypoint distribution (docs/ekf_vio_math.md §18)
-    enabled:          true      # every frame, best corner of each empty cell (off: strongest
-                                # corners only when fewer than max_features / 2 are tracked)
     cell:             24        # cell size (px)
     fast_threshold:   7         # FAST threshold of the grid pass: weak-texture cells too
     max_per_cell:     2
     min_distance:     8.0       # px from every tracked or chosen corner
-    shi_tomasi:       true      # rank corners by the smaller gradient eigenvalue
   motion_prior:               # camera motion predicted by the filter (docs/ekf_vio_math.md §17)
     enabled:          true
     lk_win_size:      15        # optical flow window when it starts at the predicted pixel (px)
     lk_max_level:     1         # pyramid levels above the base when it starts there
     gate:             false     # true: the gate below replaces the essential-matrix RANSAC
-    gate_plane:       true      # edge weighting of the gate; no effect while gate is false
-    ecc:              false     # opt-in: track from the prediction by ECC (gain-invariant) (§20)
-    ecc_min_score:    0.5       # ZNCC an ECC track needs; stricter drops faint distant points
     gate_px:          1.0       # outlier gate: angle from the predicted epipolar arc, in px at f
-                                # (with gate_plane, times cos²θ: tighter at the edge)
+                                # at the image centre, times cos²θ: tighter than RANSAC at the
+                                # fisheye edge (docs/ekf_vio_math.md §19)
     gate_sigma_t:     0.003     # m, translation error of the prediction: gate + f λ σ_t
     gate_sigma_td:    0.001     # s, time-offset error, as rotation error: gate + f |ω| σ_td
     min_inlier_ratio: 0.5       # fewer tracks pass the gate: essential-matrix RANSAC this frame

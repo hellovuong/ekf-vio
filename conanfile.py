@@ -25,11 +25,13 @@ class EkfVioConan(ConanFile):
     settings = "os", "arch", "compiler", "build_type"
     options = {
         "with_rerun": [True, False],
+        "with_profiler": [True, False],
         "with_tests": [True, False],
         "coverage": [True, False],
     }
     default_options = {
         "with_rerun": True,
+        "with_profiler": True,
         "with_tests": True,
         "coverage": False,
         # ── Sophus: use its basic logger, so it does not pin an fmt that clashes with spdlog's.
@@ -68,6 +70,8 @@ class EkfVioConan(ConanFile):
         self.requires("sophus/1.22.10")
         self.requires("spdlog/1.17.0")
         self.requires("yaml-cpp/0.9.0")
+        if self.options.with_profiler:
+            self.requires("easy_profiler/2.1.0")
         if self.options.with_rerun:
             # Rerun 0.47 is validated against Arrow 26 from ConanCenter.
             self.requires("arrow/26.0.1")
@@ -83,6 +87,7 @@ class EkfVioConan(ConanFile):
         CMakeDeps(self).generate()
         tc = CMakeToolchain(self)
         tc.cache_variables["WITH_RERUN"] = bool(self.options.with_rerun)
+        tc.cache_variables["WITH_PROFILER"] = bool(self.options.with_profiler)
         tc.cache_variables["BUILD_TESTING"] = bool(self.options.with_tests)
         tc.cache_variables["USE_COVERAGE"] = bool(self.options.coverage)
         tc.cache_variables["CMAKE_EXPORT_COMPILE_COMMANDS"] = True

@@ -36,14 +36,48 @@ void makeShiftedStereoPair(int w, int h, int disparity_px, cv::Mat& left, cv::Ma
   left.colRange(disparity_px, w).copyTo(right.colRange(0, w - disparity_px));
 }
 
-// Right image shifted both horizontally (disparity) and vertically (row_shift_px).
-// Used to exercise epipolar-violation rejection in the LK stereo matcher.
-void makeShiftedStereoPairWithRowOffset(int w, int h, int disparity_px, int row_shift_px,
-                                        cv::Mat& left, cv::Mat& right) {
-  makeShiftedStereoPair(w, h, disparity_px, left, right);
-  const cv::Mat M = cv::Mat(cv::Matx23d(1, 0, 0, 0, 1, static_cast<double>(row_shift_px)));
-  cv::warpAffine(right, right, M, right.size());
-}
+// Texture made of Gaussian blobs, evaluated exactly at any position (no resampling error)
+class BlobTexture {
+ public:
+  BlobTexture() {
+    blobs_.reserve(6000);
+    cv::RNG rng(11);
+    for (int k = 0; k < 6000; ++k) {
+      // Sequenced draws: the order of the four uniforms fixes the texture
+      const double u = rng.uniform(-40.0, 680.0);
+      const double v = rng.uniform(-20.0, 500.0);
+      const double a = rng.uniform(-1.0, 1.0);
+      const double s = rng.uniform(1.5, 4.0);
+      blobs_.push_back({.u = u, .v = v, .a = a, .s = s});
+    }
+  }
+
+  // img(u, v) = texture(u + du, v + dv): the content moves left by du and up by dv
+  [[nodiscard]] cv::Mat shifted(double du, double dv = 0.0) const {
+    cv::Mat acc = cv::Mat::zeros(480, 640, CV_64F);
+    for (const auto& b : blobs_) {
+      const int r = static_cast<int>(std::ceil(3.0 * b.s));
+      for (int v = std::max(0, static_cast<int>(b.v) - r);
+           v <= std::min(479, static_cast<int>(b.v) + r); ++v) {
+        for (int u = std::max(0, static_cast<int>(b.u - du) - r);
+             u <= std::min(639, static_cast<int>(b.u - du) + r); ++u) {
+          const double eu = u + du - b.u;
+          const double ev = v + dv - b.v;
+          acc.at<double>(v, u) += b.a * std::exp(-((eu * eu) + (ev * ev)) / (2.0 * b.s * b.s));
+        }
+      }
+    }
+    cv::Mat out;
+    acc.convertTo(out, CV_8U, 60.0, 128.0);
+    return out;
+  }
+
+ private:
+  struct Blob {
+    double u, v, a, s;
+  };
+  std::vector<Blob> blobs_;
+};
 
 double medianDepth(const std::vector<ekf_vio::Feature>& features) {
   std::vector<double> z;
@@ -60,7 +94,6 @@ TEST(StereoTrackerTest, TriangulatesExpectedDepthFromKnownDisparity) {
   const auto cam = makeCamera();
   ekf_vio::StereoTracker::Params p;
   p.max_features = 300;
-  p.fast_threshold = 15;
   p.min_disparity = 2.0;
   p.max_disparity = 120.0;
 
@@ -90,7 +123,6 @@ TEST(StereoTrackerZncc, IlluminationInvariantMatch) {
   const auto cam = makeCamera();
   ekf_vio::StereoTracker::Params p;
   p.max_features = 300;
-  p.fast_threshold = 15;
   p.min_disparity = 2.0;
   p.max_disparity = 120.0;
 
@@ -120,7 +152,6 @@ TEST(StereoTrackerZncc, RejectsRandomRightImage) {
   const auto cam = makeCamera();
   ekf_vio::StereoTracker::Params p;
   p.max_features = 300;
-  p.fast_threshold = 15;
   p.min_disparity = 1.0;
   p.max_disparity = 200.0;
 
@@ -146,7 +177,6 @@ TEST(StereoTrackerZncc, LargeDisparityBeyondSearchRadiusRejected) {
   const auto cam = makeCamera();
   ekf_vio::StereoTracker::Params p;
   p.max_features = 300;
-  p.fast_threshold = 15;
   p.min_disparity = 1.0;
   p.max_disparity = 200.0;
   p.stereo_search_radius = 20;  // tight window
@@ -171,48 +201,14 @@ TEST(StereoTrackerZncc, KeepsLeftSubPixelPart) {
   const auto cam = makeCamera();
   ekf_vio::StereoTracker::Params p;
   p.max_features = 200;
-  p.fast_threshold = 10;
   p.min_disparity = 1.0;
   p.max_disparity = 120.0;
   ekf_vio::StereoTracker tracker(cam, p);
 
-  // Sum of Gaussian blobs evaluated exactly at the shifted position (no resampling error)
-  struct Blob {
-    double u, v, a, s;
-  };
-  std::vector<Blob> blobs;
-  blobs.reserve(6000);
-  cv::RNG rng(11);
-  for (int k = 0; k < 6000; ++k) {
-    // Sequenced draws: the order of the four uniforms fixes the texture
-    const double u = rng.uniform(-40.0, 680.0);
-    const double v = rng.uniform(-20.0, 500.0);
-    const double a = rng.uniform(-1.0, 1.0);
-    const double s = rng.uniform(1.5, 4.0);
-    blobs.push_back({.u = u, .v = v, .a = a, .s = s});
-  }
-  // img(u, v) = texture(u + s, v): content moves left by s
-  const auto shifted = [&](double s) {
-    cv::Mat acc = cv::Mat::zeros(480, 640, CV_64F);
-    for (const auto& b : blobs) {
-      const int r = static_cast<int>(std::ceil(3.0 * b.s));
-      for (int v = std::max(0, static_cast<int>(b.v) - r);
-           v <= std::min(479, static_cast<int>(b.v) + r); ++v) {
-        for (int u = std::max(0, static_cast<int>(b.u - s) - r);
-             u <= std::min(639, static_cast<int>(b.u - s) + r); ++u) {
-          const double du = u + s - b.u;
-          const double dv = v - b.v;
-          acc.at<double>(v, u) += b.a * std::exp(-((du * du) + (dv * dv)) / (2.0 * b.s * b.s));
-        }
-      }
-    }
-    cv::Mat out;
-    acc.convertTo(out, CV_8U, 60.0, 128.0);
-    return out;
-  };
+  const BlobTexture texture;
   constexpr double kDisparity = 17.3;
-  (void)tracker.track(shifted(0.0), shifted(kDisparity));
-  const auto features = tracker.track(shifted(0.37), shifted(0.37 + kDisparity));
+  (void)tracker.track(texture.shifted(0.0), texture.shifted(kDisparity));
+  const auto features = tracker.track(texture.shifted(0.37), texture.shifted(0.37 + kDisparity));
 
   double sum2 = 0.0;
   int n = 0;
@@ -235,49 +231,16 @@ TEST(StereoTrackerZncc, MeasuresVerticalOffsetOfTheRightImage) {
   const auto cam = makeCamera();
   ekf_vio::StereoTracker::Params p;
   p.max_features = 200;
-  p.fast_threshold = 10;
   p.min_disparity = 1.0;
   p.max_disparity = 120.0;
   ekf_vio::StereoTracker tracker(cam, p);
 
-  // Sum of Gaussian blobs evaluated exactly at the shifted position (no resampling error)
-  struct Blob {
-    double u, v, a, s;
-  };
-  std::vector<Blob> blobs;
-  blobs.reserve(6000);
-  cv::RNG rng(11);
-  for (int k = 0; k < 6000; ++k) {
-    // Sequenced draws: the order of the four uniforms fixes the texture
-    const double u = rng.uniform(-40.0, 680.0);
-    const double v = rng.uniform(-20.0, 500.0);
-    const double a = rng.uniform(-1.0, 1.0);
-    const double s = rng.uniform(1.5, 4.0);
-    blobs.push_back({.u = u, .v = v, .a = a, .s = s});
-  }
-  // img(u, v) = texture(u + s, v): content moves left by s
-  const auto shifted = [&](double s, double dv = 0.0) {
-    cv::Mat acc = cv::Mat::zeros(480, 640, CV_64F);
-    for (const auto& b : blobs) {
-      const int r = static_cast<int>(std::ceil(3.0 * b.s));
-      for (int v = std::max(0, static_cast<int>(b.v) - r);
-           v <= std::min(479, static_cast<int>(b.v) + r); ++v) {
-        for (int u = std::max(0, static_cast<int>(b.u - s) - r);
-             u <= std::min(639, static_cast<int>(b.u - s) + r); ++u) {
-          const double du = u + s - b.u;
-          const double dv_ = v + dv - b.v;
-          acc.at<double>(v, u) += b.a * std::exp(-((du * du) + (dv_ * dv_)) / (2.0 * b.s * b.s));
-        }
-      }
-    }
-    cv::Mat out;
-    acc.convertTo(out, CV_8U, 60.0, 128.0);
-    return out;
-  };
+  const BlobTexture texture;
   constexpr double kDisparity = 17.3;
   constexpr double kRowOffset = 0.25;  // right content one quarter pixel lower, like TUM-VI
-  (void)tracker.track(shifted(0.0), shifted(kDisparity, -kRowOffset));
-  const auto features = tracker.track(shifted(0.37), shifted(0.37 + kDisparity, -kRowOffset));
+  (void)tracker.track(texture.shifted(0.0), texture.shifted(kDisparity, -kRowOffset));
+  const auto features =
+      tracker.track(texture.shifted(0.37), texture.shifted(0.37 + kDisparity, -kRowOffset));
 
   double sum2 = 0.0;
   double sum2_v = 0.0;
@@ -300,66 +263,11 @@ TEST(StereoTrackerZncc, MeasuresVerticalOffsetOfTheRightImage) {
 }
 
 // ---------------------------------------------------------------------------
-// LK optical-flow stereo tests  (params_.use_lk_stereo = true)
-// ---------------------------------------------------------------------------
-
-// LK stereo should find correct disparity on a horizontally-shifted synthetic
-// pair, producing the expected triangulated depth.
-TEST(StereoTrackerLkStereo, MatchesKnownDisparity) {
-  const auto cam = makeCamera();
-  ekf_vio::StereoTracker::Params p;
-  p.max_features = 300;
-  p.fast_threshold = 15;
-  p.min_disparity = 2.0;
-  p.max_disparity = 120.0;
-  p.use_lk_stereo = true;
-
-  ekf_vio::StereoTracker tracker(cam, p);
-
-  cv::Mat left;
-  cv::Mat right;
-  const int disparity_px = 28;
-  makeShiftedStereoPair(640, 480, disparity_px, left, right);
-
-  const auto features = tracker.track(left, right);
-
-  ASSERT_GT(features.size(), 40u);
-  const double expected_z = cam.fx * cam.baseline / static_cast<double>(disparity_px);
-  EXPECT_NEAR(medianDepth(features), expected_z, 0.5);
-}
-
-// The LK stereo matcher enforces the epipolar constraint: it rejects any match
-// where |Δv| > epipolar_thresh_px.  A right image shifted several rows down
-// should produce very few surviving features.
-TEST(StereoTrackerLkStereo, RejectsEpipolarViolation) {
-  const auto cam = makeCamera();
-  ekf_vio::StereoTracker::Params p;
-  p.max_features = 300;
-  p.fast_threshold = 15;
-  p.min_disparity = 1.0;
-  p.max_disparity = 200.0;
-  p.epipolar_thresh_px = 2.0;
-  p.use_lk_stereo = true;
-
-  ekf_vio::StereoTracker tracker(cam, p);
-
-  cv::Mat left;
-  cv::Mat right;
-  // Right image shifted 10 rows down — far beyond the 2 px epipolar threshold.
-  makeShiftedStereoPairWithRowOffset(640, 480, 20, 10, left, right);
-
-  const auto features = tracker.track(left, right);
-
-  EXPECT_LT(features.size(), 5u);
-}
-
-// ---------------------------------------------------------------------------
 
 TEST(StereoTrackerTest, KeepsFeatureIdsAcrossFrames) {
   const auto cam = makeCamera();
   ekf_vio::StereoTracker::Params p;
   p.max_features = 300;
-  p.fast_threshold = 15;
   p.min_disparity = 2.0;
   p.max_disparity = 120.0;
 
@@ -671,8 +579,8 @@ TEST(StereoTrackerPrior, BadPriorFallsBackToTheFullFlow) {
 // ---------------------------------------------------------------------------
 namespace {
 
-// Blurred noise; full contrast in the top-left quadrant, 1/8 of it elsewhere, so FAST at 20
-// fires almost only in the quadrant and FAST at 7 everywhere.
+// Blurred noise; full contrast in the top-left quadrant, 1/8 of it elsewhere, so the
+// strongest corners are almost all in the quadrant.
 void makeUnevenTexture(int w, int h, int disparity_px, cv::Mat& left, cv::Mat& right) {
   cv::Mat noise(h, w, CV_8U);
   cv::RNG rng(11);
@@ -728,19 +636,13 @@ TEST(StereoTrackerGrid, SpreadsFeaturesOverWeakTexture) {
 
   ekf_vio::StereoTracker::Params p;
   p.max_features = 600;  // more than the 26 × 20 cells
-  p.use_lk_stereo = true;
 
-  ekf_vio::StereoTracker strongest(makeCamera(), p);
-  const Spread before = spreadOf(strongest.track(left, right), kW, kH, 2 * kDisparity);
-
-  p.grid.enabled = true;
   ekf_vio::StereoTracker grid(makeCamera(), p);
   const auto features = grid.track(left, right);
-  const Spread after = spreadOf(features, kW, kH, 2 * kDisparity);
+  const Spread spread = spreadOf(features, kW, kH, 2 * kDisparity);
 
-  EXPECT_LT(before.cells_used, 0.4);  // strongest corners: mostly the bright quadrant
-  EXPECT_GT(after.cells_used, 0.9);
-  EXPECT_GE(after.min_dist, p.grid.min_distance - 1e-3);
+  EXPECT_GT(spread.cells_used, 0.9);
+  EXPECT_GE(spread.min_dist, p.grid.min_distance - 1e-3);
 }
 
 TEST(StereoTrackerGrid, RefillsEveryFrameOnlyWhereFeaturesAreMissing) {
@@ -752,8 +654,6 @@ TEST(StereoTrackerGrid, RefillsEveryFrameOnlyWhereFeaturesAreMissing) {
 
   ekf_vio::StereoTracker::Params p;
   p.max_features = 600;
-  p.use_lk_stereo = true;
-  p.grid.enabled = true;
   ekf_vio::StereoTracker tracker(makeCamera(), p);
   const auto first = tracker.track(left, right);
   const auto second = tracker.track(left, right);  // same image: everything is tracked

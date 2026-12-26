@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased: simpler code, C++23, profiling blocks
+
+No change of behaviour: on EuRoC V1_01 and V1_02 and TUM-VI rooms 1 to 3 the trajectories are
+byte-identical to those of the previous version.
+
+- **Removed**, because no shipped config used them: ECC patch alignment (`motion_prior.ecc`,
+  `stereo_ecc`; results in math doc §20), Lucas-Kanade stereo (`use_lk_stereo`), detection without the
+  grid (`grid.enabled: false`, ranking by FAST score), the gate without edge weighting and the stereo
+  search for tracks with a range. Also the 3-row stereo measurement model, which only tests used. A
+  config that still has one of the keys loads, with a warning that names it.
+- **`loadConfig` fills the parameter structs of the classes**: `Config::estimator` is a
+  `SchmidtMsckf::Params`, `Config::tracker` a `StereoTracker::Params`. The structs in between and the
+  functions that copied them are gone.
+- **`euroc_runner`** is split into the command line, the run, the analysis logs and Rerun. It now
+  rejects unknown options and options without their value instead of ignoring them.
+- **C++23** (GCC 13, Apple clang 17): `std::expected` and `std::optional` results instead of flags and
+  output arguments, `std::views::zip`, `std::to_underlying`, `std::unreachable`.
+- **easy_profiler blocks** in every essential stage. `--profile file.prof` captures them;
+  `with_profiler=False` builds without.
+
 ## Unreleased: minimum support of an update, patch check of the optical flow
 
 - **`estimator.min_update_tracks`** (5; 0 = off): skip an update with fewer accepted residuals

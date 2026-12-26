@@ -235,12 +235,10 @@ class SchmidtMsckf {
   // Current calibration: the rig and the time offset (the config values while fixed)
   [[nodiscard]] const StereoRig& rig() const { return rig_; }
   [[nodiscard]] double timeOffset() const { return td_; }
-  // The rig and time offset the filter started from (prior means)
+  // The rig the filter started from (prior mean)
   [[nodiscard]] const StereoRig& priorRig() const { return rig0_; }
-  [[nodiscard]] double priorTimeOffset() const { return params_.calibration.initial_time_offset; }
-  // Number of calibration states in P (0 or msckf::kCalibDim) and their first column
+  // Number of calibration states in P (0 or msckf::kCalibDim)
   [[nodiscard]] int calibrationDim() const { return static_cast<int>(calib_dim_); }
-  [[nodiscard]] Eigen::Index calibStart() const { return calib_start_; }
   // IMU temperature that k_a is defined against [°C] (NaN before the first one)
   [[nodiscard]] double temperatureReference() const { return propagator_.temperatureReference(); }
   // IMU intrinsics: 0 or IMU_INTRINSICS_DIM states at columns ERR_DIM.., [m_g, d_a, k_a]

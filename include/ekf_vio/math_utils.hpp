@@ -32,47 +32,14 @@ inline Sophus::SO3d rotationToVertical(const Eigen::Vector3d& z) {
 }
 
 // ---------------------------------------------------------------------------
-// Rotation vector → rotation matrix  (exp map on SO3)
+// Huber loss of a residual norm: quadratic up to k, linear above.  The weight
+// is that of iteratively reweighted least squares.
 // ---------------------------------------------------------------------------
-inline Eigen::Matrix3d expSO3(const Eigen::Vector3d& omega) {
-  return Sophus::SO3d::exp(omega).matrix();
+inline double huberWeight(double norm, double k) {
+  return norm <= k ? 1.0 : k / norm;
 }
-
-// ---------------------------------------------------------------------------
-// Rotation matrix → rotation vector  (log map on SO3)
-// ---------------------------------------------------------------------------
-inline Eigen::Vector3d logSO3(const Eigen::Matrix3d& R) {
-  return Sophus::SO3d(R).log();
-}
-
-// ---------------------------------------------------------------------------
-// Quaternion ⊞ error-rotation-vector   (boxplus on SO3)
-//   Body-frame (right-multiply) convention:  R_new = R * exp([δθ]×)
-//   q_new = q ⊗ δq
-// ---------------------------------------------------------------------------
-inline Eigen::Quaterniond boxplus(const Eigen::Quaterniond& q, const Eigen::Vector3d& dtheta) {
-  return (Sophus::SO3d(q) * Sophus::SO3d::exp(dtheta)).unit_quaternion();
-}
-
-// ---------------------------------------------------------------------------
-// Left Jacobian of SO(3)
-// ---------------------------------------------------------------------------
-inline Eigen::Matrix3d leftJacobianSO3(const Eigen::Vector3d& omega) {
-  return Sophus::SO3d::leftJacobian(omega);
-}
-
-// ---------------------------------------------------------------------------
-// Inverse left Jacobian of SO(3)
-// ---------------------------------------------------------------------------
-inline Eigen::Matrix3d invLeftJacobianSO3(const Eigen::Vector3d& omega) {
-  return Sophus::SO3d::leftJacobianInverse(omega);
-}
-
-// ---------------------------------------------------------------------------
-// Gravity vector in world frame (ENU: up = +Z)
-// ---------------------------------------------------------------------------
-inline Eigen::Vector3d gravity() {
-  return {0.0, 0.0, -9.81};
+inline double huberCost(double norm, double k) {
+  return norm <= k ? norm * norm : (2.0 * k * norm) - (k * k);
 }
 
 }  // namespace ekf_vio::math
