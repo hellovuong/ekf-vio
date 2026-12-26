@@ -19,7 +19,7 @@ from conan.tools.cmake import CMake, CMakeDeps, CMakeToolchain, cmake_layout
 
 class EkfVioConan(ConanFile):
     name = "ekf_vio"
-    version = "0.1.0"
+    version = "0.2.0"
     license = "BSD-3-Clause"
     description = "EKF-based Visual-Inertial Odometry (stereo + 6-DOF IMU)"
     settings = "os", "arch", "compiler", "build_type"
