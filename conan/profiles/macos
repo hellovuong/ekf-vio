@@ -16,9 +16,12 @@ compiler.cppstd=20
 
 [conf]
 &:tools.cmake.cmaketoolchain:generator=Ninja
-# easy_profiler 2.1 asks for a CMake policy version that CMake 4 no longer accepts.
-easy_profiler/*:tools.cmake.cmaketoolchain:extra_variables={"CMAKE_POLICY_VERSION_MINIMUM": "3.5"}
 tools.build:compiler_executables={"c": "/usr/bin/clang", "cpp": "/usr/bin/clang++"}
+
+# easy_profiler 2.1 asks for a CMake policy version that CMake 4 no longer accepts. The check runs
+# before CMake reads Conan's toolchain file, so this has to be an environment variable.
+[buildenv]
+easy_profiler/*:CMAKE_POLICY_VERSION_MINIMUM=3.5
 
 # CMake and Ninja come from Conan, so no system install is needed.
 [tool_requires]
