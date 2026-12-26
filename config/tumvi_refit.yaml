@@ -69,6 +69,8 @@ estimator:
   min_track_length: 3       # observations needed before a feature track is used
   gate_rms_px:      0.8     # reject tracks with a nullspace-residual RMS above this (pixels):
                             # occlusion-edge tracks that pass the chi-square gate
+  min_update_tracks: 5      # skip an update with fewer accepted tracks and landmarks; 0 = off:
+                            # with 1-4, too few others can expose a wrong match
   max_landmarks:    0       # Schmidt landmarks off: their fixed means absorb the same
                             # edge errors; rooms 1-3 within 10 % without them
 
@@ -81,6 +83,8 @@ tracker:
   min_disparity:        1.0   # pixels (pinhole pairs only; unused for the fisheye pair)
   max_disparity:      200.0   # pixels (pinhole pairs only; unused for the fisheye pair)
   ransac_thresh_px:     1.0   # E-matrix RANSAC inlier threshold (px, on normalised rays)
+  min_flow_zncc:        0.5   # drop an optical-flow track whose patches in the two frames match
+                              # worse (ZNCC; exposure steps); 0 = off (docs/ekf_vio_math.md §18)
   min_zncc:             0.8   # lowest ZNCC of an accepted left-right match
   stereo_direct_seed:   true  # a track with a range: refine from its predicted curve point,
                               # no ZNCC search (docs/ekf_vio_math.md §19)
