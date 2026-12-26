@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(ekf_vio VERSION 0.1.0 LANGUAGES CXX)
+project(ekf_vio VERSION 0.2.0 LANGUAGES CXX)
 
 # Dependencies are provided by Conan (see conanfile.py):
 #   conan install . -pr:a conan/profiles/macos --build=missing   # or conan/profiles/linux

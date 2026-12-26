@@ -1,6 +1,41 @@
 # Changelog
 
-## Unreleased: documentation
+## v0.2.0 (2026-12-26)
+
+The estimator is new: a Schmidt-MSCKF replaces the EKF of v0.1.0. The project no longer uses ROS.
+
+**Highlights**
+
+- **Schmidt-MSCKF** over a window of keyframes and the newest frames, with first-estimate Jacobians
+  and optional Schmidt landmarks. When it replaced the EKF, ATE fell from 0.622 to 0.076 m on
+  EuRoC V1_01 and from 0.316 to 0.117 m on V1_02; the rotation RPE over 10 frames rose
+  (0.245° to 0.271° and 0.098° to 0.284°).
+- **TUM-VI** on the raw fisheye images, with online calibration of the IMU, the camera extrinsics and
+  intrinsics, and the time offset. `config/tumvi_refit.yaml` has a refitted right camera.
+- **Start without ground truth**, at rest or in motion (`initialization.mode: auto`). The shipped
+  configs still start from ground truth.
+- **Front end** driven by the predicted camera motion: grid detection, seeded stereo matches, an
+  epipolar-arc gate and a patch check of the optical flow.
+- **Tools**: a Rerun debugging view, easy_profiler blocks, and accuracy limits in CI on EuRoC and TUM-VI.
+
+**Upgrading from v0.1.0**
+
+- **Config**: a v0.1.0 config does not load. `estimator.sigma_pixel`, `imu.gyro_scale_walk` and
+  `initial_covariance.gyro_scale` are required, and the `ekf:` and `vo:` blocks are no longer read.
+  Start from `config/euroc.yaml` or `config/tumvi_room.yaml`.
+- **Build**: Conan 2 and a C++23 compiler (GCC 13 or Apple clang 17). Ninja is the generator; delete an
+  old `build/` folder once.
+- **Removed**: the ROS 2 node with its launch files and `package.xml`, `euroc_vo_runner` and the
+  classes `StereoVO`, `EKF` and `EKFRk4`.
+- **`euroc_runner`** rejects unknown options. The Rerun viewer must be version 0.47.0.
+
+**Known limitations**: no loop closure; the covariance is too small on real data; no rolling-shutter
+model. The README lists all of them.
+
+The sections below follow the development, newest first, so an early one can describe something that a
+later one changed or removed.
+
+### Documentation
 
 - **README** shortened and brought in line with the code. The benchmark tables moved to
   `docs/benchmarks.md`.
@@ -8,7 +43,7 @@
   O(dt⁵), when the angular rate changes over the step (§4.1). At 200 Hz that is about 100 times below the
   IMU noise, so the code is unchanged.
 
-## Unreleased: simpler code, C++23, profiling blocks
+### Simpler code, C++23, profiling blocks
 
 No change of behaviour: on EuRoC V1_01 and V1_02 and TUM-VI rooms 1 to 3 the trajectories are
 byte-identical to those of the previous version.
@@ -28,7 +63,7 @@ byte-identical to those of the previous version.
 - **easy_profiler blocks** in every essential stage. `--profile file.prof` captures them;
   `with_profiler=False` builds without.
 
-## Unreleased: minimum support of an update, patch check of the optical flow
+### Minimum support of an update, patch check of the optical flow
 
 - **`estimator.min_update_tracks`** (5; 0 = off): skip an update with fewer accepted residuals
   (tracks plus landmark observations). `UpdateStats::update_skipped` reports it.
@@ -39,13 +74,13 @@ byte-identical to those of the previous version.
 - **Both are on by default** (also for a config without the keys) for robustness, not for accuracy: with both, the mean ATE ratio over rooms 1–3,
   corridor 1 and slides 3 is 1.08 (95 % interval 0.99–1.17); room 3 is 4 % worse (1–7 %). Math doc §10.4 and §18.
 
-## Unreleased: refitted right camera for TUM-VI (`config/tumvi_refit.yaml`)
+### Refitted right camera for TUM-VI (`config/tumvi_refit.yaml`)
 
 - **`config/tumvi_refit.yaml`**: `config/tumvi_room.yaml` with a refitted right camera and left-right
   rotation. ATE 0.81 (0.63–1.00) times that of the dataset calibration over 20 sequences, better on 15;
   corridors 1, 4 and 5, slides 1 and magistrale 3 get worse. `config/tumvi_room.yaml` and the published comparison are unchanged.
 
-## Unreleased: IMU temperature (sensor model stage 6)
+### IMU temperature (sensor model stage 6)
 
 - **Temperature study** (rooms 1–6 and magistrales 1–6, bias against mocap): the accelerometer x
   bias follows temperature with +0.020 m/s²/K, the same in rooms and magistrales; z about −0.005;
@@ -64,7 +99,7 @@ byte-identical to those of the previous version.
 - **`scripts/download_testdata.sh`** also fetches the temperature of a TUM-VI sequence, so CI runs
   with the term active. An already converted sequence needs `scripts/tumvi_temperature.py` once.
 
-## Unreleased: the start chooses its method (`initialization.mode: auto`)
+### The start chooses its method (`initialization.mode: auto`)
 
 - **`initialization.mode: auto`**: the start at rest and the start in motion run side by side and
   the filter starts at the first window either accepts. EuRoC from the first frame: at rest after
@@ -91,7 +126,7 @@ byte-identical to those of the previous version.
   small (speed error over the predicted σ: at least 1.3 to 2.1); `pixel_sigma_scale` is calibrated
   on TUM-VI only, and 20 does not improve the EuRoC trajectories.
 
-## Unreleased: start in motion without ground truth (`initialization.mode: dynamic`)
+### Start in motion without ground truth (`initialization.mode: dynamic`)
 
 - **`initialization.mode: dynamic`**: the filter starts from the first 2 s of tracked frames and IMU
   readings in motion (`DynamicStart`). Default unchanged: the shipped configs keep `ground_truth`.
@@ -124,7 +159,7 @@ byte-identical to those of the previous version.
   motion are not tested. An attempt takes 0.3 s.
 - `math::rotationToVertical()` (shared with `StaticInitializer`).
 
-## Unreleased: ECC patch alignment, opt-in (frontend stage 4)
+### ECC patch alignment, opt-in (frontend stage 4)
 
 - **`alignEcc` / `alignEccPyramid`** (`patch_aligner.hpp`): enhanced correlation coefficient
   alignment of a patch, translation only, invariant to gain and offset, coarse to fine over the
@@ -144,7 +179,7 @@ byte-identical to those of the previous version.
   0.8 dropped faint distant points that hold the heading; together they doubled the yaw drift
   (corridor 1 0.45 m).
 
-## Unreleased: predicted stereo matches and an edge-weighted gate (frontend stage 3)
+### Predicted stereo matches and an edge-weighted gate (frontend stage 3)
 
 - **Predicted range seeds**: a tracked feature's inverse range is moved to the new frame,
   `λ' = λ / ‖R b + λ t‖`, before it seeds the left-right match.
@@ -165,7 +200,7 @@ byte-identical to those of the previous version.
   0.036 / 0.044 / 0.052 → 0.043 / 0.042 / 0.055 m, RPE trans 0.72 → 0.69 cm; tracking on room 1
   17.2 → 12.4 ms. EuRoC unchanged.
 
-## Unreleased: keypoint distribution (frontend stage 2)
+### Keypoint distribution (frontend stage 2)
 
 - **Grid detection** (`tracker.grid`, on in both shipped configs): every frame the best corner of
   each empty 24 px cell, from FAST at threshold 7 so weak-texture cells take part, ranked by the
@@ -178,7 +213,7 @@ byte-identical to those of the previous version.
 - **Cost:** tracking time about triples (5.9 → 17.2 ms on room 1: more stereo searches; RANSAC at its iteration limit in
   frames after auto-exposure steps). Stages 3 and 4 target it.
 
-## Unreleased: motion prior for the tracker (frontend stage 1)
+### Motion prior for the tracker (frontend stage 1)
 
 - **Predicted optical flow.** The runner predicts the left camera's motion from the filter state
   and the IMU readings up to the new exposure (`ImuMeanPredictor`, `cameraMotion`) and calls
@@ -208,7 +243,7 @@ byte-identical to those of the previous version.
   without the prior (OpenCV keeps points up to one window outside). A config without a
   `tracker.motion_prior` block keeps the prior off; both shipped configs turn it on.
 
-## Unreleased: start from rest without ground truth
+### Start from rest without ground truth
 
 - **`StaticInitializer`** (`initialization.mode: static`): the first state and `P0` from a 1 s
   window at rest. Tilt from the mean accelerometer reading, gyro bias from the mean gyro reading,
@@ -223,7 +258,7 @@ byte-identical to those of the previous version.
   V2_01 0.079 ± 0.025 / 0.079 ± 0.027 m.
 - A start in motion (TUM-VI) is not covered yet.
 
-## Unreleased: cost of first estimates (FEJ++ phase 2, diagnostics only)
+### Cost of first estimates (FEJ++ phase 2, diagnostics only)
 
 - **FEJ cost diagnostics.** `SchmidtMsckf::setFejDiagnostics(true)` logs per update the clone gaps
   by age, the update jump, the promotion gap, `ρ` (variance of the residual part due to the first
@@ -238,7 +273,7 @@ byte-identical to those of the previous version.
   RMSE equal to the true-state filter, magistrale 2 yaw 0.06° apart from the latest-estimate filter.
   No threshold of the plan is met.
 
-## Unreleased: first-estimate contract (FEJ++ phase 1)
+### First-estimate contract (FEJ++ phase 1)
 
 - **First-estimate contract in the code.** `schmidt_msckf.hpp` holds the table of the rows of the
   unobservable subspace N and the first estimate of each state block, calibration and IMU intrinsics
@@ -251,7 +286,7 @@ byte-identical to those of the previous version.
   matrix of every step and `linearizationView` the first estimates; `UpdateStats` counts the accepted
   pair residuals (`pair_tracks_accepted`).
 
-## Unreleased: sensor model and online calibration
+### Sensor model and online calibration
 
 - **Stereo measurement has 4 rows**, `[u_l, v_l, u_r, v_r]`, instead of 3 with `v_r = v_l`; a feature
   without a right match gives the 2 left rows. Both cameras go through a `CameraModel` (pinhole or
@@ -287,7 +322,7 @@ byte-identical to those of the previous version.
   sequences within their σ (§16). The 4-row measurement makes results depend more on the start
   frame. Room 3 is worse than before the sensor-model work.
 
-## Unreleased: keyframe window
+### Keyframe window
 
 - The filter keeps 5 keyframes and the 2 newest frames instead of the 11 newest frames. New
   keyframes are chosen by field of view, parallax and time; the one that shares the least with the
@@ -303,7 +338,7 @@ byte-identical to those of the previous version.
   of 0.76 ms.
 - **Known limitation:** the filter is too sure of its yaw in TUM-VI room2 (§10.9).
 
-## Unreleased: gyro scale estimation
+### Gyro scale estimation
 
 - The filter estimates a scale correction per gyro axis, as a slow random walk, so the IMU error state
   has 18 dimensions instead of 15 (`docs/ekf_vio_math.md` §2 and §5.1). There is no option
@@ -313,7 +348,7 @@ byte-identical to those of the previous version.
   updates add no false information on how an error splits between the two (§10.7).
 - Rerun plot `plots/gyro_scale`.
 
-## Unreleased: Ninja and faster CI
+### Ninja and faster CI
 
 - **Ninja is the default CMake generator**, set and installed by the Conan profiles. Delete
   an existing `build/` folder once.
@@ -322,7 +357,7 @@ byte-identical to those of the previous version.
 - CI: a new push cancels the older run of a pull request, changes to the Conan setup
   reuse cached packages, and documentation changes skip the regression workflow.
 
-## Unreleased: TUM-VI regression gate
+### TUM-VI regression gate
 
 - The regression workflow runs TUM-VI room1-3 from six start frames each and gates the
   mean and the standard deviation of ATE and RPE (`scripts/run_multistart.py`).
@@ -330,7 +365,7 @@ byte-identical to those of the previous version.
 - The workflow builds `euroc_runner` once, natively with Conan on Linux, instead of one
   Docker image per sequence. Docker layers had filled the Actions cache.
 
-## Unreleased: macOS-only unit-test CI
+### macOS-only unit-test CI
 
 - The `macos` CI job now also runs clang-tidy (22.1.8), keeps asserts on and uploads
   coverage. It replaces the slower Docker `build-and-test` job. Linux/GCC is still
@@ -339,7 +374,7 @@ byte-identical to those of the previous version.
   `scripts/export_coverage.py`.
 - Removed the gitleaks pre-commit hook, which crashed at random in CI.
 
-## Unreleased: first-estimates Jacobians
+### First-estimates Jacobians
 
 - **Consistent yaw:** propagation, clones and Schmidt landmarks are linearised at their
   first estimates, so updates add no false information on global position and yaw
@@ -347,7 +382,7 @@ byte-identical to those of the previous version.
 - `UpdateStats::max_promotion_gap`, and Rerun plots for yaw error, yaw NEES and the
   promotion gap.
 
-## Unreleased: Rerun debugging view
+### Rerun debugging view
 
 - **Rerun view for debugging the filter:** errors against ground truth with ±3σ, NEES,
   NIS, biases, clones, Schmidt landmarks, feature trails, counters and timing, in a layout that
@@ -363,7 +398,7 @@ byte-identical to those of the previous version.
   (`world/landmarks` now holds the Schmidt landmarks), `debug/left_track` →
   `world/camera/left/*`, `debug/stereo_right` → `right`.
 
-## Unreleased: remove stereo VO
+### Remove stereo VO
 
 - Removed the standalone keyframe stereo VO tool: `StereoVO`
   (`stereo_vo.{hpp,cpp}`), `euroc_vo_runner` (`app/euroc_vo_main.cpp`), its tests,
@@ -372,7 +407,7 @@ byte-identical to those of the previous version.
   estimator; `euroc_runner` (Schmidt-MSCKF) is the only pipeline. Existing configs
   that still have a `vo:` section keep loading, because the loader ignores it.
 
-## Unreleased: drop ROS, Conan + native macOS, Rerun by default
+### Drop ROS, Conan + native macOS, Rerun by default
 
 - **No ROS dependency.** Removed the untested ROS 2 node (`app/vio_node.cpp`,
   including its port to `SchmidtMsckf`), `launch/` and `package.xml`. The project
