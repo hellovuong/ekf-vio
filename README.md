@@ -22,6 +22,7 @@
   - [Docker](#docker)
 - [Running](#running)
   - [EuRoC Runner](#euroc-runner-tested-with-v1_01_easy)
+  - [Profiling](#profiling)
   - [Rerun Visualization](#rerun-visualization)
   - [Process Monitor](#process-monitor)
   - [Evaluation](#evaluation)
@@ -43,7 +44,7 @@ A filter-based visual-inertial odometry system for a **stereo camera + 6-DOF IMU
 built on a single estimator: a **Schmidt-MSCKF** (multi-state constraint Kalman filter
 over a window of keyframes and the newest frames, plus Schmidt "consider" landmarks for features
 that outlive the window),
-written in modern C++20 with Eigen, Sophus, OpenCV and spdlog, with
+written in modern C++23 with Eigen, Sophus, OpenCV and spdlog, with
 [Rerun](https://rerun.io) for visualization. It has no ROS dependency and
 builds natively on macOS and Linux; Conan manages the C++ dependencies.
 
@@ -370,32 +371,29 @@ update. A landmark is marginalised when the tracker loses it or its residual fai
 ## Feature Tracker
 
 The `StereoTracker` uses:
-1. **FAST** corner detection for new features (masked around existing tracks). With **grid
-   detection** (`tracker.grid`, on by default) every frame adds the best corner of each empty
-   24 px cell (FAST threshold 7, so weak texture too), ranked by the Shi-Tomasi score, at most 2
-   per cell and 8 px apart, instead of the strongest corners only when half the tracks are lost
-2. **Lucas-Kanade** optical flow for temporal tracking (left_prev → left_curr), or **ECC**
-   (gain- and offset-invariant patch alignment, coarse to fine, `motion_prior.ecc`,
-   opt-in: better on some sequences, worse on others, see the math doc §20) from the predicted pixel.
-   With the
+1. **FAST** corner detection for new features on a **grid** (`tracker.grid`): every frame adds the
+   best corner of each empty 24 px cell (FAST threshold 7, so weak texture too), ranked by the
+   Shi-Tomasi score, at most 2 per cell and 8 px apart
+2. **Lucas-Kanade** optical flow for temporal tracking (left_prev → left_curr). With the
    **motion prior** (`tracker.motion_prior`, on by default) the runner predicts the left camera's
    motion from the filter state and the IMU readings up to the new exposure, and each feature's
    flow starts at its predicted pixel `π(R b + λ t)` (`b` its ray, `λ` its inverse range), with a
-   15 px window and one pyramid level above the base instead of 21 px and three
+   15 px window and one pyramid level above the base instead of 21 px and three. A track whose
+   patches in the two frames do not match (`min_flow_zncc`) is dropped
 3. **Stereo matching** left_curr → right_curr:
    - rectified pinhole input (EuRoC): ZNCC search along the same row with parabolic sub-pixel peak,
-     then a 2-D Lucas-Kanade refinement that also gives `v_r` (`use_lk_stereo: true` switches to LK flow);
+     then a 2-D Lucas-Kanade refinement that also gives `v_r`;
    - fisheye input (TUM-VI): the **guided matcher** searches along the epipolar curve
      `c(λ) = π₁(R_S b + λ p_S)` of the filter's current left-right transform, refines with 2-D LK,
      and gates the distance from the curve by `max(1 px, 3σ)` from the filter's covariance of that
      transform. Features without a right match are kept as left-only observations. A tracked
      feature with a range starts the refinement at the curve point of its range predicted to the
-     new frame, without the search (`stereo_direct_seed`); one without a right match searches
-     again every `stereo_retry_interval` frames.
+     new frame, without the search; one without a right match searches again every
+     `stereo_retry_interval` frames.
 4. **Outlier rejection**: essential-matrix RANSAC (on normalised rays for the fisheye), or, with
    the motion prior, a gate on the angle between a track's new ray and the epipolar arc that the
-   predicted motion allows (`motion_prior.gate`), tightened by cos²θ towards the fisheye edge
-   (`gate_plane`, which down-weights edge tracks). TUM-VI uses the gate, EuRoC RANSAC. See the
+   predicted motion allows (`motion_prior.gate`), tightened by cos²θ towards the fisheye edge,
+   which down-weights edge tracks. TUM-VI uses the gate, EuRoC RANSAC. See the
    [Mathematical Reference](docs/ekf_vio_math.md), sections 17-19
 5. **Triangulation** for 3-D initialisation (rectified formula, or the matcher's range on the ray)
 
@@ -407,21 +405,22 @@ The `StereoTracker` uses:
 ekf-vio/
 ├── include/ekf_vio/
 │   ├── types.hpp              # ImuState, ImuData, Feature, StereoCamera structs
-│   ├── math_utils.hpp         # skew(), expSO3(), logSO3(), boxplus() via Sophus
+│   ├── math_utils.hpp         # skew(), rotationToVertical(), Huber loss
 │   ├── imu_propagator.hpp     # RK4 IMU propagation (state, Φ, Γ, Q_d), IMU intrinsics
 │   ├── camera_model.hpp       # Pinhole and equidistant fisheye models, StereoRig
 │   ├── msckf_math.hpp         # Rig projection and Jacobians, triangulation, nullspace projection
 │   ├── sequencer.hpp          # Orders IMU samples and frames by exposure time (time offset)
 │   ├── guided_matcher.hpp     # Left-to-right matching along the epipolar curve
 │   ├── motion_prior.hpp       # IMU mean prediction and the epipolar-arc gate for the tracker
-│   ├── patch_aligner.hpp      # ECC patch alignment (gain- and offset-invariant)
 │   ├── schmidt_msckf.hpp      # SchmidtMsckf estimator (clones, Schmidt landmarks, update)
 │   ├── stereo_tracker.hpp     # LK tracking, triangulation, RANSAC
 │   ├── stereo_rectifier.hpp   # Stereo rectification from calibration config
 │   ├── euroc_reader.hpp       # EuRoC MAV dataset reader
-│   ├── config.hpp             # YAML config loader (camera, IMU, tracker, VO, estimator)
+│   ├── config.hpp             # YAML config, read into the parameter structs of the classes
+│   ├── profiler.hpp           # Profiling blocks (easy_profiler), empty if built without it
 │   └── logging.hpp            # Thin spdlog wrapper
 ├── src/
+│   ├── config.cpp
 │   ├── imu_propagator.cpp
 │   ├── camera_model.cpp
 │   ├── guided_matcher.cpp
@@ -432,7 +431,11 @@ ekf-vio/
 │   ├── stereo_rectifier.cpp   # OpenCV stereo rectification
 │   └── euroc_reader.cpp       # CSV parsing + timeline merge
 ├── app/
-│   └── euroc_main.cpp         # EuRoC runner (MSCKF VIO, Rerun visualization)
+│   ├── euroc_main.cpp         # EuRoC runner: main()
+│   ├── run_options.cpp        # Its command line
+│   ├── euroc_runner.cpp       # Tracker, initialisation and filter over one sequence
+│   ├── analysis_log.cpp       # --log-dir, --init-eval and calibration.yaml
+│   └── rerun_logger.cpp       # Rerun visualization, on its own thread
 ├── test/
 │   ├── imu_propagator_test.cpp
 │   ├── schmidt_msckf_test.cpp # Jacobians, triangulation, MSCKF≡SLAM, Schmidt update, delayed init, NEES
@@ -479,12 +482,13 @@ ekf-vio/
 | Sophus | — | SO(3)/SE(3) Lie group operations |
 | spdlog | — | Structured logging (info, debug, warn) |
 | yaml-cpp | — | Configuration file parsing |
+| easy_profiler | 2.1 | Profiling blocks (on by default, idle until `--profile`) |
 | Apache Arrow | 26 | Required by the Rerun SDK |
 | Rerun C++ SDK | 0.47.0 | Visualization (on by default). Fetched by CMake `FetchContent`, because ConanCenter has no Rerun package |
 | GoogleTest | 1.18 | Unit tests |
 
 All C++ libraries come from [Conan 2](https://conan.io) (`conanfile.py`), and so
-does CMake itself. You only need a C++20 compiler and Python 3.10+.
+does CMake itself. You only need a C++23 compiler (GCC 13, Apple clang 17) and Python 3.10+.
 
 ---
 
@@ -492,7 +496,7 @@ does CMake itself. You only need a C++20 compiler and Python 3.10+.
 
 ### Native (macOS / Linux) with Conan
 
-Prerequisites: a C++20 compiler (Xcode Command Line Tools on macOS,
+Prerequisites: a C++23 compiler (Xcode Command Line Tools on macOS,
 `build-essential` on Linux) and Python 3.10 or newer.
 
 ```bash
@@ -526,6 +530,7 @@ Options (pass to `conan install` as `-o "&:<option>=<value>"`):
 | Option | Default | Effect |
 |---|---|---|
 | `with_rerun` | `True` | Build `euroc_runner` with Rerun. `False` gives a headless build with no Arrow/Rerun |
+| `with_profiler` | `True` | Compile the easy_profiler blocks. `False` removes them and the dependency |
 | `with_tests` | `True` | Build the GTest suite and `sim_nees` |
 | `coverage` | `False` | Coverage instrumentation: llvm-cov with Clang (`scripts/export_coverage.py`), gcov with GCC |
 
@@ -615,6 +620,22 @@ python3 scripts/run_multistart.py --runner build/Release/euroc_runner \
 python3 scripts/check_regression.py --metrics results/tumvi_room1/metrics.csv \
   --baselines test/regression/baselines.json --sequence tumvi_room1
 ```
+
+### Profiling
+
+Every essential stage is an [easy_profiler](https://github.com/yse/easy_profiler) block
+(`include/ekf_vio/profiler.hpp`): image loading, rectification, optical flow, detection, stereo
+matching, outlier rejection, IMU propagation, each part of the filter update, the initialisers and
+the Rerun thread. `--profile` captures them to a file:
+
+```bash
+./build/Release/euroc_runner /path/to/V1_01_easy config/euroc.yaml --profile v101.prof
+```
+
+Open the file with `profiler_gui`, which the Conan package does not contain: take it from an
+easy_profiler release or build it from its sources. Blue blocks are the front end, green the filter,
+amber the IMU, purple the initialisation and grey input and output. Without `--profile` a block
+costs one flag test.
 
 ### Rerun Visualization
 

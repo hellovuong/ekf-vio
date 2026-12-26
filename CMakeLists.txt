@@ -12,7 +12,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE RelWithDebInfo)
 endif()
 
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
@@ -20,6 +20,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # Options
 # ──────────────────────────────────────────────────────────────────────────────
 option(WITH_RERUN "Build euroc_runner with Rerun visualization" ON)
+option(WITH_PROFILER "Compile the easy_profiler blocks (euroc_runner --profile)" ON)
 option(BUILD_TESTING "Build unit tests" ON)
 option(USE_COVERAGE "Instrument for coverage (llvm-cov with Clang, gcov with GCC)" OFF)
 option(EKF_VIO_CLANG_TIDY "Run clang-tidy on project targets while compiling" OFF)
@@ -78,6 +79,7 @@ find_package(yaml-cpp REQUIRED)
 # ──────────────────────────────────────────────────────────────────────────────
 add_library(ekf_vio_core
     src/camera_model.cpp
+    src/config.cpp
     src/guided_matcher.cpp
     src/imu_propagator.cpp
     src/motion_prior.cpp
@@ -87,7 +89,6 @@ add_library(ekf_vio_core
     src/stereo_window.cpp
     src/vi_window.cpp
     src/dynamic_start.cpp
-    src/patch_aligner.cpp
     src/msckf_math.cpp
     src/schmidt_msckf.cpp
     src/stereo_tracker.cpp
@@ -109,10 +110,24 @@ target_link_libraries(ekf_vio_core PUBLIC
 )
 ekf_vio_target_defaults(ekf_vio_core)
 
+# Profiling blocks (include/ekf_vio/profiler.hpp).  Compiled in, a block costs one flag test until
+# a capture is started; OFF removes them and the dependency.
+if(WITH_PROFILER)
+  find_package(easy_profiler REQUIRED)
+  target_link_libraries(ekf_vio_core PUBLIC easy_profiler)
+  # easy_profiler's macros are empty without its own define, which the Conan package does not set
+  target_compile_definitions(ekf_vio_core PUBLIC EKF_VIO_WITH_PROFILER BUILD_WITH_EASY_PROFILER=1)
+endif()
+
 # ──────────────────────────────────────────────────────────────────────────────
 # Executable: euroc_runner (Schmidt-MSCKF VIO)
 # ──────────────────────────────────────────────────────────────────────────────
-add_executable(euroc_runner app/euroc_main.cpp)
+add_executable(euroc_runner
+    app/euroc_main.cpp
+    app/euroc_runner.cpp
+    app/run_options.cpp
+    app/analysis_log.cpp
+)
 target_link_libraries(euroc_runner PRIVATE ekf_vio_core)
 if(WITH_RERUN)
   ekf_vio_target_defaults(euroc_runner -checks=-performance-move-const-arg)
@@ -183,7 +198,6 @@ if(BUILD_TESTING)
   ekf_vio_add_gtest(camera_model_test)
   ekf_vio_add_gtest(guided_matcher_test)
   ekf_vio_add_gtest(motion_prior_test)
-  ekf_vio_add_gtest(patch_aligner_test)
   ekf_vio_add_gtest(euroc_reader_test)
   ekf_vio_add_gtest(config_test)
   target_compile_definitions(config_test PRIVATE

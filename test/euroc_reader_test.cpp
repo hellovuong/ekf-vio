@@ -57,11 +57,8 @@ class EurocFixture {
     std::ofstream f(root_ / "mav0" / "state_groundtruth_estimate0" / "data.csv");
     f << "#timestamp,p,q,v,bw,ba\n";
     for (size_t i = 0; i < t_ns.size(); ++i) {
-      f << t_ns[i] << "," << (1.0 + static_cast<double>(i)) << ",0,0,"
-        << "1,0,0,0,"
-        << "0,0,0,"
-        << "0,0,0,"
-        << "0,0,0\n";
+      f << t_ns[i] << "," << (1.0 + static_cast<double>(i)) << ",0,0," << "1,0,0,0," << "0,0,0,"
+        << "0,0,0," << "0,0,0\n";
     }
   }
 
@@ -82,7 +79,7 @@ TEST(EurocReaderTest, PairsStereoByTimestampNotIndex) {
   fx.writeCamCsv("cam1", {1'100'000'000LL, 1'200'000'000LL});
 
   ekf_vio::EurocReader reader(fx.root().string());
-  ASSERT_TRUE(reader.load());
+  ASSERT_TRUE(reader.load().has_value());
   ASSERT_EQ(reader.numStereo(), 2u);
 
   // First matched pair must be t=1.1s, not a cross-wired 1.0/1.1 pair.
@@ -101,20 +98,21 @@ TEST(EurocReaderTest, ClosestGroundTruthRespectsMaxDt) {
   fx.writeGt({2'500'000'000LL});
 
   ekf_vio::EurocReader reader(fx.root().string());
-  ASSERT_TRUE(reader.load());
+  ASSERT_TRUE(reader.load().has_value());
 
-  ekf_vio::GroundTruth gt;
-  // Ungated: returns nearest (legacy)
-  ASSERT_TRUE(reader.closestGroundTruth(1.0, gt, -1.0));
-  EXPECT_NEAR(gt.timestamp, 2.5, 1e-9);
-  EXPECT_NEAR(gt.p.x(), 1.0, 1e-9);
+  // A wide gate returns the nearest sample
+  const auto nearest = reader.closestGroundTruth(1.0, 10.0);
+  if (!nearest) FAIL() << "no result";
+  EXPECT_NEAR(nearest->timestamp, 2.5, 1e-9);
+  EXPECT_NEAR(nearest->p.x(), 1.0, 1e-9);
 
   // Gated at 50 ms: must reject the 1.5 s gap
-  EXPECT_FALSE(reader.closestGroundTruth(1.0, gt, 0.05));
+  EXPECT_FALSE(reader.closestGroundTruth(1.0, 0.05).has_value());
 
   // Within gate
-  ASSERT_TRUE(reader.closestGroundTruth(2.5, gt, 0.05));
-  EXPECT_NEAR(gt.p.x(), 1.0, 1e-9);
+  const auto synced = reader.closestGroundTruth(2.5, 0.05);
+  if (!synced) FAIL() << "no result";
+  EXPECT_NEAR(synced->p.x(), 1.0, 1e-9);
 }
 
 TEST(EurocReaderTest, LoadFailsWhenNoStereoPairsMatch) {
@@ -124,5 +122,5 @@ TEST(EurocReaderTest, LoadFailsWhenNoStereoPairsMatch) {
   fx.writeCamCsv("cam1", {9'000'000'000LL});  // 8 s away — no match
 
   ekf_vio::EurocReader reader(fx.root().string());
-  EXPECT_FALSE(reader.load());
+  EXPECT_FALSE(reader.load().has_value());
 }

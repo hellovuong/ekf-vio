@@ -11,10 +11,17 @@ compiler={{ compiler }}
 compiler.version={{ detect_api.default_compiler_version(compiler, version) }}
 compiler.libcxx=libc++
 compiler.cppstd=20
+# The project itself is C++23; the dependencies stay at 20, for which ConanCenter has binaries.
+&:compiler.cppstd=23
 
 [conf]
 &:tools.cmake.cmaketoolchain:generator=Ninja
 tools.build:compiler_executables={"c": "/usr/bin/clang", "cpp": "/usr/bin/clang++"}
+
+# easy_profiler 2.1 asks for a CMake policy version that CMake 4 no longer accepts. The check runs
+# before CMake reads Conan's toolchain file, so this has to be an environment variable.
+[buildenv]
+easy_profiler/*:CMAKE_POLICY_VERSION_MINIMUM=3.5
 
 # CMake and Ninja come from Conan, so no system install is needed.
 [tool_requires]

@@ -4,10 +4,11 @@
 #include "ekf_vio/static_initializer.hpp"
 
 #include "ekf_vio/imu_propagator.hpp"
+#include "ekf_vio/math_utils.hpp"
+#include "ekf_vio/profiler.hpp"
 
 #include <algorithm>
 #include <cmath>
-#include <ekf_vio/math_utils.hpp>
 #include <stdexcept>
 #include <utility>
 
@@ -47,6 +48,7 @@ double StaticInitializer::medianMotion(const Frame& a, const Frame& b, int* comm
 
 std::optional<StaticInitializer::Result> StaticInitializer::addFrame(
     double stamp, const std::vector<Feature>& features) {
+  EASY_BLOCK("Static start", profiler::colors::Purple);
   Frame frame{.stamp = stamp, .px = {}};
   frame.px.reserve(features.size());
   for (const auto& f : features)

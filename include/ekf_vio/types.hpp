@@ -23,8 +23,7 @@ namespace ekf_vio {
 //   [0:2]   δp, [3:5] δv, [6:8] δθ, [9:11] δb_g, [12:14] δb_a, [15:17] δs_g
 // ---------------------------------------------------------------------------
 
-constexpr int STATE_DIM = 19;  // full state
-constexpr int ERR_DIM = 18;    // error-state (covariance lives here)
+constexpr int ERR_DIM = 18;  // error-state (covariance lives here)
 
 using ImuMat = Eigen::Matrix<double, ERR_DIM, ERR_DIM>;
 using ImuVec = Eigen::Matrix<double, ERR_DIM, 1>;

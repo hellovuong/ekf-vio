@@ -120,7 +120,7 @@ int main(int argc, char** argv) {
         .imu = [&simu](double t) { return simu.truth(t); },
         .point = [&landmarks](int id) -> std::optional<Eigen::Vector3d> {
           if (id < 0 || static_cast<std::size_t>(id) >= landmarks.size()) return std::nullopt;
-          return landmarks[static_cast<std::size_t>(id)];
+          return landmarks[id];
         }};
     filter.setDiagnosticJacobians(jac_point, truth);
     filter.setFejDiagnostics(fej.is_open());
@@ -187,7 +187,7 @@ int main(int argc, char** argv) {
       const double yaw_err = (R * e.segment<3>(6)).z();
       const double yaw_var = (R * P.block<3, 3>(6, 6) * R.transpose())(2, 2);
 
-      Row& row = rows[static_cast<std::size_t>(frame)];
+      Row& row = rows[frame];
       row.t = t;
       row.nees_pos += sim::nees(e, P, 0, 3);
       row.nees_ori += sim::nees(e, P, 6, 3);

@@ -3,6 +3,8 @@
 
 #include "ekf_vio/dynamic_start.hpp"
 
+#include "ekf_vio/profiler.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <utility>
@@ -41,6 +43,7 @@ void DynamicStart::addFrame(double stamp, const std::vector<Feature>& features) 
 }
 
 DynamicStart::Attempt DynamicStart::attempt() const {
+  EASY_BLOCK("Dynamic start", profiler::colors::Purple);
   Attempt out;
   out.stamp = frames_.back().stamp;
   out.frames = static_cast<int>(frames_.size());

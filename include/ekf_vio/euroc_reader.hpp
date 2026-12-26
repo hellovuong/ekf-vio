@@ -7,10 +7,13 @@
 
 #include <opencv2/core.hpp>
 
+#include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <functional>
+#include <optional>
 #include <string>
-#include <variant>
+#include <utility>
 #include <vector>
 
 namespace ekf_vio {
@@ -42,75 +45,58 @@ struct GroundTruth {
   Eigen::Vector3d b_a;   // accel bias
 };
 
-// A single chronological event: either an IMU sample or a stereo frame
-struct DataEvent {
-  enum Type : std::uint8_t { IMU, STEREO };
-  Type type;
-  // Index into the respective array (imu_data or stereo_timestamps)
-  size_t index;
-};
-
 class EurocReader {
  public:
-  // Construct with path to a sequence root, e.g. ".../MH_01_easy"
+  // Path of a sequence, e.g. ".../MH_01_easy", or of its mav0 directory
   explicit EurocReader(const std::string& sequence_path);
 
-  // Load all CSV metadata (and optionally ground truth).
-  // Images are NOT loaded here — only timestamps and paths.
-  bool load();
+  // Load all CSV files (ground truth and temperature are optional), or say what is missing.
+  // Images are read later, one pair at a time.
+  [[nodiscard]] std::expected<void, std::string> load();
 
-  // Total counts
-  [[nodiscard]] size_t numImu() const { return imu_data_.size(); }
-  [[nodiscard]] size_t numStereo() const { return stereo_timestamps_.size(); }
-  [[nodiscard]] size_t numEvents() const { return events_.size(); }
+  [[nodiscard]] std::size_t numImu() const { return imu_data_.size(); }
+  [[nodiscard]] std::size_t numStereo() const { return stereo_.size(); }
 
-  // Access pre-parsed IMU data
-  [[nodiscard]] const std::vector<ImuData>& imuData() const { return imu_data_; }
+  // Read the images of a stereo frame from disk; an image that cannot be read is empty
+  [[nodiscard]] StereoImages loadStereo(std::size_t index) const;
 
-  // Access merged timeline
-  [[nodiscard]] const std::vector<DataEvent>& events() const { return events_; }
-
-  // Load stereo images for a given stereo index (lazy, from disk)
-  [[nodiscard]] StereoImages loadStereo(size_t stereo_index) const;
-
-  // Access ground truth (empty if not available)
+  // Empty if not available
   [[nodiscard]] const std::vector<GroundTruth>& groundTruth() const { return ground_truth_; }
 
-  // Find the closest ground truth entry to a timestamp (seconds).
-  // If max_dt >= 0, returns false when |t_gt - t| exceeds max_dt (no association).
-  // Pass max_dt < 0 to disable the gate (legacy "nearest neighbour" behaviour).
-  bool closestGroundTruth(double t, GroundTruth& out, double max_dt = -1.0) const;
+  // The ground truth closest to time t, if one lies within max_dt [s]
+  [[nodiscard]] std::optional<GroundTruth> closestGroundTruth(double t, double max_dt) const;
 
-  // Convenience: iterate through the dataset in chronological order.
-  // Callbacks are invoked for each event type.
+  // Call back for every IMU sample and stereo frame, in time order
   using ImuCallback = std::function<void(const ImuData&)>;
   using StereoCallback = std::function<void(const StereoImages&)>;
   void replay(const ImuCallback& on_imu, const StereoCallback& on_stereo) const;
 
  private:
-  bool loadImu();
+  using CameraEntries = std::vector<std::pair<double, std::string>>;  // timestamp, image path
+  struct StereoEntry {
+    double timestamp;  // of the left image
+    std::string left;
+    std::string right;
+  };
+  // An IMU sample or a stereo frame, by its index in the respective array
+  struct Event {
+    enum class Type : std::uint8_t { kImu, kStereo };
+    Type type;
+    std::size_t index;
+  };
+
+  void loadImu();
   void loadTemperature();
-  bool loadCameraTimestamps(const std::string& cam_dir,
-                            std::vector<std::pair<double, std::string>>& out);
-  bool loadGroundTruth();
+  [[nodiscard]] CameraEntries loadCamera(const std::string& name) const;
+  void pairCameras(const CameraEntries& cam0, const CameraEntries& cam1);
+  void loadGroundTruth();
   void buildTimeline();
 
   std::string base_path_;  // .../MH_01_easy/mav0
-
   std::vector<ImuData> imu_data_;
-
-  // cam0 / cam1 timestamps + image filenames
-  std::vector<std::pair<double, std::string>> cam0_entries_;
-  std::vector<std::pair<double, std::string>> cam1_entries_;
-
-  // Merged stereo timestamps (using cam0 as reference)
-  std::vector<double> stereo_timestamps_;
-
-  // Chronologically sorted event list
-  std::vector<DataEvent> events_;
-
-  // Optional ground truth
+  std::vector<StereoEntry> stereo_;
   std::vector<GroundTruth> ground_truth_;
+  std::vector<Event> events_;  // in time order
 };
 
 }  // namespace ekf_vio

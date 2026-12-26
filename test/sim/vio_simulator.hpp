@@ -194,8 +194,9 @@ class VioSimulator {
     const Eigen::Matrix3d Ta =
         Eigen::Matrix3d::Identity() + ImuPropagator::accelMatrix(cfg_.accel_matrix);
     m.gyro = Tg.lu().solve(omegaBody(t)) + b_g_ + (ng * cfg_.sigma_gyro / std::sqrt(dt));
-    m.accel = Ta.lu().solve(rotation(t).inverse() * (acceleration(t) - math::gravity())) + b_a_ +
-              (na * cfg_.sigma_accel / std::sqrt(dt));
+    m.accel = Ta.lu().solve(rotation(t).inverse() *
+                            (acceleration(t) - Eigen::Vector3d(0.0, 0.0, -GRAVITY))) +
+              b_a_ + (na * cfg_.sigma_accel / std::sqrt(dt));
     if (std::isfinite(cfg_.temperature_start)) {
       m.temperature = cfg_.temperature_start + (cfg_.temperature_rate * t);
       m.accel += cfg_.temperature_rate * t * cfg_.accel_temp_slope;

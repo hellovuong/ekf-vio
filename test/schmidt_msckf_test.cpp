@@ -73,6 +73,34 @@ std::vector<Sophus::SE3d> makePoses(int n) {
   return poses;
 }
 
+ekf_vio::StereoRig rigOf(const StereoCamera& cam) {
+  return ekf_vio::StereoRig::rectified(cam.fx, cam.fy, cam.cx, cam.cy, cam.baseline, cam.T_cam_imu);
+}
+
+// Noise-free stereo observations of a world point from the given body poses
+std::vector<msckf::RigObservation> observePoint(const ekf_vio::StereoRig& rig,
+                                                const std::vector<Sophus::SE3d>& poses,
+                                                const Eigen::Vector3d& p_w) {
+  std::vector<msckf::RigObservation> obs;
+  for (const auto& T : poses) {
+    msckf::RigObservation o{.T_wb = T, .z = Eigen::Vector4d::Zero()};
+    EXPECT_TRUE(msckf::projectRig(rig, T, p_w, true, o.z));
+    obs.push_back(o);
+  }
+  return obs;
+}
+
+// schmidtUpdate for a Jacobian H that starts at column h0 of the state (zero before it)
+std::optional<Eigen::VectorXd> updateWith(Eigen::MatrixXd& P, Eigen::Index n_active,
+                                          Eigen::Index h0, const Eigen::MatrixXd& H,
+                                          const Eigen::VectorXd& r, double sig2) {
+  const Eigen::MatrixXd PHt = P.rightCols(P.cols() - h0) * H.transpose();
+  Eigen::MatrixXd S = H * PHt.bottomRows(P.rows() - h0);
+  S = 0.5 * (S + S.transpose()).eval();
+  S.diagonal().array() += sig2;
+  return msckf::schmidtUpdate(P, n_active, PHt, S, r);
+}
+
 // A filter moving sideways at constant velocity, fed noise-free IMU readings
 // and projections of known points.  The estimate stays at the truth, so every
 // gate passes and the set of promoted landmarks is known in advance.
@@ -106,8 +134,9 @@ struct NoiseFreeRig {
     std::vector<int> out;
     for (const auto& [id, p] : points) {
       const Eigen::Vector3d p_c = cam.T_cam_imu * (filter.state().T_wb.inverse() * p);
-      if (p_c.z() < 0.5) continue;
-      const Eigen::Vector3d z = msckf::projectStereo(cam, p_c);
+      Eigen::Vector4d z;
+      if (p_c.z() < 0.5 || !msckf::projectRig(rigOf(cam), filter.state().T_wb, p, true, z))
+        continue;
       if (z(0) >= 0.0 && z(0) < 752.0 && z(1) >= 0.0 && z(1) < 480.0) out.push_back(id);
     }
     return out;
@@ -119,8 +148,9 @@ struct NoiseFreeRig {
     out.reserve(ids.size());
     for (const int id : ids) {
       const Eigen::Vector3d p_c = cam.T_cam_imu * (filter.state().T_wb.inverse() * points.at(id));
-      const Eigen::Vector3d z = msckf::projectStereo(cam, p_c);
-      out.push_back({.id = id, .u_l = z(0), .v_l = z(1), .u_r = z(2), .v_r = z(1), .p_c = p_c});
+      Eigen::Vector4d z;
+      EXPECT_TRUE(msckf::projectRig(rigOf(cam), filter.state().T_wb, points.at(id), true, z));
+      out.push_back({.id = id, .u_l = z(0), .v_l = z(1), .u_r = z(2), .v_r = z(3), .p_c = p_c});
     }
     return out;
   }
@@ -153,133 +183,27 @@ Eigen::MatrixXd withoutBlock(const Eigen::MatrixXd& P, Eigen::Index pos, Eigen::
 }  // namespace
 
 // ==========================================================================
-// Projection and observation Jacobians
-// ==========================================================================
-TEST(MsckfMathTest, ProjectStereoJacobianMatchesFiniteDifference) {
-  const StereoCamera cam = sim::defaultCamera();
-  const Eigen::Vector3d p(0.4, -0.3, 3.2);
-  const Eigen::Matrix3d J = msckf::projectStereoJacobian(cam, p);
-  Eigen::Matrix3d J_fd;
-  constexpr double eps = 1e-6;
-  for (int j = 0; j < 3; ++j) {
-    const Eigen::Vector3d d = Eigen::Vector3d::Unit(j) * eps;
-    J_fd.col(j) =
-        (msckf::projectStereo(cam, p + d) - msckf::projectStereo(cam, p - d)) / (2.0 * eps);
-  }
-  EXPECT_LT((J - J_fd).cwiseAbs().maxCoeff(), 1e-5);
-}
-
-TEST(MsckfMathTest, ObservationJacobiansMatchFiniteDifference) {
-  const StereoCamera cam = sim::defaultCamera();
-  const Sophus::SE3d T_wb(Sophus::SO3d::exp(Eigen::Vector3d(0.1, -0.2, 0.7)),
-                          Eigen::Vector3d(0.5, -0.3, 1.2));
-  // A point ~4 m in front of the camera
-  const Eigen::Vector3d p_f = T_wb * (cam.T_cam_imu.inverse() * Eigen::Vector3d(0.3, -0.2, 4.0));
-  const Eigen::Vector3d z = Eigen::Vector3d::Zero();
-
-  Eigen::Vector3d r0;
-  Eigen::Matrix<double, 3, 6> Hp;
-  Eigen::Matrix3d Hf;
-  ASSERT_TRUE(msckf::linearizeObservation(cam, T_wb, p_f, z, r0, Hp, Hf));
-
-  // h = z − r; perturb pose with [δp, δθ] (R ← R Exp(δθ)) and the point
-  auto h = [&](const Sophus::SE3d& T, const Eigen::Vector3d& pf) {
-    Eigen::Vector3d r;
-    Eigen::Matrix<double, 3, 6> a;
-    Eigen::Matrix3d b;
-    msckf::linearizeObservation(cam, T, pf, z, r, a, b);
-    return Eigen::Vector3d(z - r);
-  };
-  constexpr double eps = 1e-6;
-  Eigen::Matrix<double, 3, 6> Hp_fd;
-  for (int j = 0; j < 6; ++j) {
-    Eigen::Matrix<double, 6, 1> d = Eigen::Matrix<double, 6, 1>::Zero();
-    d(j) = eps;
-    auto plus = [&](const Eigen::Matrix<double, 6, 1>& dd) {
-      return Sophus::SE3d(T_wb.so3() * Sophus::SO3d::exp(dd.tail<3>()),
-                          T_wb.translation() + dd.head<3>());
-    };
-    Hp_fd.col(j) = (h(plus(d), p_f) - h(plus(-d), p_f)) / (2.0 * eps);
-  }
-  Eigen::Matrix3d Hf_fd;
-  for (int j = 0; j < 3; ++j) {
-    const Eigen::Vector3d d = Eigen::Vector3d::Unit(j) * eps;
-    Hf_fd.col(j) = (h(T_wb, p_f + d) - h(T_wb, p_f - d)) / (2.0 * eps);
-  }
-  EXPECT_LT((Hp - Hp_fd).cwiseAbs().maxCoeff(), 1e-4);
-  EXPECT_LT((Hf - Hf_fd).cwiseAbs().maxCoeff(), 1e-4);
-  // The landmark block is minus the position block: p_c depends on p_f − p.
-  EXPECT_LT((Hf + Hp.leftCols<3>()).cwiseAbs().maxCoeff(), 1e-12);
-}
-
-// With the geometry at the first estimates, H N = 0 for global translation
-// (δp = δp_f = e_i) and yaw about gravity (δp = g×p, δθ = Rᵀg, δp_f = g×p_f),
-// even though the residual is taken at different current estimates.
-TEST(MsckfMathTest, FirstEstimatesJacobianKeepsUnobservableDirections) {
-  const StereoCamera cam = sim::defaultCamera();
-  const Sophus::SE3d T_fej(Sophus::SO3d::exp(Eigen::Vector3d(0.1, -0.2, 0.7)),
-                           Eigen::Vector3d(0.5, -0.3, 1.2));
-  const Eigen::Vector3d p_fej = T_fej * (cam.T_cam_imu.inverse() * Eigen::Vector3d(0.3, -0.2, 4.0));
-  const Sophus::SE3d T_wb(T_fej.so3() * Sophus::SO3d::exp(Eigen::Vector3d(0.02, 0.01, -0.03)),
-                          T_fej.translation() + Eigen::Vector3d(0.05, -0.02, 0.04));
-  const Eigen::Vector3d p_f = p_fej + Eigen::Vector3d(-0.1, 0.05, 0.02);
-
-  Eigen::Vector3d r;
-  Eigen::Matrix<double, 3, 6> Hp;
-  Eigen::Matrix3d Hf;
-  ASSERT_TRUE(msckf::linearizeObservation(cam, T_wb, p_f, T_fej, p_fej, Eigen::Vector3d::Zero(), r,
-                                          Hp, Hf));
-  EXPECT_LT((Hp.leftCols<3>() + Hf).cwiseAbs().maxCoeff(), 1e-12);
-  const Eigen::Vector3d g = Eigen::Vector3d::UnitZ();
-  Eigen::Matrix<double, 6, 1> n_pose;
-  n_pose << g.cross(T_fej.translation()), T_fej.rotationMatrix().transpose() * g;
-  EXPECT_LT((Hp * n_pose + Hf * g.cross(p_fej)).cwiseAbs().maxCoeff(), 1e-10);
-
-  // The residual is that of the current estimates
-  Eigen::Vector3d r_ref;
-  Eigen::Matrix<double, 3, 6> Hp_ref;
-  Eigen::Matrix3d Hf_ref;
-  ASSERT_TRUE(
-      msckf::linearizeObservation(cam, T_wb, p_f, Eigen::Vector3d::Zero(), r_ref, Hp_ref, Hf_ref));
-  EXPECT_LT((r - r_ref).cwiseAbs().maxCoeff(), 1e-12);
-  // Jacobians at the current estimates do not keep the same directions
-  EXPECT_GT((Hp_ref * n_pose + Hf_ref * g.cross(p_fej)).cwiseAbs().maxCoeff(), 1.0);
-}
-
-// ==========================================================================
 // Triangulation
 // ==========================================================================
 TEST(MsckfMathTest, TriangulationRecoversPointFromPoorSeed) {
-  const StereoCamera cam = sim::defaultCamera();
   const auto poses = makePoses(5);
   const Eigen::Vector3d p_true(6.0, 0.8, 1.6);
-  std::vector<msckf::Observation> obs;
-  obs.reserve(poses.size());
-  for (const auto& T : poses) {
-    obs.push_back(
-        {.T_wb = T, .z = msckf::projectStereo(cam, cam.T_cam_imu * (T.inverse() * p_true))});
-  }
+  const ekf_vio::StereoRig rig = rigOf(sim::defaultCamera());
   // Seed 40% too far
-  const Eigen::Vector3d p_c0 = cam.T_cam_imu * (poses.front().inverse() * p_true);
-  Eigen::Vector3d p_w;
-  ASSERT_TRUE(msckf::triangulate(cam, obs, p_c0 * 1.4, {}, p_w));
-  EXPECT_LT((p_w - p_true).norm(), 1e-6);
+  const Eigen::Vector3d p_c0 = rig.T_c0_i * (poses.front().inverse() * p_true);
+  const auto p_w = msckf::triangulateRig(rig, observePoint(rig, poses, p_true), p_c0 * 1.4, {});
+  if (!p_w) FAIL() << "no result";
+  EXPECT_LT((*p_w - p_true).norm(), 1e-6);
 }
 
 TEST(MsckfMathTest, TriangulationRejectsInconsistentTrack) {
-  const StereoCamera cam = sim::defaultCamera();
   const auto poses = makePoses(5);
   const Eigen::Vector3d p_true(6.0, 0.8, 1.6);
-  std::vector<msckf::Observation> obs;
-  obs.reserve(poses.size());
-  for (const auto& T : poses) {
-    obs.push_back(
-        {.T_wb = T, .z = msckf::projectStereo(cam, cam.T_cam_imu * (T.inverse() * p_true))});
-  }
-  obs.back().z += Eigen::Vector3d(25.0, -15.0, 25.0);  // tracking jump
-  const Eigen::Vector3d p_c0 = cam.T_cam_imu * (poses.front().inverse() * p_true);
-  Eigen::Vector3d p_w;
-  EXPECT_FALSE(msckf::triangulate(cam, obs, p_c0, {}, p_w));
+  const ekf_vio::StereoRig rig = rigOf(sim::defaultCamera());
+  auto obs = observePoint(rig, poses, p_true);
+  obs.back().z += Eigen::Vector4d(25.0, -15.0, 25.0, -15.0);  // tracking jump
+  const Eigen::Vector3d p_c0 = rig.T_c0_i * (poses.front().inverse() * p_true);
+  EXPECT_FALSE(msckf::triangulateRig(rig, obs, p_c0, {}).has_value());
 }
 
 // ==========================================================================
@@ -372,8 +296,9 @@ TEST(SchmidtUpdateTest, ReducesToEkfWhenLandmarksAreExact) {
   H_ref.rightCols(na - h0) = H_A;
   const Posterior ref = kalman(P.topLeftCorner(na, na), H_ref, r, sig2);
 
-  Eigen::VectorXd dx;
-  ASSERT_TRUE(msckf::schmidtUpdate(P, na, h0, H, r, sig2, dx));
+  const auto update = updateWith(P, na, h0, H, r, sig2);
+  if (!update) FAIL() << "no result";
+  const Eigen::VectorXd& dx = *update;
   EXPECT_LT((P.topLeftCorner(na, na) - ref.P).cwiseAbs().maxCoeff(), 1e-12);
   EXPECT_LT((dx.head(na) - ref.dx).cwiseAbs().maxCoeff(), 1e-12);
   EXPECT_EQ(dx.tail(nl).cwiseAbs().maxCoeff(), 0.0);
@@ -392,8 +317,9 @@ TEST(SchmidtUpdateTest, LeavesConsiderStatesUntouchedAndMatchesJoseph) {
   const Eigen::VectorXd r = randomMatrix(m, 1, rng);
 
   Eigen::MatrixXd P = P0;
-  Eigen::VectorXd dx;
-  ASSERT_TRUE(msckf::schmidtUpdate(P, na, h0, H, r, sig2, dx));
+  const auto update = updateWith(P, na, h0, H, r, sig2);
+  if (!update) FAIL() << "no result";
+  const Eigen::VectorXd& dx = *update;
 
   // Consider block and mean: bit-identical
   EXPECT_TRUE((P.bottomRightCorner(nl, nl).array() == P0.bottomRightCorner(nl, nl).array()).all());
@@ -457,8 +383,9 @@ TEST(SchmidtUpdateTest, DelayedInitThenOptimalUpdateEqualsSlam) {
 
   Eigen::MatrixXd H2_aug = Eigen::MatrixXd::Zero(H2.rows(), n + 3);
   H2_aug.leftCols(n) = H2;
-  Eigen::VectorXd dx;
-  ASSERT_TRUE(msckf::schmidtUpdate(P_dl, n + 3, 0, H2_aug, r2, sig2, dx));  // all active
+  const auto update = updateWith(P_dl, n + 3, 0, H2_aug, r2, sig2);  // all active
+  if (!update) FAIL() << "no result";
+  const Eigen::VectorXd& dx = *update;
 
   const double scale = P.cwiseAbs().maxCoeff();
   EXPECT_LT((P_dl - slam.P).cwiseAbs().maxCoeff(), 1e-10 * scale);
@@ -1102,12 +1029,11 @@ TEST(SchmidtMsckfTest, RemovingMiddleLandmarkKeepsTheOthersConsistent) {
   const Eigen::MatrixXd P_LL = P.bottomRightCorner(6, 6);
 
   // 4 rows per landmark observation: [u_l, v_l, u_r, v_r]
-  const ekf_vio::StereoRig srig = ekf_vio::StereoRig::rectified(
-      rig.cam.fx, rig.cam.fy, rig.cam.cx, rig.cam.cy, rig.cam.baseline, rig.cam.T_cam_imu);
+  const ekf_vio::StereoRig srig = rigOf(rig.cam);
   Eigen::MatrixXd H = Eigen::MatrixXd::Zero(8, 54);
   Eigen::VectorXd r(8);
   for (Eigen::Index j = 0; j < 2; ++j) {
-    const auto& f = features[static_cast<std::size_t>(j)];
+    const auto& f = features[j];
     Eigen::VectorXd rj;
     Eigen::MatrixXd Hp;
     Eigen::MatrixXd Hf;
@@ -1119,8 +1045,8 @@ TEST(SchmidtMsckfTest, RemovingMiddleLandmarkKeepsTheOthersConsistent) {
     H.block<4, 3>(4 * j, 48 + (3 * j)) = Hf;
     r.segment<4>(4 * j) = rj;
   }
-  Eigen::VectorXd dx;
-  ASSERT_TRUE(msckf::schmidtUpdate(P, 48, 0, H, r, params.sigma_pixel * params.sigma_pixel, dx));
+  const auto update = updateWith(P, 48, 0, H, r, params.sigma_pixel * params.sigma_pixel);
+  if (!update) FAIL() << "no result";
   P = withoutBlock(P, ERR_DIM + 6, 12);  // frames 1 and 2 leave, keyframe 0 stays
 
   const Eigen::MatrixXd& P_est = rig.filter.covariance();

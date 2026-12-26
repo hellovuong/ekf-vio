@@ -287,14 +287,14 @@ TEST(RigMeasurementTest, TriangulationRecoversPointFromFisheyeStereoTrack) {
   // Poor seed: 3× too far along the wrong ray
   const Eigen::Vector3d seed =
       3.0 * (rig.T_c0_i * (obs[0].T_wb.inverse() * p_w)) + Eigen::Vector3d(0.3, -0.2, 0.0);
-  Eigen::Vector3d p_est;
-  ASSERT_TRUE(msckf::triangulateRig(rig, obs, seed, {}, p_est));
-  EXPECT_LT((p_est - p_w).norm(), 0.05);
+  const auto p_est = msckf::triangulateRig(rig, obs, seed, {});
+  if (!p_est) FAIL() << "no result";
+  EXPECT_LT((*p_est - p_w).norm(), 0.05);
 }
 
-// For the rectified pair, the rig model equals the 3-row stereo model plus a v_r row equal
-// to the v_l row.
-TEST(RigMeasurementTest, RectifiedRigMatchesStereoModel) {
+// For the rectified pair the rig model is u = fx x/z + cx, v = fy y/z + cy in both images, with
+// u_r = u_l − fx b/z and the v_r row equal to the v_l row.
+TEST(RigMeasurementTest, RectifiedRigMatchesDisparityModel) {
   ekf_vio::StereoCamera cam;
   cam.fx = 200.0;
   cam.fy = 200.0;
@@ -307,19 +307,25 @@ TEST(RigMeasurementTest, RectifiedRigMatchesStereoModel) {
       StereoRig::rectified(cam.fx, cam.fy, cam.cx, cam.cy, cam.baseline, cam.T_cam_imu);
   const Sophus::SE3d T_wb(Sophus::SO3d::exp(Eigen::Vector3d(0.1, 0.2, 0.3)),
                           Eigen::Vector3d(1, 2, 3));
-  const Eigen::Vector3d p_f = T_wb * (cam.T_cam_imu.inverse() * Eigen::Vector3d(0.3, -0.2, 3.0));
+  const Eigen::Vector3d p_c(0.3, -0.2, 3.0);
+  const Eigen::Vector3d p_f = T_wb * (cam.T_cam_imu.inverse() * p_c);
   const Eigen::Vector4d z(250.0, 260.0, 240.0, 261.0);
-  Eigen::Vector3d r3;
-  Eigen::Matrix<double, 3, 6> Hp3;
-  Eigen::Matrix3d Hf3;
-  ASSERT_TRUE(msckf::linearizeObservation(cam, T_wb, p_f, z.head<3>(), r3, Hp3, Hf3));
+  const double u_l = (cam.fx * p_c.x() / p_c.z()) + cam.cx;
+  const double v = (cam.fy * p_c.y() / p_c.z()) + cam.cy;
+  const double disparity = cam.fx * cam.baseline / p_c.z();
   Eigen::VectorXd r;
   Eigen::MatrixXd Hp;
   Eigen::MatrixXd Hf;
   ASSERT_TRUE(msckf::linearizeRig(rig, T_wb, p_f, T_wb, p_f, z, true, r, Hp, Hf, nullptr));
-  EXPECT_LT((r.head<3>() - r3).norm(), 1e-9);
-  EXPECT_LT((Hp.topRows(3) - Hp3).norm(), 1e-9 * Hp3.norm());
-  EXPECT_LT((Hf.topRows(3) - Hf3).norm(), 1e-9 * Hf3.norm());
-  EXPECT_LT((Hp.row(3) - Hp.row(1)).norm(), 1e-9 * Hp3.norm());
-  EXPECT_NEAR(r(3) - r(1), 1.0, 1e-9);
+  EXPECT_LT((r - (z - Eigen::Vector4d(u_l, v, u_l - disparity, v))).norm(), 1e-9);
+  // ∂(u_l, v, u_r, v)/∂p_c, then the chain rule to the world point; δp enters as −δp_f
+  Eigen::Matrix<double, 4, 3> J;
+  J.col(0) = Eigen::Vector4d(cam.fx, 0.0, cam.fx, 0.0) / p_c.z();
+  J.col(1) = Eigen::Vector4d(0.0, cam.fy, 0.0, cam.fy) / p_c.z();
+  J.col(2) =
+      -Eigen::Vector4d(u_l - cam.cx, v - cam.cy, u_l - disparity - cam.cx, v - cam.cy) / p_c.z();
+  const Eigen::Matrix<double, 4, 3> Hf_expected =
+      J * cam.T_cam_imu.rotationMatrix() * T_wb.rotationMatrix().transpose();
+  EXPECT_LT((Hf - Hf_expected).norm(), 1e-9 * Hf_expected.norm());
+  EXPECT_LT((Hp.leftCols(3) + Hf_expected).norm(), 1e-9 * Hf_expected.norm());
 }

@@ -6,6 +6,7 @@
 #include "ekf_vio/logging.hpp"
 
 #include <spdlog/sinks/ostream_sink.h>
+#include <yaml-cpp/yaml.h>
 
 #include <cmath>
 #include <filesystem>
@@ -13,6 +14,7 @@
 #include <gtest/gtest.h>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
@@ -41,7 +43,7 @@ TEST(ConfigTest, ShippedConfigsLoadWithoutWarning) {
        {std::pair<std::string, int>{"euroc.yaml", 5}, {"tumvi_room.yaml", 10}}) {
     const std::string path = (std::filesystem::path(kConfigDir) / name).string();
     EXPECT_EQ(logOfLoading(path), "") << name;
-    const ekf_vio::EstimatorConfig est = ekf_vio::loadConfig(path).estimator;
+    const ekf_vio::SchmidtMsckf::Params est = ekf_vio::loadConfig(path).estimator;
     EXPECT_EQ(est.max_keyframes, keyframes) << name;
     EXPECT_DOUBLE_EQ(est.keyframe_min_overlap, 0.7) << name;
     EXPECT_DOUBLE_EQ(est.keyframe_min_parallax, 10.0) << name;
@@ -90,12 +92,11 @@ TEST(ConfigTest, InitializationMode) {
   std::ofstream(path) << root;
   const ekf_vio::Config cfg = ekf_vio::loadConfig(path.string());
   EXPECT_EQ(cfg.initialization.mode, Mode::kStatic);
-  const auto p =
-      ekf_vio::toStaticInitializerParams(cfg.initialization, cfg.imu, cfg.initial_covariance);
+  const auto& p = cfg.initialization.at_rest;
   EXPECT_DOUBLE_EQ(p.window, 1.5);
   EXPECT_DOUBLE_EQ(p.accel_bias_sigma, 0.2);
   EXPECT_DOUBLE_EQ(p.max_feature_motion, 1.0);
-  EXPECT_DOUBLE_EQ(p.sigma_accel, cfg.imu.noise_accel);
+  EXPECT_DOUBLE_EQ(p.sigma_accel, cfg.estimator.imu.sigma_accel);
   EXPECT_DOUBLE_EQ(p.yaw_var, cfg.initial_covariance.orientation);
 
   root["initialization"]["mode"] = "dynamic";
@@ -106,11 +107,11 @@ TEST(ConfigTest, InitializationMode) {
   std::ofstream(path) << root;
   const ekf_vio::Config dyn = ekf_vio::loadConfig(path.string());
   EXPECT_EQ(dyn.initialization.mode, Mode::kDynamic);
-  const auto d = ekf_vio::toDynamicStartParams(dyn.initialization, dyn.imu, dyn.initial_covariance);
+  const auto& d = dyn.initialization.in_motion;
   EXPECT_DOUBLE_EQ(d.window, 3.0);
   EXPECT_DOUBLE_EQ(d.pixel_sigma_scale, 4.0);
   EXPECT_EQ(d.retry_every, 4);
-  EXPECT_DOUBLE_EQ(d.noise.gravity, dyn.imu.gravity);
+  EXPECT_DOUBLE_EQ(d.noise.gravity, dyn.estimator.imu.gravity);
   EXPECT_DOUBLE_EQ(d.joint.accel_bias_sigma, std::sqrt(dyn.initial_covariance.accel_bias));
   EXPECT_NEAR(d.joint.max_tilt_sigma, 1.5 * M_PI / 180.0, 1e-12);
 
@@ -122,29 +123,32 @@ TEST(ConfigTest, InitializationMode) {
   std::ofstream(path) << root;
   const ekf_vio::Config both = ekf_vio::loadConfig(path.string());
   EXPECT_EQ(both.initialization.mode, Mode::kAuto);
-  const auto b =
-      ekf_vio::toDynamicStartParams(both.initialization, both.imu, both.initial_covariance);
+  const auto& b = both.initialization.in_motion;
   EXPECT_DOUBLE_EQ(b.joint.gyro_bias_sigma, 0.1);
   EXPECT_DOUBLE_EQ(b.joint.accel_bias_sigma, 0.2);
   EXPECT_DOUBLE_EQ(b.solver.accel_bias_sigma, 0.2);
 
   root["initialization"]["mode"] = "moving";
   std::ofstream(path) << root;
-  EXPECT_THROW(ekf_vio::loadConfig(path.string()), std::runtime_error);
+  EXPECT_THROW((void)ekf_vio::loadConfig(path.string()), std::invalid_argument);
   std::filesystem::remove(path);
 }
 
-// max_clones was replaced by the keyframe window: say so instead of silently
-// ignoring the value.
-TEST(ConfigTest, WarnsAboutRemovedMaxClones) {
+// A config written for an older version: say which values no longer do anything instead of silently
+// ignoring them.
+TEST(ConfigTest, WarnsAboutRemovedKeys) {
   YAML::Node root = YAML::LoadFile(std::string(kConfigDir) + "/tumvi_room.yaml");
   root["estimator"]["max_clones"] = 15;
+  root["tracker"]["use_lk_stereo"] = false;
+  root["tracker"]["motion_prior"]["ecc"] = true;
   const std::filesystem::path path =
-      std::filesystem::temp_directory_path() / "ekf_vio_config_test_max_clones.yaml";
+      std::filesystem::temp_directory_path() / "ekf_vio_config_test_removed.yaml";
   std::ofstream(path) << root;
 
   const std::string log = logOfLoading(path.string());
   std::filesystem::remove(path);
   EXPECT_NE(log.find("max_clones is ignored"), std::string::npos) << log;
   EXPECT_NE(log.find("max_keyframes"), std::string::npos) << log;
+  EXPECT_NE(log.find("tracker.use_lk_stereo is ignored"), std::string::npos) << log;
+  EXPECT_NE(log.find("tracker.motion_prior.ecc is ignored"), std::string::npos) << log;
 }

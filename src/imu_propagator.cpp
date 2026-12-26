@@ -3,8 +3,10 @@
 
 #include "ekf_vio/imu_propagator.hpp"
 
+#include "ekf_vio/math_utils.hpp"
+#include "ekf_vio/profiler.hpp"
+
 #include <cmath>
-#include <ekf_vio/math_utils.hpp>
 
 namespace ekf_vio {
 
@@ -75,6 +77,7 @@ ImuPropagator::ImuPropagator(const NoiseParams& noise) : gravity_(noise.gravity)
 // ---------------------------------------------------------------------------
 ImuPropagator::Transition ImuPropagator::propagate(ImuState& x, const ImuData& imu, double dt,
                                                    const LinPoint& lin) {
+  EASY_FUNCTION(profiler::colors::Amber);
   // ── Invalidate stale buffered IMU ───────────────────────────────────────
   // Callers skip steps when dt<=0 or dt>0.5 but still advance their clock.
   // Without this check the next step would midpoint-interpolate against a

@@ -54,7 +54,6 @@ imu:
   accel_walk:  8.6e-4       # m/s³/√Hz
   gyro_scale_walk: 1.0e-5   # 1/s/√Hz, scale drift (temperature); see ekf_vio_math.md 5.1
   gravity:     9.8077       # m/s², TUM-VI (Munich); default 9.81
-  frequency:   200.0        # Hz
 
 # ── Estimator (Schmidt-MSCKF) ─────────────────────────────────
 estimator:
@@ -77,7 +76,6 @@ estimator:
 # ── Feature Tracker ───────────────────────────────────────────
 tracker:
   max_features:      300
-  fast_threshold:    20
   lk_win_size:       21
   lk_max_level:      3
   min_disparity:        1.0   # pixels (pinhole pairs only; unused for the fisheye pair)
@@ -86,32 +84,22 @@ tracker:
   min_flow_zncc:        0.5   # drop an optical-flow track whose patches in the two frames match
                               # worse (ZNCC; exposure steps); 0 = off (docs/ekf_vio_math.md §18)
   min_zncc:             0.8   # lowest ZNCC of an accepted left-right match
-  stereo_direct_seed:   true  # a track with a range: refine from its predicted curve point,
-                              # no ZNCC search (docs/ekf_vio_math.md §19)
   stereo_retry_interval: 5    # a track without a right match (or one beyond 30 m) searches the
                               # whole curve every 5 frames
-  stereo_ecc:           false # opt-in: left-right refinement by ECC (gain-invariant) (§20)
   max_detect_theta:     1.2   # rad: detect within 69° of the axis (better than 57° and 83° on the rooms)
   grid:                       # keypoint distribution (docs/ekf_vio_math.md §18)
-    enabled:          true      # every frame, best corner of each empty cell (off: strongest
-                                # corners only when fewer than max_features / 2 are tracked)
     cell:             24        # cell size (px)
     fast_threshold:   7         # FAST threshold of the grid pass: weak-texture cells too
     max_per_cell:     2
     min_distance:     8.0       # px from every tracked or chosen corner
-    shi_tomasi:       true      # rank corners by the smaller gradient eigenvalue
   motion_prior:               # camera motion predicted by the filter (docs/ekf_vio_math.md §17)
     enabled:          true
     lk_win_size:      15        # optical flow window when it starts at the predicted pixel (px)
     lk_max_level:     1         # pyramid levels above the base when it starts there
     gate:             true      # true: the gate below replaces the essential-matrix RANSAC
-    gate_plane:       true      # whole threshold times cos²θ: down-weights fisheye edge tracks,
-                                # tighter than RANSAC there (docs/ekf_vio_math.md §19)
-    ecc:              false     # opt-in: track from the prediction by ECC, coarse to fine (§20);
-                                # better on rooms 1 and 3, worse on room 2 and corridor 1
-    ecc_min_score:    0.5       # ZNCC an ECC track needs; stricter drops faint distant points
     gate_px:          1.0       # outlier gate: angle from the predicted epipolar arc, in px at f
-                                # at the image centre (times cos²θ with gate_plane)
+                                # at the image centre, times cos²θ: tighter than RANSAC at the
+                                # fisheye edge (docs/ekf_vio_math.md §19)
     gate_sigma_t:     0.003     # m, translation error of the prediction: gate + f λ σ_t
     gate_sigma_td:    0.001     # s, time-offset error, as rotation error: gate + f |ω| σ_td
     min_inlier_ratio: 0.5       # fewer tracks pass the gate: essential-matrix RANSAC this frame

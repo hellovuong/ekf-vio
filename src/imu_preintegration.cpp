@@ -3,6 +3,8 @@
 
 #include "ekf_vio/imu_preintegration.hpp"
 
+#include "ekf_vio/profiler.hpp"
+
 #include <algorithm>
 #include <utility>
 
@@ -73,6 +75,7 @@ ImuData ImuPreintegrator::interpolate(const ImuData& a, const ImuData& b, double
 
 std::optional<ImuPreintegration> ImuPreintegrator::between(std::span<const ImuData> readings,
                                                            double t0, double t1, double max_gap) {
+  EASY_BLOCK("Preintegrate", profiler::colors::Purple);
   if (readings.size() < 2 || !(t1 > t0)) return std::nullopt;
   if (readings.front().timestamp > t0 || readings.back().timestamp < t1) return std::nullopt;
   // First reading after t0

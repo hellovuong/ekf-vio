@@ -4,6 +4,7 @@
 #include "rerun_logger.hpp"
 
 #include "ekf_vio/logging.hpp"
+#include "ekf_vio/profiler.hpp"
 
 #include "thread_name.hpp"
 
@@ -278,6 +279,7 @@ bool RerunLogger::start() {
 void RerunLogger::push(VioFrame frame) {
   std::unique_lock<std::mutex> lock(mutex_);
   if (options_.sink == Sink::kSave) {
+    EASY_BLOCK("Wait for Rerun", profiler::colors::Grey);
     not_full_.wait(lock, [this] { return queue_.size() < kMaxQueueSize; });
   } else if (queue_.size() >= kMaxQueueSize) {
     ++dropped_;
@@ -300,6 +302,7 @@ void RerunLogger::stop() {
 
 void RerunLogger::run() {
   setThreadName("rerun_log");
+  EASY_THREAD_SCOPE("rerun_log");
   while (true) {
     VioFrame frame;
     std::int64_t dropped = 0;
@@ -356,6 +359,7 @@ void RerunLogger::logStatic() {
 }
 
 void RerunLogger::logFrame(const VioFrame& f) {
+  EASY_FUNCTION(profiler::colors::Grey);
   rec_.set_time_duration_secs("stable_time", f.timestamp);
   rec_.set_time_sequence("frame", f.index);
   logWorld(f);
@@ -373,6 +377,7 @@ void RerunLogger::logFrame(const VioFrame& f) {
 // them with a visible time range, so the data does not grow quadratically.
 // ---------------------------------------------------------------------------
 void RerunLogger::logWorld(const VioFrame& f) {
+  EASY_FUNCTION(profiler::colors::Grey);
   const auto segment = [this](std::string_view path, std::optional<Eigen::Vector3d>& last,
                               const Eigen::Vector3d& p, rerun::Color color) {
     if (last) {
@@ -432,6 +437,7 @@ void RerunLogger::logLandmarks(const VioFrame& f) {
 
 // ---------------------------------------------------------------------------
 void RerunLogger::logImages(const VioFrame& f) {
+  EASY_FUNCTION(profiler::colors::Grey);
   const StereoCamera& cam = options_.camera;
   const std::array<float, 9> K{static_cast<float>(cam.fx),
                                0.F,
@@ -604,6 +610,7 @@ void RerunLogger::logLandmarkOutcomes(const VioFrame& f) {
 
 // ---------------------------------------------------------------------------
 void RerunLogger::logFilterPlots(const VioFrame& f) {
+  EASY_FUNCTION(profiler::colors::Grey);
   const ImuState& x = f.posterior;
   const ImuMat& P = f.covariance;
   const auto bounded = [this](const char* group, const Eigen::Vector3d& value,

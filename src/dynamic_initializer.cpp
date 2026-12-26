@@ -3,11 +3,13 @@
 
 #include "ekf_vio/dynamic_initializer.hpp"
 
+#include "ekf_vio/math_utils.hpp"
+#include "ekf_vio/profiler.hpp"
+
 #include <Eigen/Eigenvalues>
 
 #include <algorithm>
 #include <cmath>
-#include <ekf_vio/math_utils.hpp>
 #include <utility>
 
 namespace ekf_vio {
@@ -33,6 +35,7 @@ DynamicInitializer::DynamicInitializer(const Params& params, ImuState prior)
 DynamicInitializer::Result DynamicInitializer::solve(
     const std::vector<Keyframe>& keyframes, const std::vector<ImuPreintegration>& preintegrations,
     const Eigen::MatrixXd* pose_cov) const {
+  EASY_BLOCK("Linear start", profiler::colors::Purple);
   Result out;
   const auto n_kf = static_cast<Eigen::Index>(keyframes.size());
   const Eigen::Index n_pairs = n_kf - 1;
@@ -41,12 +44,8 @@ DynamicInitializer::Result DynamicInitializer::solve(
     out.status = Status::kFewKeyframes;
     return out;
   }
-  const auto kf = [&](Eigen::Index i) -> const Sophus::SE3d& {
-    return keyframes[static_cast<std::size_t>(i)].T_b0_b;
-  };
-  const auto pre = [&](Eigen::Index i) -> const ImuPreintegration& {
-    return preintegrations[static_cast<std::size_t>(i)];
-  };
+  const auto kf = [&](Eigen::Index i) -> const Sophus::SE3d& { return keyframes[i].T_b0_b; };
+  const auto pre = [&](Eigen::Index i) -> const ImuPreintegration& { return preintegrations[i]; };
 
   // Every interval must have a duration and finite, positive definite noise: an empty one
   // (start() without add()) has zero covariance and would give infinite weights below.

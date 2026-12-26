@@ -2074,7 +2074,7 @@ Stage 2 tripled the tracking time (section 18). On room 1 the time went to the l
 
 and that, not last frame's `λ`, seeds its left-right match.
 
-**Direct refinement** (`stereo_direct_seed`). The match of a seeded feature starts at the curve
+**Direct refinement**. The match of a seeded feature starts at the curve
 point `c(λ') = π₁(R_S b' + λ' p_S)` and goes straight to the 2-D refinement, without the ZNCC
 search along ±30 % of `λ`. A range error `δλ` moves the start by about `f ‖p_S‖ δλ` ≈ 190 · 0.1 m
 · δλ, under a pixel for `δλ` < 0.05 m⁻¹, well inside the refinement's reach; the ZNCC and
@@ -2089,8 +2089,8 @@ stays a left-only observation in between; new corners always search. A match bey
 (`λ` < 1/30 m⁻¹, under a pixel of disparity) stores no seed, so it too joins this schedule. The
 pyramids of both images are built once per frame and shared with the refinement.
 
-**Edge-weighted gate** (`motion_prior.gate_plane`). The angle gate of section 17 is uniform over
-the sphere. With `gate_plane` its whole threshold, the allowance for the prior's errors included,
+**Edge-weighted gate** (`motion_prior.gate`). The angle gate of section 17 is uniform over
+the sphere. The edge-weighted gate is the same test, but its whole threshold, the allowance for the prior's errors included,
 is divided by `1/c²`, `c = max(min(cos θ₀, cos θ₁), 0.2)`, θ the angle of each ray from the
 optical axis:
 
@@ -2147,6 +2147,10 @@ gate V1_01 / V1_02 are 0.053 / 0.035 m against 0.051 / 0.034 m with RANSAC.
 
 ## 20. ECC Patch Alignment
 
+*An experiment, no longer in the code: it was off in every shipped config and was removed with the
+other unused paths. The derivation and the results are kept here; the last version of the code is
+`src/patch_aligner.cpp` at commit 2e21d8c.*
+
 Lucas-Kanade minimises the sum of squared differences `Σ (I(x + d) − T(x))²`, which assumes the
 brightness does not change. TUM-VI's auto-exposure changes it in steps of about 2× (section 18),
 and the two cameras of the pair differ in gain and vignetting. ECC (enhanced correlation
@@ -2170,10 +2174,10 @@ in all). It is local, which the motion prior makes sufficient: the start is 0.12
 on one level. On a synthetic shift with gain 0.45 and offset 40, LK lands 3.6 px off on average,
 ECC 0.06 px (the 8-bit quantisation of the darker image).
 
-ECC can replace LK in the temporal tracking from the predicted pixel (`motion_prior.ecc`; window
+ECC could replace LK in the temporal tracking from the predicted pixel (`motion_prior.ecc`; window
 15 px, coarse to fine over the same pyramid levels as the predicted flow, accepted at ZNCC ≥
 `ecc_min_score` = 0.5) and in the left-right refinement (`stereo_ecc`; the matcher's ZNCC and gate
-checks unchanged). A bad prior still falls back to the full LK pyramid (section 17). **Both are off
+checks unchanged). A bad prior still falls back to the full LK pyramid (section 17). **Both were off
 (opt-in) in the shipped configs**, for the results below.
 
 **Two flaws, found on a held-out sequence.** The first version (one level, ZNCC ≥ 0.8) made
@@ -2209,11 +2213,10 @@ magistrale 2's 0.23 m loss is 1.8 standard errors. ECC halves the error on rooms
 with LK on magistrale 2, and is worse on room 2 (error spread
 over the whole run, not a scale error), on corridor 1 (0.27 against 0.18 m) and on EuRoC. Its
 right-match share is higher (92 % against 84 %). With only rooms 1 and 3 clearly better and room 2,
-corridor 1 and EuRoC worse, it is opt-in until room 2 and corridor 1 are understood (the study's
-prototype showed the same room 2 loss).
+corridor 1 and EuRoC worse, it stayed opt-in (the study's prototype showed the same room 2 loss).
 
 ---
 
 *Source references: `src/imu_propagator.cpp`, `src/msckf_math.cpp`, `src/schmidt_msckf.cpp`,
-`src/camera_model.cpp`, `src/guided_matcher.cpp`, `src/patch_aligner.cpp`, `src/stereo_tracker.cpp`,
+`src/camera_model.cpp`, `src/guided_matcher.cpp`, `src/stereo_tracker.cpp`,
 `include/ekf_vio/sequencer.hpp`, `include/ekf_vio/types.hpp`*

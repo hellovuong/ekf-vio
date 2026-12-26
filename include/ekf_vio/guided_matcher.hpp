@@ -46,13 +46,6 @@ struct GuidedMatchParams {
   double min_gate_px = 1.0;
   double gate_sigmas = 3.0;
   double seed_window = 0.3;  // with a seed: search λ within ±30 % of it (and at least ±2 px)
-  // With a seed: start the refinement at c(seed) without the ZNCC search.  For seeds predicted
-  // to the new frame (λ' = λ / ‖R b + λ t‖), whose curve point is within a pixel or two of the
-  // match: the refinement reaches it, and the ZNCC and gate checks still apply.
-  bool direct_seed = false;
-  // Refine with ECC (patch_aligner.hpp, invariant to the cameras' gain difference) instead of
-  // Lucas-Kanade; one level, window lk_win.
-  bool ecc = false;
 };
 
 struct GuidedMatch {
@@ -62,7 +55,7 @@ struct GuidedMatch {
   double zncc = -1.0;
   double curve_dist = 0.0;  // signed distance from the curve [px]
   double gate = 0.0;        // gate used [px]
-  bool direct = false;      // refined straight from its seed (direct_seed), without a search
+  bool direct = false;      // refined straight from its seed without a search
 };
 
 // Samples of c(λ) for λ from lo to hi, consecutive pixels at most max_step px apart.
