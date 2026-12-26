@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased: documentation
+
+- **README** shortened and brought in line with the code. The benchmark tables moved to
+  `docs/benchmarks.md`.
+- **Math document** checked against the code. Main correction: the RK4 step has an O(dt³) local error, not
+  O(dt⁵), when the angular rate changes over the step (§4.1). At 200 Hz that is about 100 times below the
+  IMU noise, so the code is unchanged.
+
 ## Unreleased: simpler code, C++23, profiling blocks
 
 No change of behaviour: on EuRoC V1_01 and V1_02 and TUM-VI rooms 1 to 3 the trajectories are
