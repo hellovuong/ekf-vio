@@ -8,7 +8,8 @@ project.
 
 | File | Role |
 |---|---|
-| `app/euroc_main.cpp` | Parses the options and fills one `VioFrame` per stereo frame |
+| `app/run_options.cpp` | Parses the options |
+| `app/euroc_runner.cpp` | Fills one `VioFrame` per stereo frame |
 | `app/rerun_logger.{hpp,cpp}` | All Rerun calls; runs on its own thread |
 | `scripts/rerun_layout.py` | Defines the tabs and writes `config/ekf_vio.rbl` |
 | `config/ekf_vio.rbl` | Generated layout, sent to the viewer at startup. Do not edit by hand |
@@ -133,12 +134,12 @@ skipped, so the error and NEES plots have holes there.
 | Many RANSAC or optical flow losses | Fast motion, blur or low texture |
 | Landmarks often removed | The tracker loses features soon after they outlive the window |
 | Large corrections | IMU prediction and vision disagree |
-| Yaw error grows with the number of turns | Gyro scale error, which the filter does not model |
+| Yaw error grows with the number of turns | Gyro scale error that the estimate `s_g` does not absorb |
 | Yaw ±3σ shrinks below its initial width | The filter gains false yaw information. First-estimates Jacobians should prevent this (`docs/ekf_vio_math.md` §10.7) |
 | Promotion gap above about 20 mm | A poorly triangulated landmark. The median is below 1 mm |
 
 **Do not lower `sigma_pixel` just because NIS/dof is low.** On V1_01, NIS/dof is 0.12–0.14 at
-1.5 px, yet 0.6–0.8 px diverges (see Benchmarks in the README). Tracking errors are
+1.5 px, yet 0.6–0.8 px diverges (see [benchmarks.md](benchmarks.md)). Tracking errors are
 heavy-tailed and correlated in time, so NIS alone does not give the right noise level.
 
 On TUM-VI room1 the position error reaches about 0.2 m, outside its 3σ bounds, and yaw error
@@ -149,7 +150,7 @@ because of a gyro scale error (`docs/ekf_vio_math.md` §10.8).
 
 **Add a plot**
 
-1. If the value is new, add a field to `VioFrame` and fill it in `euroc_main.cpp`.
+1. If the value is new, add a field to `VioFrame` and fill it in `euroc_runner.cpp`.
 2. Log it in `logFilterPlots()` or `logCounters()` under `plots/<group>/<name>`.
 3. Add `plot("Title", "<group>")` to a tab in `scripts/rerun_layout.py`.
 4. Run `python3 scripts/rerun_layout.py` and commit the new `config/ekf_vio.rbl` with it.
@@ -166,8 +167,9 @@ Run step 4 after changing the Rerun version too.
 - The project must also build with `-DWITH_RERUN=OFF`.
 - Images are PNG, because the project's OpenCV is built without a JPEG encoder.
 
-In the covariance, the IMU error state is `[δp, δv, δθ, δb_g, δb_a, δs_g]` (18), followed by 6 per
-clone and 3 per landmark. Landmark `j` starts at `18 + 6N + 3j`, with `N` clones.
+In the covariance, the IMU error state is `[δp, δv, δθ, δb_g, δb_a, δs_g]` (18), followed by the
+IMU intrinsics (15) and the camera calibration (29) if they are not all `fixed`, 6 per clone and 3 per
+landmark. Without the two optional blocks, landmark `j` starts at `18 + 6N + 3j`, with `N` clones.
 
 ## Using it from an AI assistant
 
