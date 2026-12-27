@@ -222,6 +222,7 @@ The parameters that matter most:
 | `estimator.max_keyframes` | Keyframes in the window | 5 | 10 |
 | `estimator.max_landmarks` | Schmidt landmarks; 0 = window only | 20 | 0 |
 | `estimator.gate_rms_px` | Reject tracks with a larger residual RMS [px]; 0 = off | 0 | 0.8 |
+| `estimator.shift_gate_min_range` | Beyond this range [m], reject tracks whose stereo and motion depth disagree; 0 = off | 0 | 5 |
 | `estimator.min_update_tracks` | Skip an update with fewer accepted residuals; 0 = off | 5 | 5 |
 | `tracker.max_features` | More is more robust and slower | 300 | 300 |
 | `tracker.motion_prior.gate` | Epipolar-arc gate instead of RANSAC | false | true |

@@ -67,7 +67,7 @@ AnalysisLog::AnalysisLog(const std::string& dir, const SchmidtMsckf& est) {
   if (est.imuIntrinsicsDim() > 0) columns(kImuIntrinsicsNames);
   state_ << "\n";
   tracks_ << "# t,id,observations,outcome,rms_rejected,u,v,depth,rms,gamma,dof,promoted,"
-             "ru_l,rv_l,ru_r,rv_r\n"
+             "ru_l,rv_l,ru_r,rv_r,shift_rejected\n"
           << std::fixed;
   fej_ << "# t,rho_track,rho_landmark,track_rows,landmark_rows,track_dhpdh,track_s,"
           "landmark_dhpdh,landmark_s,jump_p,jump_theta,dh_theta_max,promotion_gap_max\n";
@@ -129,7 +129,8 @@ void AnalysisLog::writeTracks(double t, const SchmidtMsckf& est) {
             << std::setprecision(2) << d.pixel.x() << "," << d.pixel.y() << ","
             << std::setprecision(3) << d.depth << "," << d.rms << "," << d.gamma << "," << d.dof
             << "," << d.promoted << "," << d.residual.x() << "," << d.residual.y() << ","
-            << d.residual_right.x() << "," << d.residual_right.y() << "\n";
+            << d.residual_right.x() << "," << d.residual_right.y() << "," << d.shift_rejected
+            << "\n";
   }
 }
 

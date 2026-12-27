@@ -770,6 +770,66 @@ TEST(SchmidtMsckfTest, RmsGateRejectsTracksThatTheChi2GatePasses) {
   EXPECT_LT(good_rejected, 0.02 * good_passed_chi2);
 }
 
+// The shift gate rejects far tracks whose stereo depth contradicts the camera motion, although the
+// other gates pass them.  Every tenth feature has its right observations shifted by 4 px, like a
+// corner where a near edge crosses a far one.
+TEST(SchmidtMsckfTest, ShiftGateRejectsFarTracksWithContradictingDepth) {
+  sim::SimConfig cfg;
+  cfg.sigma_pixel = 0.3;
+  sim::VioSimulator simu(cfg, sim::defaultCamera(), 77U);
+  ekf_vio::SchmidtMsckf::Params params;
+  params.sigma_pixel = 3.0;
+  params.shift_gate_min_range = 5.0;
+  params.max_landmarks = 0;
+  ekf_vio::SchmidtMsckf filter(simu.camera(), params);
+  filter.setDiagnostics(true);
+  filter.initialize(simu.truth(0.0), ImuMat::Identity() * 1e-6);
+
+  const double dt = simu.imuDt();
+  (void)simu.imu(0.0);
+  int bad = 0;
+  int bad_rejected = 0;
+  int good = 0;
+  int good_rejected = 0;
+  int near_tracks = 0;
+  for (int k = 1; k <= 1000; ++k) {
+    filter.predict(simu.imu(k * dt), dt);
+    if (k % 10 != 0) continue;
+    auto features = simu.stereoFeatures(k * dt);
+    for (auto& f : features) {
+      if (f.id % 10 == 0) f.u_r += 4.0;
+    }
+    const Sophus::SE3d T_wb = filter.state().T_wb;  // pose of the newest clone
+    filter.update(features);
+    int rejected = 0;
+    for (const auto& d : filter.lastDiagnostics()) {
+      rejected += static_cast<int>(d.shift_rejected);
+      if (d.outcome != ekf_vio::SchmidtMsckf::TrackOutcome::kAccepted && !d.shift_rejected)
+        continue;
+      const double range = (T_wb.inverse() * d.p_w).norm();
+      if (range < 4.0) {  // clear of the limit: a track may end some frames before the newest
+        ++near_tracks;
+        EXPECT_FALSE(d.shift_rejected);
+      } else if (range > 6.0) {
+        (d.feature_id % 10 == 0 ? bad : good) += 1;
+        (d.feature_id % 10 == 0 ? bad_rejected : good_rejected) +=
+            static_cast<int>(d.shift_rejected);
+      }
+    }
+    EXPECT_EQ(rejected, filter.lastStats().tracks_shift_rejected);
+  }
+  RecordProperty("near", near_tracks);
+  RecordProperty("bad", bad);
+  RecordProperty("bad_rejected", bad_rejected);
+  RecordProperty("good", good);
+  RecordProperty("good_rejected", good_rejected);
+  ASSERT_GT(near_tracks, 20);
+  ASSERT_GT(bad, 20);
+  ASSERT_GT(good, 200);
+  EXPECT_GT(bad_rejected, 0.7 * bad);
+  EXPECT_LT(good_rejected, 0.06 * good);
+}
+
 // Fewer accepted residuals than min_update_tracks: the state stays at its prediction.  At the
 // minimum the update runs.  With and without Schmidt landmarks, whose observations count too.
 TEST(SchmidtMsckfTest, SkipsUpdatesWithTooFewTracks) {
@@ -843,6 +903,15 @@ TEST(SchmidtMsckfTest, RejectsInvalidParameters) {
   EXPECT_THROW(ekf_vio::SchmidtMsckf(cam, p), std::invalid_argument);
   p = {};
   p.gate_rms_px = -0.1;
+  EXPECT_THROW(ekf_vio::SchmidtMsckf(cam, p), std::invalid_argument);
+  p = {};
+  p.shift_gate_min_range = -1.0;
+  EXPECT_THROW(ekf_vio::SchmidtMsckf(cam, p), std::invalid_argument);
+  p = {};
+  p.shift_gate_sigmas = 0.0;
+  EXPECT_THROW(ekf_vio::SchmidtMsckf(cam, p), std::invalid_argument);
+  p = {};
+  p.shift_gate_noise_px = 0.0;
   EXPECT_THROW(ekf_vio::SchmidtMsckf(cam, p), std::invalid_argument);
   p = {};
   p.min_update_tracks = -1;

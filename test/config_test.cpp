@@ -49,6 +49,7 @@ TEST(ConfigTest, ShippedConfigsLoadWithoutWarning) {
     EXPECT_DOUBLE_EQ(est.keyframe_min_parallax, 10.0) << name;
     EXPECT_DOUBLE_EQ(est.keyframe_max_interval, 1.0) << name;
     EXPECT_EQ(est.min_update_tracks, 5) << name;
+    EXPECT_DOUBLE_EQ(est.shift_gate_min_range, name == "euroc.yaml" ? 0.0 : 5.0) << name;
     EXPECT_DOUBLE_EQ(ekf_vio::loadConfig(path).tracker.min_flow_zncc, 0.5) << name;
   }
   // TUM-VI runs on the raw fisheye images
