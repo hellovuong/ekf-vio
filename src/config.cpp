@@ -172,6 +172,9 @@ SchmidtMsckf::Params loadEstimator(const YAML::Node& root) {
   read(n, "min_track_length", p.min_track_length);
   read(n, "max_landmarks", p.max_landmarks);
   read(n, "gate_rms_px", p.gate_rms_px);
+  read(n, "shift_gate_min_range", p.shift_gate_min_range);
+  read(n, "shift_gate_sigmas", p.shift_gate_sigmas);
+  read(n, "shift_gate_noise_px", p.shift_gate_noise_px);
   read(n, "min_update_tracks", p.min_update_tracks);
   return p;
 }

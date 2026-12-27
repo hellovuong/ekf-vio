@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **Shift gate** (`estimator.shift_gate_min_range`, 5 m in both TUM-VI configs; 0 = off, the default):
+  reject a track beyond this range if its stereo depth and its depth from the camera motion disagree.
+  Such tracks sit where a near edge crosses a far one. ATE ratio on slides 3: 0.63 (`tumvi_room.yaml`)
+  and 0.62 (`tumvi_refit.yaml`); mean over 12 sequences 0.94 (0.89–1.00) and 0.89 (0.84–0.93). Corridor 1
+  gets 25 % and 16 % worse, room 1 14 % and 12 %. Math doc §10.4.
+- `tracks.csv` has a new last column, `shift_rejected`.
+
 ## v0.2.0 (2026-12-26)
 
 The estimator is new: a Schmidt-MSCKF replaces the EKF of v0.1.0. The project no longer uses ROS.

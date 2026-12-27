@@ -68,6 +68,10 @@ estimator:
   min_track_length: 3       # observations needed before a feature track is used
   gate_rms_px:      0.8     # reject tracks with a nullspace-residual RMS above this (pixels):
                             # occlusion-edge tracks that pass the chi-square gate
+  shift_gate_min_range: 5.0   # m: reject tracks farther than this whose stereo depth and depth from
+                              # motion disagree, e.g. where a near edge crosses a far one; 0 = off
+  shift_gate_sigmas:    2.0   # ... by more than this many standard deviations
+  shift_gate_noise_px:  0.3   # tracker error per observation in that test (pixels)
   min_update_tracks: 5      # skip an update with fewer accepted tracks and landmarks; 0 = off:
                             # with 1-4, too few others can expose a wrong match
   max_landmarks:    0       # Schmidt landmarks off: their fixed means absorb the same

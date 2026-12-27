@@ -771,6 +771,37 @@ algebraically the same as a SLAM update with the feature followed by marginalisi
   of tracks with a 2 px outlier and 0.05 % of good tracks. On TUM-VI magistrale 2, the gate together
   with the fix to the stereo sub-pixel step, `sigma_pixel` 1.0, ten keyframes and no landmarks took
   the end yaw error from 36.7° to 3.9° (ATE 12.1 m → 3.5 m).
+- **Shift gate** (`estimator.shift_gate_min_range`, 5 m on TUM-VI, off by default): where a near edge
+  crosses a far one, the tracker sees a corner that is no point. From left to right it moves with one
+  edge, over time with the other, so its stereo depth and its depth from motion disagree. The
+  residual can still pass both gates above. The gate tests this one direction. A common shift `b` [px]
+  of all right observations along the baseline adds `b s` to the residual, `s` = 1 on the `u_r` rows;
+  after the projection `c = Q₂ᵀ s`. Without a shift `cᵀ r_o` has zero mean and variance
+  `cᵀ H_o P H_oᵀ c + σ_g² cᵀc`, and the track is rejected if
+
+```
+(cᵀ r_o)² > t² (cᵀ H_o P H_oᵀ c + σ_g² cᵀc),   t = 2,  σ_g = 0.3 px
+```
+
+  (`shift_gate_sigmas`, `shift_gate_noise_px`). In the unit test it rejects 81 % of the tracks with a 4 px
+  shift and 5 % of the good ones, as expected at 2 σ. It applies only beyond 5 m from the body: on nearer
+  points it turned the heading on corridor 2 by 1.0–1.7° and made the ATE 2.4 times worse. The cause
+  of that is not known. ATE ratio to the filter without the gate, 12 TUM-VI sequences, 3 runs each
+  (bootstrap over runs):
+
+| | `tumvi_room.yaml` | `tumvi_refit.yaml` |
+|---|---|---|
+| Slides 3 | 0.63 (2.09 → 1.36 m) | 0.62 (1.86 → 1.16 m) |
+| Slides 1 | 0.81 | 0.24 |
+| Slides 2 | 0.92 | 1.46 (0.99–2.16) |
+| Corridors 1 / 2 / 3 / 4 | 1.25 / 1.02 / 0.88 / 0.93 | 1.16 / 0.94 / 1.21 / 0.88 |
+| Rooms 1 / 2 / 3 / 4 / 5 | 1.14 / 0.92 / 0.97 / 1.02 / 0.99 | 1.12 / 0.96 / 0.98 / 0.92 / 0.97 |
+| Mean of 12 | 0.94 (0.89–1.00) | 0.89 (0.84–0.93) |
+| Without slides 1 and 3 | 1.00 (0.94–1.06) | 1.05 (0.99–1.11) |
+
+  The gain is on slides 1 and 3, which cross a hall where a bridge and stairs stand in front of a glass
+  roof. The 5 m were chosen on slides 2, 3 and corridor 2; other limits, `t` and `σ_g` were not tried
+  with it. EuRoC is not tested, so `config/euroc.yaml` leaves it off.
 - **Minimum support** (`estimator.min_update_tracks` = 5; 0 turns it off): an update with fewer accepted
   residuals (tracks plus landmark observations) than this is skipped. One stereo track of k
   observations gives `4k − 3` rows and is valid information if its matches are right and its point

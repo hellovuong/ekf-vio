@@ -79,6 +79,13 @@ SchmidtMsckf::SchmidtMsckf(StereoRig rig, const Params& params)
   if (!(params_.gate_rms_px >= 0.0)) {
     throw std::invalid_argument("SchmidtMsckf: gate_rms_px must be >= 0");
   }
+  if (!(params_.shift_gate_min_range >= 0.0)) {
+    throw std::invalid_argument("SchmidtMsckf: shift_gate_min_range must be >= 0");
+  }
+  if (!(params_.shift_gate_sigmas > 0.0) || !(params_.shift_gate_noise_px > 0.0)) {
+    throw std::invalid_argument(
+        "SchmidtMsckf: shift_gate_sigmas and shift_gate_noise_px must be > 0");
+  }
   if (params_.min_update_tracks < 0) {
     throw std::invalid_argument("SchmidtMsckf: min_update_tracks must be >= 0, got " +
                                 std::to_string(params_.min_update_tracks));
@@ -745,14 +752,14 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
 
   get_logger()->debug(
       "[MSCKF] clones={} keyframes={} span={:.2f} landmarks={} tracks={} processed={} "
-      "triangulated={} accepted={} rms_rejected={} "
+      "triangulated={} accepted={} rms_rejected={} shift_rejected={} "
       "promoted={} max_gap={:.2e} lm_obs={} lm_acc={} lm_removed={} rows={} nis_sum={:.2f} "
       "nis_dof={}",
       numClones(), numKeyframes(), windowSpan(), numLandmarks(), tracks_.size(),
       stats_.tracks_processed, stats_.tracks_triangulated, stats_.tracks_accepted,
-      stats_.tracks_rms_rejected, stats_.landmarks_promoted, stats_.max_promotion_gap,
-      stats_.landmark_obs, stats_.landmark_obs_accepted, stats_.landmarks_removed, stats_.rows,
-      stats_.nis_sum, stats_.nis_dof);
+      stats_.tracks_rms_rejected, stats_.tracks_shift_rejected, stats_.landmarks_promoted,
+      stats_.max_promotion_gap, stats_.landmark_obs, stats_.landmark_obs_accepted,
+      stats_.landmarks_removed, stats_.rows, stats_.nis_sum, stats_.nis_dof);
 }
 
 // ---------------------------------------------------------------------------
@@ -903,6 +910,32 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
     diag.rms_rejected = true;
     ++stats_.tracks_rms_rejected;
     return false;
+  }
+  // Shift gate: do the stereo depth and the depth from the camera motion of a far point agree?
+  // c = Q₂ᵀ s is what one common shift [px] of all right observations along the baseline adds to
+  // the residual (s = 1 on the u_r rows).  Without a shift cᵀr has variance cᵀ H P Hᵀ c + σ² cᵀc.
+  const double range = (clones_[idx.back()].pose.value.inverse() * p_f).norm();
+  if (params_.shift_gate_min_range > 0.0 && range > params_.shift_gate_min_range) {
+    Eigen::MatrixXd c = Eigen::MatrixXd::Zero(m, 1);
+    Eigen::Index first_row = 0;
+    for (const auto& o : obs) {
+      if (o.stereo) c(first_row + 2, 0) = 1.0;
+      first_row += msckf::observationRows(o.stereo);
+    }
+    Eigen::VectorXd unused = Eigen::VectorXd::Zero(m);
+    msckf::nullspaceProject(c, H_f, unused);
+    const double cc = c.squaredNorm();
+    const Eigen::VectorXd Htc = H_loc.transpose() * c.col(0);
+    const double noise = params_.shift_gate_noise_px;
+    const double variance = Htc.dot(P_loc * Htc) + (noise * noise * cc);
+    const double cr = c.col(0).dot(r);
+    const double t = params_.shift_gate_sigmas;
+    // cc ≈ 0: no right observation, or the shift is no different from another depth
+    if (cc > 1e-6 && cr * cr > t * t * variance) {
+      diag.shift_rejected = true;
+      ++stats_.tracks_shift_rejected;
+      return false;
+    }
   }
   diag.outcome = TrackOutcome::kAccepted;
   stats_.nis_sum += gamma;

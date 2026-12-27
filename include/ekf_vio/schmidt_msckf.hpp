@@ -175,6 +175,14 @@ class SchmidtMsckf {
     // is above this [px]; 0 = off.  The χ² gate uses sigma_pixel, which is several times the
     // tracker error, so it passes tracks that sit on occlusion edges (residual ~1 px).
     double gate_rms_px = 0.0;
+    // A track whose point is farther than shift_gate_min_range [m] is rejected if its stereo depth
+    // and the depth from the camera motion disagree: one common shift of its right observations
+    // along the baseline is estimated and tested against shift_gate_sigmas standard deviations.
+    // shift_gate_noise_px is the tracker error per observation in that test.  0 m = off.
+    // For corners that are no point: a near edge crossing a far one (math doc §10.4).
+    double shift_gate_min_range = 0.0;
+    double shift_gate_sigmas = 2.0;
+    double shift_gate_noise_px = 0.3;
     // Skip an update with fewer accepted residuals (tracks plus landmark observations) than this;
     // 0 = off.  With one or two residuals no other one can expose a wrong match or a moving point.
     // The tracks used up in a skipped update are lost: nothing is applied later.
@@ -187,7 +195,8 @@ class SchmidtMsckf {
   static constexpr int kRecentFrames = 2;
 
   // Throws std::invalid_argument if min_track_length < 2, max_keyframes < 1,
-  // max_landmarks < 0, sigma_pixel <= 0, gate_rms_px < 0, min_update_tracks < 0,
+  // max_landmarks < 0, sigma_pixel <= 0, gate_rms_px < 0, shift_gate_min_range < 0,
+  // shift_gate_sigmas <= 0, shift_gate_noise_px <= 0, min_update_tracks < 0,
   // keyframe_min_overlap outside [0, 1], keyframe_min_parallax <= 0 or keyframe_max_interval <= 0.
   SchmidtMsckf(StereoRig rig, const Params& params);
   // Rectified pinhole pair (see StereoRig::rectified)
@@ -267,11 +276,12 @@ class SchmidtMsckf {
     KeyframeReason keyframe;
     int tracks_processed = 0;  // tracks considered for an update
     int tracks_triangulated = 0;
-    int tracks_accepted = 0;      // passed the χ² gate and the RMS gate
-    int tracks_rms_rejected = 0;  // passed the χ² gate, failed the RMS gate
-    int rows = 0;                 // residual rows before compression
-    double nis_sum = 0.0;         // Σ γ over accepted tracks (normalised innovation²)
-    int nis_dof = 0;              // Σ dof over accepted tracks; nis_sum/nis_dof ≈ 1 if consistent
+    int tracks_accepted = 0;        // passed all gates
+    int tracks_rms_rejected = 0;    // passed the χ² gate, failed the RMS gate
+    int tracks_shift_rejected = 0;  // passed both, stereo and motion depth disagree
+    int rows = 0;                   // residual rows before compression
+    double nis_sum = 0.0;           // Σ γ over accepted tracks (normalised innovation²)
+    int nis_dof = 0;  // Σ dof over accepted tracks; nis_sum/nis_dof ≈ 1 if consistent
     int landmarks_promoted = 0;
     // Largest ‖p_w − p_fej‖ [m] among them: how far the initial estimate is from
     // the point its Jacobians use.  Near 0 when the triangulation has converged.
@@ -292,7 +302,7 @@ class SchmidtMsckf {
     kTooShort,             // fewer than min_track_length observations
     kTriangulationFailed,  // badly conditioned or does not fit one point
     kBehindCamera,         // triangulated point behind an observing camera
-    kGateRejected,         // failed the χ² gate, or the RMS gate (see rms_rejected)
+    kGateRejected,         // failed the χ², RMS or shift gate (see rms_rejected, shift_rejected)
   };
   struct TrackDiagnostic {
     int feature_id = 0;
@@ -300,14 +310,15 @@ class SchmidtMsckf {
     TrackOutcome outcome = TrackOutcome::kTooShort;
     double gamma = 0.0;  // normalised innovation², 0 if the gate was not reached
     int dof = 0;
-    Eigen::Vector2d pixel = Eigen::Vector2d::Zero();           // last observation (left image)
-    Eigen::Vector2d residual = Eigen::Vector2d::Zero();        // its reprojection error, z − h [px]
+    Eigen::Vector2d pixel = Eigen::Vector2d::Zero();     // last observation (left image)
+    Eigen::Vector2d residual = Eigen::Vector2d::Zero();  // its reprojection error, z − h [px]
     Eigen::Vector2d residual_right = Eigen::Vector2d::Zero();  // the same in the right image
     Eigen::Vector3d p_w = Eigen::Vector3d::Zero();             // triangulated point, if any
     double depth = 0.0;         // depth of p_w in the newest observing camera [m], if triangulated
     double rms = 0.0;           // RMS of the nullspace residual [px], 0 if not reached
     bool rms_rejected = false;  // passed the χ² gate, failed the RMS gate
-    bool promoted = false;      // became a Schmidt landmark
+    bool shift_rejected = false;  // passed both, failed the shift gate
+    bool promoted = false;        // became a Schmidt landmark
   };
   // What happened to one landmark observation in the last update()
   enum class LandmarkOutcome : std::uint8_t {
