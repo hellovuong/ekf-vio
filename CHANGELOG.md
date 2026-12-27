@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Reference patches** (`tracker.reference_patches`, on in both TUM-VI configs, fisheye only): each track is
+  matched against its first patch, warped by the predicted motion, with optical flow as fallback.
+  Math doc §21.
+- **Selection by information** (`tracker.grid.by_information`, on in both TUM-VI configs): new corners are
+  the ones that add most to the motion estimate. `tracker.max_features` falls from 300 to 150. Math doc §22.
+- Both together: ATE ratio over nine TUM-VI sequences 0.71 (0.58–0.89), slides 3 0.57, magistrale 5 0.48; magistrale 2
+  gets about 30 % worse.
 - **Shift gate** (`estimator.shift_gate_min_range`, 5 m in both TUM-VI configs; 0 = off, the default):
   reject a track beyond this range if its stereo depth and its depth from the camera motion disagree.
   Such tracks sit where a near edge crosses a far one. ATE ratio on slides 3: 0.63 (`tumvi_room.yaml`)

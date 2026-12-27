@@ -183,10 +183,12 @@ where the two optional blocks are present only if something in them is not `fixe
 and RK4 integrates the state, the transition matrix Φ and the process noise Q_d together, so that
 `P ← Φ P Φᵀ + Q_d`. The rotation is integrated on SO(3).
 
-**Track** (§15, 17–19). The filter predicts the camera motion to the next frame, and Lucas-Kanade flow starts
+**Track** (§15, 17–22). The filter predicts the camera motion to the next frame, and Lucas-Kanade flow starts
 at the predicted pixels. New FAST corners fill the empty cells of a grid. Left-right matching searches the row
 of a rectified pair or the epipolar curve of a fisheye pair. Outliers are rejected by RANSAC (EuRoC) or by the
-angle to the epipolar arc of the predicted motion (TUM-VI).
+angle to the epipolar arc of the predicted motion (TUM-VI). On fisheye images (§21–22) a track is matched
+against its first patch, warped by the predicted motion, with the flow as fallback, and new corners are the
+ones that add most to the motion estimate.
 
 **Update** (§9–10). Every frame clones the current pose. The window keeps the 2 newest frames and up to
 `max_keyframes` keyframes, chosen by overlap, parallax and age. When a track ends or a keyframe that saw it
@@ -224,7 +226,9 @@ The parameters that matter most:
 | `estimator.gate_rms_px` | Reject tracks with a larger residual RMS [px]; 0 = off | 0 | 0.8 |
 | `estimator.shift_gate_min_range` | Beyond this range [m], reject tracks whose stereo and motion depth disagree; 0 = off | 0 | 5 |
 | `estimator.min_update_tracks` | Skip an update with fewer accepted residuals; 0 = off | 5 | 5 |
-| `tracker.max_features` | More is more robust and slower | 300 | 300 |
+| `tracker.max_features` | More is slower; TUM-VI needs fewer because it picks them by information | 300 | 150 |
+| `tracker.reference_patches.enabled` | Match against the first patch of a track, not the previous frame; fisheye only (§21) | off | true |
+| `tracker.grid.by_information` | Pick new corners by what they add to the motion estimate (§22) | off | true |
 | `tracker.motion_prior.gate` | Epipolar-arc gate instead of RANSAC | false | true |
 | `initial_covariance` | Must match the accuracy of a ground-truth start | tight | tight pose, loose biases |
 

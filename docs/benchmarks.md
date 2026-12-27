@@ -6,6 +6,7 @@ single design choices are in the [Mathematical Reference](ekf_vio_math.md).
 
 - [TUM-VI: comparison with published filter-based VIO](#tum-vi-comparison-with-published-filter-based-vio)
 - [TUM-VI: refitted right camera](#tum-vi-refitted-right-camera)
+- [TUM-VI: reference patches and selection by information](#tum-vi-reference-patches-and-selection-by-information)
 - [TUM-VI: sensor model](#tum-vi-sensor-model)
 - [EuRoC: Schmidt-MSCKF against the former EKF](#euroc-schmidt-msckf-against-the-former-ekf)
 - [Runtime per stage](#runtime-per-stage)
@@ -95,6 +96,35 @@ accelerometer temperature term on in both:
   are not confirmed independently.
 - The fit uses TUM-VI's own images and ground truth. The comparison with published systems above therefore keeps
   the dataset's calibration.
+
+## TUM-VI: reference patches and selection by information
+
+The front end of sections 21 and 22 of the [Mathematical Reference](ekf_vio_math.md) with 150 features, against
+`main` at `f69ad45` with 300. `config/tumvi_room.yaml`, `initialization.mode: auto`, dataset calibration. ATE RMSE
+in metres, SE(3), mean ± standard deviation over runs. Run 0 is the plain run; each other run drops a random 5 %
+of the new corners, to show the run-to-run spread.
+
+| Sequence | Before | After | Ratio | Runs |
+|---|---|---|---|---|
+| room1 | 0.045 ± 0.001 | 0.040 ± 0.005 | 0.88 | 4 / 3 |
+| room2 | 0.039 ± 0.002 | 0.036 ± 0.001 | 0.92 | 3 / 3 |
+| room3 | 0.061 ± 0.002 | 0.041 ± 0.001 | 0.68 | 3 / 3 |
+| corridor1 | 0.386 ± 0.047 | 0.180 ± 0.071 | 0.47 | 3 / 3 |
+| slides1 | 0.314 ± 0.032 | 0.278 ± 0.051 | 0.88 | 3 / 3 |
+| slides3 | 1.297 ± 0.187 | 0.734 ± 0.059 | 0.57 | 3 / 3 |
+| magistrale2 | 0.599 ± 0.112 | 0.776 ± 0.183 | 1.30 | 4 / 4 |
+| magistrale5 | 1.061 ± 0.015 | 0.506 ± 0.167 | 0.48 | 3 / 3 |
+| outdoors5 (1.2 km) | 8.97 ± 0.55 | 5.34 ± 1.05 | 0.59 | 3 / 3 |
+| Geometric mean | | | 0.71 (95 % interval 0.58–0.89) | |
+
+- Outside the rooms the ground truth covers only the start and the end, so the ATE there is mostly end drift.
+- **Magistrale 2 gets worse.** Parts of its big hall come out 2 to 5 % longer than before. There is no ground
+  truth in the hall, so which length is right is not known. The refitted right camera does not remove the
+  difference.
+- The feature count was chosen on these sequences, so none of them is a held-out test. The thresholds are first
+  choices and were not tuned.
+- Time per frame on room 1, single thread, cloud VM (x86) with one other job running, two runs each: tracking 10.5 to
+  5.1 ms, tracking and update 18.0 to 10.5 ms. It has not been timed on ARM.
 
 ## TUM-VI: sensor model
 
