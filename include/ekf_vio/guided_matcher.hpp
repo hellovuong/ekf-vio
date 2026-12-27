@@ -27,7 +27,9 @@ namespace ekf_vio {
 //  1. Seed: λ from the feature's range in the previous frame if it has one,
 //     otherwise the best ZNCC along c, sampled at most 1 px apart.
 //  2. Refine in two dimensions with Lucas-Kanade from the seed: a full right
-//     pixel (u_r, v_r), not constrained to the curve.
+//     pixel (u_r, v_r), not constrained to the curve.  With align_patches a
+//     seeded feature first tries the warped patch (patch_aligner.hpp), and
+//     Lucas-Kanade only gets those that fail.
 //  3. Accept if the ZNCC at the refined pixel is at least min_zncc, the
 //     nearest curve point has λ in range, and the distance e of the pixel from
 //     the curve passes the gate
@@ -45,6 +47,7 @@ struct GuidedMatchParams {
   int lk_levels = 1;  // pyramid levels above the base for the refinement
   double min_gate_px = 1.0;
   double gate_sigmas = 3.0;
+  bool align_patches = false;
   double seed_window = 0.3;  // with a seed: search λ within ±30 % of it (and at least ±2 px)
 };
 

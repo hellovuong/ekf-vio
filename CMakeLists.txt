@@ -80,9 +80,11 @@ find_package(yaml-cpp REQUIRED)
 add_library(ekf_vio_core
     src/camera_model.cpp
     src/config.cpp
+    src/feature_selector.cpp
     src/guided_matcher.cpp
     src/imu_propagator.cpp
     src/motion_prior.cpp
+    src/patch_aligner.cpp
     src/static_initializer.cpp
     src/imu_preintegration.cpp
     src/dynamic_initializer.cpp
@@ -109,6 +111,8 @@ target_link_libraries(ekf_vio_core PUBLIC
     yaml-cpp::yaml-cpp
 )
 ekf_vio_target_defaults(ekf_vio_core)
+# Vectorises the `omp simd` loops of the patch aligner; no OpenMP runtime
+set_source_files_properties(src/patch_aligner.cpp PROPERTIES COMPILE_OPTIONS -fopenmp-simd)
 
 # Profiling blocks (include/ekf_vio/profiler.hpp).  Compiled in, a block costs one flag test until
 # a capture is started; OFF removes them and the dependency.
@@ -198,6 +202,8 @@ if(BUILD_TESTING)
   ekf_vio_add_gtest(camera_model_test)
   ekf_vio_add_gtest(guided_matcher_test)
   ekf_vio_add_gtest(motion_prior_test)
+  ekf_vio_add_gtest(patch_aligner_test)
+  ekf_vio_add_gtest(feature_selector_test)
   ekf_vio_add_gtest(euroc_reader_test)
   ekf_vio_add_gtest(config_test)
   target_compile_definitions(config_test PRIVATE

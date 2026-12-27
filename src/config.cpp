@@ -198,6 +198,13 @@ StereoTracker::Params loadTracker(const YAML::Node& n) {
   read(grid, "fast_threshold", p.grid.fast_threshold);
   read(grid, "max_per_cell", p.grid.max_per_cell);
   read(grid, "min_distance", p.grid.min_distance);
+  read(grid, "by_information", p.grid.by_information);
+
+  const YAML::Node patches = n["reference_patches"];
+  read(patches, "enabled", p.reference.enabled);
+  read(patches, "min_zncc", p.reference.min_zncc);
+  read(patches, "max_shift", p.reference.max_shift);
+  p.guided.align_patches = p.reference.enabled;
 
   const YAML::Node prior = n["motion_prior"];
   read(prior, "lk_win_size", p.prior.lk_win_size);

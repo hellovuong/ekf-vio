@@ -3,6 +3,7 @@
 
 #include "ekf_vio/guided_matcher.hpp"
 
+#include "ekf_vio/patch_aligner.hpp"
 #include "ekf_vio/profiler.hpp"
 
 #include <opencv2/imgproc.hpp>
@@ -30,8 +31,7 @@ void patchAt(const cv::Mat& img, const Eigen::Vector2d& uv, int size, cv::Mat& o
                     CV_32F);
 }
 
-// A left patch normalised once: (a − mean) / (std · n), so that the ZNCC with a patch b is
-// Σ â·b / std(b) (the mean of b drops out because Σ â = 0).  Empty if the patch is flat.
+// A left patch with zero mean and unit norm, as znccAt takes it.  Empty if the patch is flat.
 cv::Mat normalisedPatch(const cv::Mat& img, const Eigen::Vector2d& uv, int size) {
   cv::Mat a;
   patchAt(img, uv, size, a);
@@ -39,19 +39,7 @@ cv::Mat normalisedPatch(const cv::Mat& img, const Eigen::Vector2d& uv, int size)
   cv::Scalar sd;
   cv::meanStdDev(a, m, sd);
   if (sd[0] < 1e-6) return {};
-  return (a - m[0]) / (sd[0] * static_cast<double>(a.total()));
-}
-
-// ZNCC of a normalised left patch with the right patch at uv; `buf` is reused between calls
-double zncc(const cv::Mat& a_hat, const cv::Mat& img, const Eigen::Vector2d& uv, int size,
-            cv::Mat& buf) {
-  if (a_hat.empty()) return -1.0;
-  patchAt(img, uv, size, buf);
-  cv::Scalar m;
-  cv::Scalar sd;
-  cv::meanStdDev(buf, m, sd);
-  if (sd[0] < 1e-6) return -1.0;
-  return a_hat.dot(buf) / sd[0];
+  return (a - m[0]) / (sd[0] * std::sqrt(static_cast<double>(a.total())));
 }
 
 struct NearestPoint {
@@ -131,6 +119,25 @@ std::vector<std::pair<double, Eigen::Vector2d>> sampleEpipolarCurve(const Stereo
 
 namespace {
 
+// Align the left patch, warped into the right image for its inverse range, from the predicted right
+// pixel uv.  On success uv is the match.
+bool alignRight(const cv::Mat& left, const cv::Mat& right, const StereoRig& rig,
+                const Eigen::Vector2d& left_px, double inv_range, const GuidedMatchParams& params,
+                Eigen::Vector2d& uv) {
+  constexpr double kMaxShift = 3.0;  // px from the prediction
+  Eigen::Matrix2d warp;
+  PatchTemplate patch;
+  if (!patchWarp(rig.cam0, rig.cam1, rig.T_c1_c0, left_px, inv_range, warp) ||
+      !makeTemplate(left, left_px, warp.inverse(), patch)) {
+    return false;
+  }
+  Eigen::Vector2d px = uv;
+  const PatchAlignment fit = alignPatch(patch, right, px);
+  if (!fit.converged || fit.zncc <= params.min_zncc || (px - uv).norm() >= kMaxShift) return false;
+  uv = px;
+  return true;
+}
+
 // Steps 1 to 3 of matchLeftToRight: seed, refine, check.  With `direct` the refinement of a
 // seeded point starts at c(seed), without the ZNCC search.
 std::vector<GuidedMatch> matchOnce(const cv::Mat& left, const cv::Mat& right, const StereoRig& rig,
@@ -150,7 +157,7 @@ std::vector<GuidedMatch> matchOnce(const cv::Mat& left, const cv::Mat& right, co
   std::vector<cv::Point2f> lk_left;
   std::vector<cv::Point2f> lk_right;
   std::vector<std::size_t> lk_index;
-  cv::Mat rbuf;  // right patch, reused
+  std::vector<std::pair<std::size_t, cv::Point2f>> aligned;  // right pixels found without LK
 
   // 1. Seed along the curve
   for (std::size_t i = 0; i < n; ++i) {
@@ -164,11 +171,16 @@ std::vector<GuidedMatch> matchOnce(const cv::Mat& left, const cv::Mat& right, co
       Eigen::Vector2d uv;
       if (curvePoint(rig, rays[i], std::min(seeds[i], lambda_max), uv) &&
           rig.cam1.inImage(uv, margin)) {
+        out[i].direct = true;
+        if (params.align_patches && alignRight(left, right, rig, left_px[i], seeds[i], params, uv)) {
+          aligned.emplace_back(
+              i, cv::Point2f(static_cast<float>(uv.x()), static_cast<float>(uv.y())));
+          continue;
+        }
         lk_left.emplace_back(static_cast<float>(left_px[i].x()),
                              static_cast<float>(left_px[i].y()));
         lk_right.emplace_back(static_cast<float>(uv.x()), static_cast<float>(uv.y()));
         lk_index.push_back(i);
-        out[i].direct = true;
         continue;
       }
     }
@@ -181,7 +193,7 @@ std::vector<GuidedMatch> matchOnce(const cv::Mat& left, const cv::Mat& right, co
     Eigen::Vector2d best_uv;
     for (const auto& [lambda, uv] : curve) {
       if (!rig.cam1.inImage(uv, margin)) continue;
-      const double s = zncc(lpatch[i], right, uv, params.patch, rbuf);
+      const double s = znccAt(lpatch[i].ptr<float>(), params.patch, right, uv);
       if (s > best) {
         best = s;
         best_uv = uv;
@@ -192,13 +204,15 @@ std::vector<GuidedMatch> matchOnce(const cv::Mat& left, const cv::Mat& right, co
     lk_right.emplace_back(static_cast<float>(best_uv.x()), static_cast<float>(best_uv.y()));
     lk_index.push_back(i);
   }
-  if (lk_index.empty()) return out;
+  if (lk_index.empty() && aligned.empty()) return out;
 
   // 2. Two-dimensional refinement
   std::vector<uchar> status;
   std::vector<float> err;
   const cv::TermCriteria crit(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 30, 0.01);
-  if (left_pyr != nullptr && right_pyr != nullptr) {
+  if (lk_index.empty()) {
+    // every match came from the aligner
+  } else if (left_pyr != nullptr && right_pyr != nullptr) {
     cv::calcOpticalFlowPyrLK(*left_pyr, *right_pyr, lk_left, lk_right, status, err,
                              cv::Size(params.lk_win, params.lk_win), params.lk_levels, crit,
                              cv::OPTFLOW_USE_INITIAL_FLOW);
@@ -208,6 +222,12 @@ std::vector<GuidedMatch> matchOnce(const cv::Mat& left, const cv::Mat& right, co
                              cv::OPTFLOW_USE_INITIAL_FLOW);
   }
 
+  for (const auto& [i, px] : aligned) {
+    lk_index.push_back(i);
+    lk_right.push_back(px);
+    status.push_back(1);
+  }
+
   // 3. Checks and gate
   for (std::size_t k = 0; k < lk_index.size(); ++k) {
     if (!status[k]) continue;
@@ -215,7 +235,7 @@ std::vector<GuidedMatch> matchOnce(const cv::Mat& left, const cv::Mat& right, co
     GuidedMatch& m = out[i];
     m.uv_r = Eigen::Vector2d(lk_right[k].x, lk_right[k].y);
     if (!rig.cam1.inImage(m.uv_r, margin)) continue;
-    m.zncc = zncc(lpatch[i], right, m.uv_r, params.patch, rbuf);
+    m.zncc = znccAt(lpatch[i].ptr<float>(), params.patch, right, m.uv_r);
     // Nearest point of the curve: a coarse sampling of the full range finds the segment, a
     // 0.5 px sampling of it and its neighbours gives the point.  A coarse segment is within its
     // sagitta (well under a pixel at 4 px steps) of the curve, so the nearest point lies in it
