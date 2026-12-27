@@ -12,14 +12,19 @@ namespace {
 constexpr int kSize = PatchTemplate::kSize;
 constexpr int kHalf = kSize / 2;
 
-// Bilinear weights of a shift by the fractional parts (fx, fy)
-struct Weights {
+// Bilinear interpolation at a shift by the fractional parts (fx, fy)
+struct Bilinear {
   float w00, w01, w10, w11;
-  Weights(float fx, float fy)
+  Bilinear(float fx, float fy)
       : w00((1.0f - fx) * (1.0f - fy)),
         w01(fx * (1.0f - fy)),
         w10((1.0f - fx) * fy),
         w11(fx * fy) {}
+  // Column x of the two rows
+  [[nodiscard]] float at(const uchar* r0, const uchar* r1, int x) const {
+    return (w00 * static_cast<float>(r0[x])) + (w01 * static_cast<float>(r0[x + 1])) +
+           (w10 * static_cast<float>(r1[x])) + (w11 * static_cast<float>(r1[x + 1]));
+  }
 };
 
 struct Sums {
@@ -35,21 +40,21 @@ bool patchSums(const PatchTemplate& t, const cv::Mat& image, const Eigen::Vector
   const int iy = static_cast<int>(std::floor(px.y()));
   if (ix < kHalf || iy < kHalf || ix + kHalf >= image.cols || iy + kHalf >= image.rows)
     return false;
-  const Weights w(static_cast<float>(px.x() - ix), static_cast<float>(px.y() - iy));
+  const Bilinear w(static_cast<float>(px.x() - ix), static_cast<float>(px.y() - iy));
   float v = 0.0f;
   float vv = 0.0f;
   float tv = 0.0f;
   float xv = 0.0f;
   float yv = 0.0f;
-  for (int y = 0; y < kSize; ++y) {
+  const float* value = t.value.data();
+  const float* gx = t.gx.data();
+  const float* gy = t.gy.data();
+  for (int y = 0; y < kSize; ++y, value += kSize, gx += kSize, gy += kSize) {
     const uchar* r0 = image.ptr<uchar>(iy - kHalf + y) + (ix - kHalf);
     const uchar* r1 = image.ptr<uchar>(iy - kHalf + y + 1) + (ix - kHalf);
-    const float* value = t.value.data() + (y * kSize);
-    const float* gx = t.gx.data() + (y * kSize);
-    const float* gy = t.gy.data() + (y * kSize);
 #pragma omp simd reduction(+ : v, vv, tv, xv, yv)
     for (int x = 0; x < kSize; ++x) {
-      const float i = (w.w00 * r0[x]) + (w.w01 * r0[x + 1]) + (w.w10 * r1[x]) + (w.w11 * r1[x + 1]);
+      const float i = w.at(r0, r1, x);
       v += i;
       vv += i * i;
       tv += value[x] * i;
@@ -174,7 +179,7 @@ double znccAt(const float* unit, int size, const cv::Mat& image, const Eigen::Ve
   const int iy = static_cast<int>(std::floor(px.y()));
   if (ix < half || iy < half || ix + half + 1 >= image.cols || iy + half + 1 >= image.rows)
     return -1.0;
-  const Weights w(static_cast<float>(px.x() - ix), static_cast<float>(px.y() - iy));
+  const Bilinear w(static_cast<float>(px.x() - ix), static_cast<float>(px.y() - iy));
   float v = 0.0f;
   float vv = 0.0f;
   float tv = 0.0f;
@@ -183,7 +188,7 @@ double znccAt(const float* unit, int size, const cv::Mat& image, const Eigen::Ve
     const uchar* r1 = image.ptr<uchar>(iy - half + y + 1) + (ix - half);
 #pragma omp simd reduction(+ : v, vv, tv)
     for (int x = 0; x < size; ++x) {
-      const float i = (w.w00 * r0[x]) + (w.w01 * r0[x + 1]) + (w.w10 * r1[x]) + (w.w11 * r1[x + 1]);
+      const float i = w.at(r0, r1, x);
       v += i;
       vv += i * i;
       tv += unit[x] * i;

@@ -74,7 +74,7 @@ TEST(PatchAlignerTest, RefusesFlatPatchesEdgesAndTheImageBorder) {
   const Eigen::Matrix2d I = Eigen::Matrix2d::Identity();
   EXPECT_FALSE(
       ekf_vio::makeTemplate(cv::Mat(64, 64, CV_8U, cv::Scalar(90)), {32.0, 32.0}, I, patch));
-  cv::Mat edge(64, 64, CV_8U, cv::Scalar(40));
+  const cv::Mat edge(64, 64, CV_8U, cv::Scalar(40));
   edge.colRange(32, 64).setTo(200);
   EXPECT_FALSE(ekf_vio::makeTemplate(edge, {32.0, 32.0}, I, patch));  // free to slide along it
   cv::Mat tex;

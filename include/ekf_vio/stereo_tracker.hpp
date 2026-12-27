@@ -212,7 +212,7 @@ class StereoTracker {
   std::vector<uchar> matchReferences(const CameraModel& cam, const Sophus::SE3d& prior,
                                      std::vector<cv::Point2f>& px);
   // Move the points that optical flow tracked onto their reference patches; forget lost patches
-  void refineOnReferences(const cv::Mat& img, const std::optional<Sophus::SE3d>& prior,
+  void refineOnReferences(const CameraModel& cam, const cv::Mat& img, const Sophus::SE3d& prior,
                           LeftPoints& points);
   void addReferences(const cv::Mat& img, const std::vector<Feature>& features);
   TemporalTracks trackTemporal(const cv::Size& size, const std::optional<Sophus::SE3d>& prior);

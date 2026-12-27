@@ -29,9 +29,11 @@ bool acceptAll(const cv::Point2f& /*px*/) {
 TEST(FeatureSelectorTest, PrefersTheSideWithoutFeatures) {
   const CameraModel cam = fisheye();
   std::vector<FeatureSelector::Known> tracked;
-  for (int i = 0; i < 20; ++i)
+  tracked.reserve(20);
+  for (int i = 0; i < 20; ++i) {
     tracked.push_back(
         {.px = cv::Point2f(100.0F + static_cast<float>(i), 256.0F), .inv_range = 0.5});
+  }
   FeatureSelector selector(cam, tracked);
   std::vector<int> occupied(2, 0);
   const std::vector<FeatureSelector::Corner> corners{
@@ -62,6 +64,7 @@ TEST(FeatureSelectorTest, PrefersNearPointsWhenTheTranslationIsWeak) {
 TEST(FeatureSelectorTest, KeepsTheCountAndAsksBeforeEachChoice) {
   const CameraModel cam = fisheye();
   std::vector<FeatureSelector::Corner> corners;
+  corners.reserve(13);
   for (int i = 0; i < 12; ++i) {
     corners.push_back({.px = cv::Point2f(80.0F + static_cast<float>(30 * i), 200.0F),
                        .score = 800.0F,

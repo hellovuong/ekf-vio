@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace ekf_vio {
 
@@ -91,8 +92,7 @@ std::vector<std::size_t> FeatureSelector::select(
       return S.determinant() / (1.0 + occupied[corners[c.index].cell]);
     };
     const auto best = std::ranges::max_element(candidates, {}, gain);
-    const Candidate c = *best;
-    *best = candidates.back();
+    const Candidate c = std::exchange(*best, candidates.back());
     candidates.pop_back();
     if (!accept(corners[c.index].px)) continue;
     ++occupied[corners[c.index].cell];

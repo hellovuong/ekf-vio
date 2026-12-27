@@ -72,7 +72,9 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
   TemporalTracks tracks;
   if (!prev_pyramid_.empty() && !prev_pts_.empty()) tracks = trackTemporal(img_left.size(), prior);
   LeftPoints points = keepTracked(tracks);
-  if (rig_ && params_.reference.enabled) refineOnReferences(img_left, prior, points);
+  if (!prior) references_.clear();  // the motion since those frames is unknown
+  if (rig_ && prior && params_.reference.enabled)
+    refineOnReferences(rig_->cam0, img_left, *prior, points);
   const std::vector<cv::Point2f> corners = detectGrid(img_left, points);
   stats_.detected = static_cast<int>(corners.size());
   get_logger()->debug("[Tracker] grid detect: {} new features (tracked={})", corners.size(),
@@ -292,21 +294,21 @@ std::vector<uchar> StereoTracker::matchReferences(const CameraModel& cam, const 
 
 // Optical flow leaves a point where the patch of the previous frame went, with that frame's error.
 // A point that does not come back to its reference patch keeps the flow's pixel and gets a new
-// reference in this frame.  Without a prior the motion since the reference is unknown.
-void StereoTracker::refineOnReferences(const cv::Mat& img, const std::optional<Sophus::SE3d>& prior,
-                                       LeftPoints& points) {
+// reference in this frame.
+void StereoTracker::refineOnReferences(const CameraModel& cam, const cv::Mat& img,
+                                       const Sophus::SE3d& prior, LeftPoints& points) {
   EASY_FUNCTION(profiler::colors::Blue);
   constexpr double kMinZncc = 0.8;   // a little looser: the optical flow agrees on the place
   constexpr double kMaxShift = 2.0;  // px
   std::unordered_map<int, ReferencePatch> kept;
-  for (std::size_t i = 0; prior && i < points.px.size(); ++i) {
+  for (std::size_t i = 0; i < points.px.size(); ++i) {
     const auto it = references_.find(points.ids[i]);
     if (it == references_.end()) continue;
     ReferencePatch& ref = it->second;
-    ref.T_cur_ref = *prior * ref.T_cur_ref;
+    ref.T_cur_ref = prior * ref.T_cur_ref;
     if (!on_reference_.contains(points.ids[i])) {
       Eigen::Vector2d q(points.px[i].x, points.px[i].y);
-      if (!matchReference(rig_->cam0, ref, img, kMinZncc, kMaxShift, q)) continue;
+      if (!matchReference(cam, ref, img, kMinZncc, kMaxShift, q)) continue;
       points.px[i] = cv::Point2f(static_cast<float>(q.x()), static_cast<float>(q.y()));
     }
     kept.emplace(points.ids[i], std::move(ref));
