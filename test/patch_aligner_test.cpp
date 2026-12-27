@@ -191,7 +191,8 @@ TEST(StereoTrackerReference, TracksDoNotDriftOverAMovingSequence) {
         if (k == 0 && wallPoint(0, {f.u_l, f.v_l}, P)) start[f.id] = P;
         const auto it = start.find(f.id);
         Eigen::Vector2d uv;
-        if (k == kFrames - 1 && it != start.end() && cam.project(pose(k).inverse() * it->second, uv))
+        if (k == kFrames - 1 && it != start.end() &&
+            cam.project(pose(k).inverse() * it->second, uv))
           errors.push_back((uv - Eigen::Vector2d(f.u_l, f.v_l)).norm());
       }
     }

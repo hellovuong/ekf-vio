@@ -19,7 +19,9 @@ CameraModel fisheye() {
   return {CameraModel::Type::kEquidistant, xi, 512, 512};
 }
 
-bool acceptAll(const cv::Point2f& /*px*/) { return true; }
+bool acceptAll(const cv::Point2f& /*px*/) {
+  return true;
+}
 
 }  // namespace
 
@@ -28,7 +30,8 @@ TEST(FeatureSelectorTest, PrefersTheSideWithoutFeatures) {
   const CameraModel cam = fisheye();
   std::vector<FeatureSelector::Known> tracked;
   for (int i = 0; i < 20; ++i)
-    tracked.push_back({.px = cv::Point2f(100.0F + static_cast<float>(i), 256.0F), .inv_range = 0.5});
+    tracked.push_back(
+        {.px = cv::Point2f(100.0F + static_cast<float>(i), 256.0F), .inv_range = 0.5});
   FeatureSelector selector(cam, tracked);
   std::vector<int> occupied(2, 0);
   const std::vector<FeatureSelector::Corner> corners{

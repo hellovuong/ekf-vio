@@ -86,9 +86,10 @@ class StereoTracker {
       bool by_information = false;
     } grid;
 
-    // Fisheye mode, with a motion prior: match a feature against the patch of the frame where it was
-    // detected, warped for the predicted motion, instead of the previous frame's.  The error of a
-    // track then does not add up from frame to frame.  Optical flow gets what fails (math doc §21).
+    // Fisheye mode, with a motion prior: match a feature against the patch of the frame where it
+    // was detected, warped for the predicted motion, instead of the previous frame's.  The error of
+    // a track then does not add up from frame to frame.  Optical flow gets what fails (math doc
+    // §21).
     struct Reference {
       bool enabled = false;
       double min_zncc = 0.85;  // lowest ZNCC of a match
@@ -193,11 +194,11 @@ class StereoTracker {
 
   // The patch around a feature in the frame where it was first seen
   struct ReferencePatch {
-    cv::Mat image;             // cut out of that frame
-    Eigen::Vector2d center;    // of the feature, in `image`
-    Eigen::Vector2d px;        // and in the frame
-    double inv_range = 0.0;    // 1/m along its ray there, 0: unknown
-    Sophus::SE3d T_cur_ref;    // left camera, newest frame ← that frame
+    cv::Mat image;           // cut out of that frame
+    Eigen::Vector2d center;  // of the feature, in `image`
+    Eigen::Vector2d px;      // and in the frame
+    double inv_range = 0.0;  // 1/m along its ray there, 0: unknown
+    Sophus::SE3d T_cur_ref;  // left camera, newest frame ← that frame
   };
 
   // The steps of track()

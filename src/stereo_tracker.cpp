@@ -184,9 +184,8 @@ StereoTracker::TemporalTracks StereoTracker::trackTemporal(
   std::vector<cv::Point2f> start = predicted.px;
   std::vector<uchar> found;
   if (rig_ && params_.reference.enabled) found = matchReferences(cam, *prior, start);
-  auto [px, ok] =
-      opticalFlow(cam, std::move(start), params_.prior.lk_win_size,
-                  std::min(params_.prior.lk_max_level, params_.lk_max_level), found);
+  auto [px, ok] = opticalFlow(cam, std::move(start), params_.prior.lk_win_size,
+                              std::min(params_.prior.lk_max_level, params_.lk_max_level), found);
   TemporalTracks out{.px = std::move(px), .flow_ok = ok, .inlier = std::move(ok)};
   const int n_flow = countOk(out.flow_ok);
 
@@ -324,12 +323,12 @@ void StereoTracker::addReferences(const cv::Mat& img, const std::vector<Feature>
         cv::Rect(0, 0, img.cols, img.rows);
     const auto range = inv_range_.find(f.id);
     references_.emplace(
-        f.id, ReferencePatch{
-                  .image = img(box).clone(),
-                  .center = Eigen::Vector2d(f.u_l - box.x, f.v_l - box.y),
-                  .px = Eigen::Vector2d(f.u_l, f.v_l),
-                  .inv_range = range != inv_range_.end() ? std::max(range->second, 0.0) : 0.0,
-                  .T_cur_ref = Sophus::SE3d()});
+        f.id,
+        ReferencePatch{.image = img(box).clone(),
+                       .center = Eigen::Vector2d(f.u_l - box.x, f.v_l - box.y),
+                       .px = Eigen::Vector2d(f.u_l, f.v_l),
+                       .inv_range = range != inv_range_.end() ? std::max(range->second, 0.0) : 0.0,
+                       .T_cur_ref = Sophus::SE3d()});
   }
 }
 

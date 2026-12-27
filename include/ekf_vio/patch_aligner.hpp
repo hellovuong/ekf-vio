@@ -5,9 +5,8 @@
 
 #include "ekf_vio/camera_model.hpp"
 
-#include <sophus/se3.hpp>
-
 #include <Eigen/Dense>
+#include <sophus/se3.hpp>
 
 #include <opencv2/core.hpp>
 
@@ -56,8 +55,8 @@ struct PatchAlignment {
 PatchAlignment alignPatch(const PatchTemplate& tmpl, const cv::Mat& image, Eigen::Vector2d& px);
 
 // Affine map of pixel offsets from camera `from` to camera `to` (T = to ← from) around `px`, for a
-// surface of constant inverse range.  False if a point does not project, or if the patch changes its
-// area by more than 2.5 times.
+// surface of constant inverse range.  False if a point does not project, or if the patch changes
+// its area by more than 2.5 times.
 bool patchWarp(const CameraModel& from, const CameraModel& to, const Sophus::SE3d& T,
                const Eigen::Vector2d& px, double inv_range, Eigen::Matrix2d& to_from);
 

@@ -25,6 +25,8 @@ the current accuracy is in [benchmarks.md](benchmarks.md).
 - [18. Keypoint Distribution](#18-keypoint-distribution)
 - [19. Predicted Stereo Matches and an Edge-weighted Gate](#19-predicted-stereo-matches-and-an-edge-weighted-gate)
 - [20. ECC Patch Alignment](#20-ecc-patch-alignment)
+- [21. Reference Patches](#21-reference-patches)
+- [22. Selection by Information](#22-selection-by-information)
 
 ---
 
@@ -2292,9 +2294,107 @@ over the whole run, not a scale error), on corridor 1 (0.27 against 0.18 m) and 
 right-match share is higher (92 % against 84 %). With only rooms 1 and 3 clearly better and room 2,
 corridor 1 and EuRoC worse, it stayed opt-in (the study's prototype showed the same room 2 loss).
 
+## 21. Reference Patches
+
+**Problem.** Matching a feature against its patch in the previous frame measures the step
+`d_k = u_k − u_{k−1} + e_k`. The pixel after `n` steps carries the sum of the errors,
+
+```
+δu_n = Σ e_k,    σ(δu_n) = σ_e √n  (independent errors),    |δu_n| = n |μ|  (a common bias μ)
+```
+
+and the filter, which models every observation with an independent error, sees a slow motion of the
+point. Part of `e_k` is systematic: a translation-only match ignores that the patch also turns,
+scales and, on the fisheye, distorts between the two frames.
+
+**Reference patch** (`tracker.reference_patches`). Each feature keeps a 41 px cut-out of the frame
+where it was detected, its pixel `u₀`, its inverse range `λ` there, and the camera motion since,
+`T = (R, t)`, chained from the motion priors (section 17). In every frame the patch is resampled for
+that motion. For a surface of constant range around the point
+
+```
+w(u) = π(R π⁻¹(u) + λ t),    A = ∂w/∂u at u₀   (central differences, ±2 px)
+```
+
+and `T(x) = I₀(u₀ + A⁻¹ x)` is what the feature should look like now (`patchWarp`,
+`makeTemplate`). An error of the chained motion only bends the template, to second order in the
+patch size; it does not enter the measured position. The match then has the error of one
+alignment, whatever the age of the track.
+
+**Alignment.** What is left is a shift, found together with a gain `a` and an offset `b`:
+
+```
+min over d, a, b of  Σ (I(p + x + d) − a T(x) − b)²
+```
+
+With `T` zero-mean, let `g` be its gradient with the parts along `T` and along the constant
+removed. For small `d`, `I(p + x) ≈ a (T(x) − ∇Tᵀ d) + b`, and since `Σ g T = Σ g = 0`
+
+```
+Σ g I = −a (Σ g gᵀ) d     ⇒     d = −(Σ g gᵀ)⁻¹ (Σ g I) / a,     a = Σ T I / Σ T²
+```
+
+The matrix belongs to the template and is inverted once; an iteration needs the five sums
+`Σ I, Σ I², Σ T I, Σ g I` over 16×16 pixels. The search is at full resolution, from the predicted
+pixel. A shift has the same bilinear weights at every pixel, so the sums vectorise.
+
+**Fallback.** A match counts if it converges, its ZNCC is at least 0.85 and it lies within 3 px of the
+prediction. All other features go through the optical flow of section 17, and the flow's pixel is
+then refined on the reference patch (ZNCC ≥ 0.8, within 2 px). If that fails too, the feature keeps
+the flow's pixel and gets a new reference in this frame. So a strict ZNCC does not drop faint, distant
+points, which was the flaw of the ECC experiment (section 20). The gates of sections 17 to 19 run on
+all of them. The left-right match of a feature with a range uses the same aligner with
+`T = T_c1_c0` and the current left patch, before the Lucas-Kanade refinement.
+
+**Track error.** TUM-VI room 1, distance of the new ray from the epipolar plane of the first
+observation under ground-truth poses, in pixels at the image centre (median; share above 2 px):
+
+| Age of the track | Previous frame | Reference patch (after optical flow) |
+|---|---|---|
+| 1 frame | 0.23 (0.9 %) | 0.22 (0.8 %) |
+| 10 frames | 0.73 (12.2 %) | 0.55 (7.5 %) |
+| 20 frames | 0.91 (21.7 %) | 0.60 (12.2 %) |
+
+The ground truth's own error is part of these numbers.
+
+**Limits.** The patch is taken to lie at one range: slanted surfaces and occlusion edges break this.
+Without a motion prior the references start again.
+
+## 22. Selection by Information
+
+Section 18 fills empty cells with their best corner. That spreads the features, but does not ask
+what each one adds. To first order a feature with unit ray `b` at inverse range `λ` measures a
+small camera motion `(θ, p)` through
+
+```
+H = (f cos θ_b / σ) · P [ [b]×   λ I ],     P: the two directions across b
+σ² = σ_s² + σ_n² / λ_min(G)                 σ_s = 0.3 px, σ_n = 5 grey levels
+```
+
+`σ` is the matching error of section 18 with a floor for what the patch model misses, and `cos θ_b`
+gives edge features less weight, as the gate of section 19 does. A distant point (`λ → 0`) measures
+only rotation, a near one both.
+
+**Greedy choice** (`tracker.grid.by_information`). With `C` the covariance that the tracked features
+and the corners taken so far leave, a corner multiplies the determinant of the information by
+
+```
+det(C⁻¹ + HᵀH) / det(C⁻¹) = det(I₂ + H C Hᵀ)
+```
+
+The corner with the largest factor, divided by one plus the number of features in its cell, is taken,
+`C` is updated (a 2×2 inverse), and so on up to `max_features`. The log-determinant is monotone and
+submodular in the set, so the greedy choice without the cell factor reaches at least `1 − 1/e` of the
+best possible gain; the cell factor is a heuristic for errors that neighbouring features share. The
+minimum distance and the cap per cell of section 18 stay. A new corner has no range yet and takes a
+mean of the tracked ranges, weighted by about the inverse fourth power of the distance.
+
+**Results**: see the benchmarks page.
+
 ---
 
 *Source references: `src/imu_propagator.cpp`, `src/msckf_math.cpp`, `src/schmidt_msckf.cpp`,
 `src/camera_model.cpp`, `src/guided_matcher.cpp`, `src/stereo_tracker.cpp`, `src/motion_prior.cpp`,
+`src/patch_aligner.cpp`, `src/feature_selector.cpp`,
 `src/static_initializer.cpp`, `src/imu_preintegration.cpp`, `src/dynamic_initializer.cpp`,
 `src/stereo_window.cpp`, `src/vi_window.cpp`, `src/dynamic_start.cpp`, `include/ekf_vio/sequencer.hpp`, `include/ekf_vio/types.hpp`*

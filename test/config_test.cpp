@@ -51,6 +51,10 @@ TEST(ConfigTest, ShippedConfigsLoadWithoutWarning) {
     EXPECT_EQ(est.min_update_tracks, 5) << name;
     EXPECT_DOUBLE_EQ(est.shift_gate_min_range, name == "euroc.yaml" ? 0.0 : 5.0) << name;
     EXPECT_DOUBLE_EQ(ekf_vio::loadConfig(path).tracker.min_flow_zncc, 0.5) << name;
+    const ekf_vio::StereoTracker::Params tracker = ekf_vio::loadConfig(path).tracker;
+    EXPECT_EQ(tracker.reference.enabled, name != "euroc.yaml") << name;
+    EXPECT_EQ(tracker.guided.align_patches, name != "euroc.yaml") << name;
+    EXPECT_EQ(tracker.grid.by_information, name != "euroc.yaml") << name;
   }
   // TUM-VI runs on the raw fisheye images
   const auto tumvi =

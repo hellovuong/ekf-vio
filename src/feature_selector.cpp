@@ -46,8 +46,8 @@ double FeatureSelector::inverseRangeAt(const cv::Point2f& px) const {
 
 bool FeatureSelector::jacobian(const cv::Point2f& px, double score, Row& H) const {
   // Matching error: a floor from what the patch model misses, and the image noise σ_n² / λ_min
-  constexpr double kFloor = 0.3;       // px
-  constexpr double kNoiseVar = 25.0;   // grey levels²
+  constexpr double kFloor = 0.3;      // px
+  constexpr double kNoiseVar = 25.0;  // grey levels²
   constexpr double kMinCos = 0.2;
   Eigen::Vector3d b;
   if (!cam_.unproject(Eigen::Vector2d(px.x, px.y), b)) return false;

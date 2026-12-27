@@ -16,7 +16,10 @@ constexpr int kHalf = kSize / 2;
 struct Weights {
   float w00, w01, w10, w11;
   Weights(float fx, float fy)
-      : w00((1.0f - fx) * (1.0f - fy)), w01(fx * (1.0f - fy)), w10((1.0f - fx) * fy), w11(fx * fy) {}
+      : w00((1.0f - fx) * (1.0f - fy)),
+        w01(fx * (1.0f - fy)),
+        w10((1.0f - fx) * fy),
+        w11(fx * fy) {}
 };
 
 struct Sums {
@@ -30,7 +33,8 @@ struct Sums {
 bool patchSums(const PatchTemplate& t, const cv::Mat& image, const Eigen::Vector2d& px, Sums& out) {
   const int ix = static_cast<int>(std::floor(px.x()));
   const int iy = static_cast<int>(std::floor(px.y()));
-  if (ix < kHalf || iy < kHalf || ix + kHalf >= image.cols || iy + kHalf >= image.rows) return false;
+  if (ix < kHalf || iy < kHalf || ix + kHalf >= image.cols || iy + kHalf >= image.rows)
+    return false;
   const Weights w(static_cast<float>(px.x() - ix), static_cast<float>(px.y() - iy));
   float v = 0.0f;
   float vv = 0.0f;
@@ -75,9 +79,8 @@ bool makeTemplate(const cv::Mat& source, const Eigen::Vector2d& center,
   std::array<float, std::size_t{kWide} * kWide> wide{};
   auto* w = wide.data();
   for (int y = 0; y < kWide; ++y) {
-    Eigen::Vector2f p =
-        center.cast<float>() +
-        (B * Eigen::Vector2f(static_cast<float>(kLow), static_cast<float>(kLow + y)));
+    Eigen::Vector2f p = center.cast<float>() + (B * Eigen::Vector2f(static_cast<float>(kLow),
+                                                                    static_cast<float>(kLow + y)));
     for (int x = 0; x < kWide; ++x, p += B.col(0)) {
       const int ix = static_cast<int>(p.x());
       const int iy = static_cast<int>(p.y());
@@ -116,8 +119,8 @@ bool makeTemplate(const cv::Mat& source, const Eigen::Vector2d& center,
 // ---------------------------------------------------------------------------
 PatchAlignment alignPatch(const PatchTemplate& tmpl, const cv::Mat& image, Eigen::Vector2d& px) {
   constexpr int kMaxIterations = 10;
-  constexpr double kMaxStep = 3.0;         // px, a larger step is outside the linear range
-  constexpr double kConverged = 1e-2;      // px
+  constexpr double kMaxStep = 3.0;     // px, a larger step is outside the linear range
+  constexpr double kConverged = 1e-2;  // px
   constexpr float kMinGain = 0.1f;
   constexpr auto kN = static_cast<float>(PatchTemplate::kPixels);
   PatchAlignment out;
