@@ -210,7 +210,6 @@ never corrected. All Jacobians use first estimates, which keeps global position 
 |---|---|
 | `config/euroc.yaml` | EuRoC, raw radtan pinhole pair |
 | `config/tumvi_room.yaml` | TUM-VI, raw fisheye pair with the dataset calibration |
-| `config/tumvi_refit.yaml` | TUM-VI with a refitted right camera |
 
 The parameters that matter most:
 

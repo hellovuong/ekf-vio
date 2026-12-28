@@ -802,15 +802,15 @@ algebraically the same as a SLAM update with the feature followed by marginalisi
   of that is not known. ATE ratio to the filter without the gate, 12 TUM-VI sequences, 3 runs each
   (bootstrap over runs):
 
-| | `tumvi_room.yaml` | `tumvi_refit.yaml` |
-|---|---|---|
-| Slides 3 | 0.63 (2.09 → 1.36 m) | 0.62 (1.86 → 1.16 m) |
-| Slides 1 | 0.81 | 0.24 |
-| Slides 2 | 0.92 | 1.46 (0.99–2.16) |
-| Corridors 1 / 2 / 3 / 4 | 1.25 / 1.02 / 0.88 / 0.93 | 1.16 / 0.94 / 1.21 / 0.88 |
-| Rooms 1 / 2 / 3 / 4 / 5 | 1.14 / 0.92 / 0.97 / 1.02 / 0.99 | 1.12 / 0.96 / 0.98 / 0.92 / 0.97 |
-| Mean of 12 | 0.94 (0.89–1.00) | 0.89 (0.84–0.93) |
-| Without slides 1 and 3 | 1.00 (0.94–1.06) | 1.05 (0.99–1.11) |
+| | ATE ratio |
+|---|---|
+| Slides 3 | 0.63 (2.09 → 1.36 m) |
+| Slides 1 | 0.81 |
+| Slides 2 | 0.92 |
+| Corridors 1 / 2 / 3 / 4 | 1.25 / 1.02 / 0.88 / 0.93 |
+| Rooms 1 / 2 / 3 / 4 / 5 | 1.14 / 0.92 / 0.97 / 1.02 / 0.99 |
+| Mean of 12 | 0.94 (0.89–1.00) |
+| Without slides 1 and 3 | 1.00 (0.94–1.06) |
 
   The gain is on slides 1 and 3, which cross a hall where a bridge and stairs stand in front of a glass
   roof. The 5 m were chosen on slides 2, 3 and corridor 2; other limits, `t` and `σ_g` were not tried
