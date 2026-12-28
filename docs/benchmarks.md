@@ -106,51 +106,52 @@ of the new corners, to show the run-to-run spread.
 
 | Sequence | Before | After | Ratio | Runs |
 |---|---|---|---|---|
-| room1 | 0.045 ± 0.001 | 0.040 ± 0.005 | 0.88 | 4 / 3 |
-| room2 | 0.039 ± 0.002 | 0.036 ± 0.001 | 0.92 | 3 / 3 |
-| room3 | 0.061 ± 0.002 | 0.041 ± 0.001 | 0.68 | 3 / 3 |
-| room4 | 0.023 ± 0.002 | 0.019 ± 0.000 | 0.81 | 2 / 2 |
-| room5 | 0.075 ± 0.003 | 0.038 ± 0.002 | 0.51 | 2 / 2 |
-| room6 | 0.029 ± 0.002 | 0.010 ± 0.000 | 0.34 | 2 / 2 |
-| corridor1 | 0.386 ± 0.047 | 0.180 ± 0.071 | 0.47 | 3 / 3 |
-| corridor2 | 0.174 ± 0.014 | 0.210 ± 0.007 | 1.21 | 2 / 2 |
-| corridor3 | 0.270 ± 0.041 | 0.262 ± 0.008 | 0.97 | 2 / 2 |
-| corridor4 | 0.072 ± 0.000 | 0.055 ± 0.005 | 0.76 | 2 / 2 |
-| corridor5 | 0.345 ± 0.149 | 0.159 ± 0.027 | 0.46 | 2 / 2 |
-| slides1 | 0.314 ± 0.032 | 0.278 ± 0.051 | 0.88 | 3 / 3 |
-| slides2 | 0.680 ± 0.125 | 0.438 ± 0.027 | 0.64 | 2 / 2 |
-| slides3 | 1.297 ± 0.187 | 0.734 ± 0.059 | 0.57 | 3 / 3 |
-| magistrale1 | 2.116 ± 0.316 | 1.322 ± 0.232 | 0.62 | 2 / 2 |
-| magistrale2 | 0.599 ± 0.112 | 0.776 ± 0.183 | 1.30 | 4 / 4 |
-| magistrale3 | 0.402 ± 0.059 | 0.552 ± 0.125 | 1.37 | 3 / 3 |
-| magistrale4 | 1.286 ± 0.060 | 0.660 ± 0.109 | 0.51 | 2 / 2 |
-| magistrale5 | 1.061 ± 0.015 | 0.506 ± 0.167 | 0.48 | 3 / 3 |
-| magistrale6 | 0.873 ± 0.282 | 0.706 ± 0.236 | 0.81 | 3 / 3 |
-| outdoors5 (1.2 km) | 8.97 ± 0.55 | 5.34 ± 1.04 | 0.59 | 3 / 3 |
+| room1 | 0.045 ± 0.001 | 0.039 ± 0.001 | 0.86 | 4 / 2 |
+| room2 | 0.039 ± 0.002 | 0.037 ± 0.002 | 0.95 | 3 / 2 |
+| room3 | 0.061 ± 0.002 | 0.038 ± 0.000 | 0.63 | 3 / 2 |
+| room4 | 0.023 ± 0.002 | 0.020 ± 0.000 | 0.88 | 2 / 2 |
+| room5 | 0.075 ± 0.003 | 0.045 ± 0.003 | 0.59 | 2 / 2 |
+| room6 | 0.029 ± 0.002 | 0.011 ± 0.001 | 0.39 | 2 / 2 |
+| corridor1 | 0.386 ± 0.047 | 0.174 ± 0.017 | 0.45 | 3 / 2 |
+| corridor2 | 0.174 ± 0.014 | 0.153 ± 0.048 | 0.88 | 2 / 2 |
+| corridor3 | 0.270 ± 0.041 | 0.270 ± 0.063 | 1.00 | 2 / 2 |
+| corridor4 | 0.072 ± 0.000 | 0.065 ± 0.003 | 0.91 | 2 / 2 |
+| corridor5 | 0.345 ± 0.149 | 0.175 ± 0.047 | 0.51 | 2 / 2 |
+| slides1 | 0.314 ± 0.032 | 0.234 ± 0.011 | 0.74 | 3 / 2 |
+| slides2 | 0.680 ± 0.125 | 0.366 ± 0.093 | 0.54 | 2 / 2 |
+| slides3 | 1.297 ± 0.187 | 0.581 ± 0.023 | 0.45 | 3 / 2 |
+| magistrale1 | 2.116 ± 0.316 | 1.415 ± 0.116 | 0.67 | 2 / 2 |
+| magistrale2 | 0.577 ± 0.097 | 0.852 ± 0.168 | 1.48 | 6 / 6 |
+| magistrale3 | 0.435 ± 0.099 | 0.651 ± 0.085 | 1.50 | 6 / 6 |
+| magistrale4 | 1.286 ± 0.060 | 0.549 ± 0.208 | 0.43 | 2 / 2 |
+| magistrale5 | 1.061 ± 0.015 | 0.500 ± 0.109 | 0.47 | 3 / 6 |
+| magistrale6 | 0.873 ± 0.282 | 0.733 ± 0.043 | 0.84 | 3 / 2 |
+| outdoors5 (1.2 km) | 8.97 ± 0.55 | 5.69 ± 1.71 | 0.63 | 3 / 2 |
 
 ATE ratio, geometric mean over sequences with a 95 % bootstrap interval:
 
 | | Sequences | Ratio | Better on |
 |---|---|---|---|
-| Rooms | 6 | 0.65 (0.48–0.84) | 6 |
-| Corridors | 5 | 0.72 (0.51–1.01) | 4 |
-| Slides | 3 | 0.69 (0.57–0.88) | 3 |
-| Magistrales | 6 | 0.78 (0.56–1.11) | 4 |
-| Outdoors 5 | 1 | 0.59 | 1 |
-| All | 21 | 0.70 (0.60–0.82) | 18 |
-| Not used to choose the settings | 12 | 0.70 (0.56–0.87) | 10 |
+| Rooms | 6 | 0.69 (0.52–0.85) | 6 |
+| Corridors | 5 | 0.71 (0.53–0.94) | 4, corridor 3 equal |
+| Slides | 3 | 0.56 (0.45–0.74) | 3 |
+| Magistrales | 6 | 0.79 (0.54–1.20) | 4 |
+| Outdoors 5 | 1 | 0.63 | 1 |
+| All | 21 | 0.70 (0.60–0.83) | 18 |
+| Not used to choose the settings | 12 | 0.71 (0.57–0.87) | 10 |
 
 - The feature count was chosen on rooms 1–3, corridor 1, slides 1 and 3, magistrales 2 and 5 and outdoors 5. The
   other 12 sequences were run once the settings were fixed.
 - Outside the rooms the ground truth covers only the start and the end, so the ATE there is mostly end drift.
-- **Magistrales 2 and 3 and corridor 2 get worse**, by 30 %, 37 % and 21 %. On the two magistrales single runs of
-  both versions overlap.
-- On magistrale 2, parts of the big hall come out 2 to 5 % longer than before. There is no ground truth in the
-  hall, so which length is right is not known. The refitted right camera does not remove the difference. The parts,
-  tested alone with a prototype (2 to 3 runs each): 150 features chosen by grid 1.45 m, 150 chosen by information
-  0.79 m, reference patches with 300 features chosen by grid 0.88 m. The longer path comes with the reference patches.
-- Time per frame on room 1, single thread, cloud VM (x86) with one other job running, two runs each: tracking 10.5 to
-  5.1 ms, tracking and update 18.0 to 10.5 ms. It has not been timed on ARM.
+- **Magistrales 2 and 3 get about 50 % worse** (six runs each). The cause is not known. On magistrale 2, parts of the
+  big hall come out 2 to 5 % longer than before; there is no ground truth in the hall, so which length is right is
+  not known. The refitted right camera does not remove the difference. The parts, tested alone with a prototype (2 to
+  3 runs each): 150 features chosen by grid 1.45 m, 150 chosen by information 0.79 m, reference patches with 300
+  features chosen by grid 0.88 m. The longer path comes with the reference patches.
+- Single runs on the magistrales mislead: a difference of one feature grows to tenths of a metre by the end.
+- Time per frame on room 1, one thread, mean of 3 runs on an Apple M5 (ARM): tracking 3.61 to 1.52 ms, update 1.89 to
+  1.29 ms, total 5.51 to 2.81 ms. About 1.8 of the factor 2.4 in tracking comes from having fewer features. Measured
+  at `4f38787`, before the last fixes of this change.
 
 ## TUM-VI: sensor model
 

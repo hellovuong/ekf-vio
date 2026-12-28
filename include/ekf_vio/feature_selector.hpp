@@ -28,7 +28,8 @@ namespace ekf_vio {
 // ===========================================================================
 class FeatureSelector {
  public:
-  using Row = Eigen::Matrix<double, 2, 6>;  // d(residual)/d(rotation, translation), whitened
+  static constexpr double kMinInvRange = 0.02;  // 1/m, of a point known to be far
+  using Row = Eigen::Matrix<double, 2, 6>;      // d(residual)/d(rotation, translation), whitened
 
   struct Known {
     cv::Point2f px;

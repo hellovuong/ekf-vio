@@ -83,3 +83,25 @@ TEST(FeatureSelectorTest, KeepsTheCountAndAsksBeforeEachChoice) {
   for (const std::size_t i : chosen)
     EXPECT_LT(corners[i].px.x, 256.0F);
 }
+
+// The strongest corners of a cell often crowd one spot.  When the distance test refuses all but
+// one, weaker corners elsewhere in the cell still fill the count.
+TEST(FeatureSelectorTest, FillsTheCountPastACrowdedSpot) {
+  const CameraModel cam = fisheye();
+  std::vector<FeatureSelector::Corner> corners;
+  corners.reserve(8);
+  for (int i = 0; i < 6; ++i)
+    corners.push_back({.px = cv::Point2f(200.0F + static_cast<float>(i), 200.0F), .score = 900.0F});
+  corners.push_back({.px = {200.0F, 230.0F}, .score = 300.0F});
+  corners.push_back({.px = {230.0F, 200.0F}, .score = 200.0F});
+  std::vector<cv::Point2f> taken;
+  const auto apart = [&](const cv::Point2f& px) {
+    for (const auto& q : taken)
+      if (cv::norm(px - q) < 8.0) return false;
+    taken.push_back(px);
+    return true;
+  };
+  std::vector<int> occupied(1, 0);
+  FeatureSelector selector(cam, {});
+  EXPECT_EQ(selector.select(corners, 3, occupied, apart).size(), 3U);
+}

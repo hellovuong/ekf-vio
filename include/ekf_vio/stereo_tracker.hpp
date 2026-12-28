@@ -211,9 +211,12 @@ class StereoTracker {
   // Match the features with a reference patch from their predicted pixels; returns 1 for each match
   std::vector<uchar> matchReferences(const CameraModel& cam, const Sophus::SE3d& prior,
                                      std::vector<cv::Point2f>& px);
-  // Move the points that optical flow tracked onto their reference patches; forget lost patches
-  void refineOnReferences(const CameraModel& cam, const cv::Mat& img, const Sophus::SE3d& prior,
-                          LeftPoints& points);
+  // Move the points that optical flow tracked (ok, not found) onto their reference patches
+  void refineOnReferences(const CameraModel& cam, const Sophus::SE3d& prior,
+                          const std::vector<uchar>& found, const std::vector<uchar>& ok,
+                          std::vector<cv::Point2f>& px);
+  // Move the patches of the points still on them to this frame; forget the others
+  void carryReferences(const std::optional<Sophus::SE3d>& prior, const LeftPoints& points);
   void addReferences(const cv::Mat& img, const std::vector<Feature>& features);
   TemporalTracks trackTemporal(const cv::Size& size, const std::optional<Sophus::SE3d>& prior);
   LeftPoints keepTracked(const TemporalTracks& tracks);

@@ -2340,8 +2340,9 @@ pixel. A shift has the same bilinear weights at every pixel, so the sums vectori
 
 **Fallback.** A match counts if it converges, its ZNCC is at least 0.85 and it lies within 3 px of the
 prediction. All other features go through the optical flow of section 17, and the flow's pixel is
-then refined on the reference patch (ZNCC ≥ 0.8, within 2 px). If that fails too, the feature keeps
-the flow's pixel and gets a new reference in this frame. So a strict ZNCC does not drop faint, distant
+then refined on the reference patch (ZNCC ≥ 0.8, within 2 px), before the outlier test. If that fails
+too, the feature keeps the flow's pixel and gets a new reference in this frame. If the tracks contradict
+the motion prior (section 17), all references start again. So a strict ZNCC does not drop faint, distant
 points, which was the flaw of the ECC experiment (section 20). The gates of sections 17 to 19 run on
 all of them. The left-right match of a feature with a range uses the same aligner with
 `T = T_c1_c0` and the current left patch, before the Lucas-Kanade refinement.
@@ -2387,11 +2388,13 @@ The corner with the largest factor, divided by one plus the number of features i
 submodular in the set, so the greedy choice without the cell factor reaches at least `1 − 1/e` of the
 best possible gain; the cell factor is a heuristic for errors that neighbouring features share. The
 minimum distance and the cap per cell of section 18 stay. A new corner has no range yet and takes a
-mean of the tracked ranges, weighted by about the inverse fourth power of the distance.
+mean of the tracked ranges, weighted by about the inverse fourth power of the distance. A stereo match
+beyond 30 m counts as a point at 50 m, not as one without a range. The three strongest corners of each cell
+compete first; the next ones follow while the frame still misses features.
 
 **Results.** Together with the reference patches, and with 150 instead of 300 features, the ATE over 21 TUM-VI
-sequences falls to 0.70 of the previous front end's (95 % interval 0.60–0.82), better on 18. Magistrales 2 and 3 and
-corridor 2 get worse ([table](benchmarks.md#tum-vi-reference-patches-and-selection-by-information)). On magistrale 2,
+sequences falls to 0.70 of the previous front end's (95 % interval 0.60–0.83), better on 18. Magistrales 2 and 3
+get worse ([table](benchmarks.md#tum-vi-reference-patches-and-selection-by-information)). On magistrale 2,
 150 features chosen by grid give 1.45 m and 150 chosen by information 0.79 m, both without reference patches.
 
 ---

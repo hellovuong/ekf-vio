@@ -72,9 +72,7 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
   TemporalTracks tracks;
   if (!prev_pyramid_.empty() && !prev_pts_.empty()) tracks = trackTemporal(img_left.size(), prior);
   LeftPoints points = keepTracked(tracks);
-  if (!prior) references_.clear();  // the motion since those frames is unknown
-  if (rig_ && prior && params_.reference.enabled)
-    refineOnReferences(rig_->cam0, img_left, *prior, points);
+  carryReferences(prior, points);
   const std::vector<cv::Point2f> corners = detectGrid(img_left, points);
   stats_.detected = static_cast<int>(corners.size());
   get_logger()->debug("[Tracker] grid detect: {} new features (tracked={})", corners.size(),
@@ -188,6 +186,7 @@ StereoTracker::TemporalTracks StereoTracker::trackTemporal(
   if (rig_ && params_.reference.enabled) found = matchReferences(cam, *prior, start);
   auto [px, ok] = opticalFlow(cam, std::move(start), params_.prior.lk_win_size,
                               std::min(params_.prior.lk_max_level, params_.lk_max_level), found);
+  if (!found.empty()) refineOnReferences(cam, *prior, found, ok, px);
   TemporalTracks out{.px = std::move(px), .flow_ok = ok, .inlier = std::move(ok)};
   const int n_flow = countOk(out.flow_ok);
 
@@ -292,26 +291,40 @@ std::vector<uchar> StereoTracker::matchReferences(const CameraModel& cam, const 
   return found;
 }
 
-// Optical flow leaves a point where the patch of the previous frame went, with that frame's error.
-// A point that does not come back to its reference patch keeps the flow's pixel and gets a new
-// reference in this frame.
-void StereoTracker::refineOnReferences(const CameraModel& cam, const cv::Mat& img,
-                                       const Sophus::SE3d& prior, LeftPoints& points) {
+// Optical flow leaves a point where the patch of the previous frame went, with that frame's error:
+// move it onto its reference patch.  A point that does not come back to it keeps the flow's pixel.
+// This runs before the outlier test, so the test sees the pixels that the filter gets.
+void StereoTracker::refineOnReferences(const CameraModel& cam, const Sophus::SE3d& prior,
+                                       const std::vector<uchar>& found,
+                                       const std::vector<uchar>& ok, std::vector<cv::Point2f>& px) {
   EASY_FUNCTION(profiler::colors::Blue);
   constexpr double kMinZncc = 0.8;   // a little looser: the optical flow agrees on the place
   constexpr double kMaxShift = 2.0;  // px
-  std::unordered_map<int, ReferencePatch> kept;
-  for (std::size_t i = 0; i < points.px.size(); ++i) {
-    const auto it = references_.find(points.ids[i]);
-    if (it == references_.end()) continue;
-    ReferencePatch& ref = it->second;
+  for (std::size_t i = 0; i < px.size(); ++i) {
+    const auto it = references_.find(prev_ids_[i]);
+    if (ok[i] == 0 || found[i] != 0 || it == references_.end()) continue;
+    ReferencePatch ref = it->second;  // shares the image
     ref.T_cur_ref = prior * ref.T_cur_ref;
-    if (!on_reference_.contains(points.ids[i])) {
-      Eigen::Vector2d q(points.px[i].x, points.px[i].y);
-      if (!matchReference(cam, ref, img, kMinZncc, kMaxShift, q)) continue;
-      points.px[i] = cv::Point2f(static_cast<float>(q.x()), static_cast<float>(q.y()));
+    Eigen::Vector2d q(px[i].x, px[i].y);
+    if (!matchReference(cam, ref, cur_pyramid_[0], kMinZncc, kMaxShift, q)) continue;
+    px[i] = cv::Point2f(static_cast<float>(q.x()), static_cast<float>(q.y()));
+    on_reference_.insert(prev_ids_[i]);
+  }
+}
+
+// Move the references to this frame.  Points that are not on their reference get a new one here.
+// Without a prior, or if the tracks contradict it, the motion since the references is unknown and
+// all start again.
+void StereoTracker::carryReferences(const std::optional<Sophus::SE3d>& prior,
+                                    const LeftPoints& points) {
+  std::unordered_map<int, ReferencePatch> kept;
+  if (prior && stats_.lk_fallback == 0 && !stats_.gate_fallback) {
+    for (const int id : points.ids) {
+      const auto it = references_.find(id);
+      if (it == references_.end() || !on_reference_.contains(id)) continue;
+      it->second.T_cur_ref = *prior * it->second.T_cur_ref;
+      kept.emplace(id, std::move(it->second));
     }
-    kept.emplace(points.ids[i], std::move(ref));
   }
   references_ = std::move(kept);
 }
@@ -508,8 +521,12 @@ std::vector<cv::Point2f> StereoTracker::detectGrid(const cv::Mat& img,
   if (rig_ && gp.by_information) {
     std::vector<FeatureSelector::Known> known;
     for (const auto& [px, id] : std::views::zip(tracked, points.ids)) {
+      // A negative entry is a stereo match too far to give a range: far, not unknown
       const auto range = inv_range_.find(id);
-      known.push_back({.px = px, .inv_range = range != inv_range_.end() ? range->second : 0.0});
+      known.push_back({.px = px,
+                       .inv_range = range == inv_range_.end()
+                                        ? 0.0
+                                        : std::max(range->second, FeatureSelector::kMinInvRange)});
     }
     std::vector<FeatureSelector::Corner> candidates;
     candidates.reserve(kps.size());

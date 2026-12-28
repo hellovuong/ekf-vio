@@ -7,8 +7,8 @@
   Math doc §21.
 - **Selection by information** (`tracker.grid.by_information`, on in both TUM-VI configs): new corners are
   the ones that add most to the motion estimate. `tracker.max_features` falls from 300 to 150. Math doc §22.
-- Both together: ATE ratio 0.70 (0.60–0.82) over the 20 indoor TUM-VI sequences and outdoors 5, better on 18.
-  Magistrales 2 and 3 and corridor 2 get 21 to 37 % worse.
+- Both together: ATE ratio 0.70 (0.60–0.83) over the 20 indoor TUM-VI sequences and outdoors 5, better on 18.
+  Magistrales 2 and 3 get about 50 % worse. Total time per frame on an Apple M5: 5.5 to 2.8 ms.
 - **Shift gate** (`estimator.shift_gate_min_range`, 5 m in both TUM-VI configs; 0 = off, the default):
   reject a track beyond this range if its stereo depth and its depth from the camera motion disagree.
   Such tracks sit where a near edge crosses a far one. ATE ratio on slides 3: 0.63 (`tumvi_room.yaml`)

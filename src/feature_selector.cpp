@@ -11,7 +11,6 @@ namespace ekf_vio {
 
 namespace {
 constexpr double kTrackedScore = 1000.0;  // a tracked feature has proven its texture
-constexpr double kMinInvRange = 0.02;     // 1/m
 }  // namespace
 
 FeatureSelector::FeatureSelector(const CameraModel& cam, std::span<const Known> tracked)
@@ -66,40 +65,50 @@ bool FeatureSelector::jacobian(const cv::Point2f& px, double score, Row& H) cons
 std::vector<std::size_t> FeatureSelector::select(
     std::span<const Corner> corners, std::size_t count, std::vector<int>& occupied,
     const std::function<bool(const cv::Point2f&)>& accept) {
-  // The best few of each cell are enough: `corners` comes sorted by score
+  // `corners` comes sorted by score.  Each round takes the next few of every cell: usually the
+  // first round is enough, and more follow only while corners fail `accept`.
   constexpr int kPerCell = 3;
   struct Candidate {
     std::size_t index;
     Row H;
   };
-  std::vector<Candidate> candidates;
-  std::vector<int> per_cell(occupied.size(), 0);
-  for (std::size_t i = 0; i < corners.size(); ++i) {
-    Candidate c{.index = i, .H = {}};
-    int& n = per_cell[corners[i].cell];
-    if (corners[i].score <= 0.0f || n >= kPerCell ||
-        !jacobian(corners[i].px, corners[i].score, c.H)) {
-      continue;
-    }
-    ++n;
-    candidates.push_back(c);
-  }
-
+  std::vector<std::size_t> waiting(corners.size());
+  for (std::size_t i = 0; i < waiting.size(); ++i)
+    waiting[i] = i;
   std::vector<std::size_t> chosen;
-  while (chosen.size() < count && !candidates.empty()) {
-    const auto gain = [&](const Candidate& c) {
+  while (chosen.size() < count && !waiting.empty()) {
+    std::vector<Candidate> candidates;
+    std::vector<std::size_t> later;
+    std::vector<int> per_cell(occupied.size(), 0);
+    for (const std::size_t i : waiting) {
+      if (corners[i].score <= 0.0f) continue;
+      int& n = per_cell[corners[i].cell];
+      if (n >= kPerCell) {
+        later.push_back(i);
+        continue;
+      }
+      Candidate c{.index = i, .H = {}};
+      if (!jacobian(corners[i].px, corners[i].score, c.H)) continue;
+      ++n;
+      candidates.push_back(c);
+    }
+    waiting = std::move(later);
+
+    while (chosen.size() < count && !candidates.empty()) {
+      const auto gain = [&](const Candidate& c) {
+        const Eigen::Matrix2d S = Eigen::Matrix2d::Identity() + (c.H * C_ * c.H.transpose());
+        return S.determinant() / (1.0 + occupied[corners[c.index].cell]);
+      };
+      const auto best = std::ranges::max_element(candidates, {}, gain);
+      const Candidate c = std::exchange(*best, candidates.back());
+      candidates.pop_back();
+      if (!accept(corners[c.index].px)) continue;
+      ++occupied[corners[c.index].cell];
+      chosen.push_back(c.index);
       const Eigen::Matrix2d S = Eigen::Matrix2d::Identity() + (c.H * C_ * c.H.transpose());
-      return S.determinant() / (1.0 + occupied[corners[c.index].cell]);
-    };
-    const auto best = std::ranges::max_element(candidates, {}, gain);
-    const Candidate c = std::exchange(*best, candidates.back());
-    candidates.pop_back();
-    if (!accept(corners[c.index].px)) continue;
-    ++occupied[corners[c.index].cell];
-    chosen.push_back(c.index);
-    const Eigen::Matrix2d S = Eigen::Matrix2d::Identity() + (c.H * C_ * c.H.transpose());
-    const Eigen::Matrix<double, 6, 2> K = C_ * c.H.transpose() * S.inverse();
-    C_ -= K * c.H * C_;
+      const Eigen::Matrix<double, 6, 2> K = C_ * c.H.transpose() * S.inverse();
+      C_ -= K * c.H * C_;
+    }
   }
   return chosen;
 }
