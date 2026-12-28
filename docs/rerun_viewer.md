@@ -67,8 +67,8 @@ There are two timelines: `stable_time` (dataset time) and `frame` (stereo frame 
 | `world/clones` | Poses in the window: keyframes, the 2 newest frames, and one that may wait to leave |
 | `world/position_3sigma` | 3σ ellipsoid of the current position |
 | `world/landmarks`, `world/landmarks/sigma3` | Schmidt landmarks and their 3σ ellipsoids (cyan) |
-| `world/stereo_points` | Tracker's triangulated points of this frame. Not filter states |
-| `world/camera/left` | Rectified left image with its pinhole |
+| `world/stereo_points` | Tracker's triangulated points of this frame (those with a right match). Not filter states |
+| `world/camera/left` | Raw left image; the 3D view shows it with a pinhole without distortion |
 | `world/camera/left/trails` | Last 15 positions of each track: blue is new, yellow is 30+ frames old |
 | `world/camera/left/points`, `lost` | Tracker points kept and lost (lost needs `--debug`) |
 | `world/camera/left/tracks` | What the filter did with each finished track (`--debug`) |
@@ -89,9 +89,7 @@ visible time range, so in a view without that setting only the last segment show
 | cyan | | | accepted |
 | red | optical flow lost | χ² rejected | χ² rejected, landmark dropped |
 | magenta | RANSAC outlier | behind camera | behind camera, landmark dropped |
-| orange | no stereo match | triangulation failed | |
-| yellow | disparity out of range | | |
-| brown | depth out of range | | |
+| orange | outside the camera model | triangulation failed | |
 | gray | | too short | |
 
 Hover over a point for its id, outcome and, where it was gated, γ, dof and residual. The line
@@ -118,7 +116,7 @@ often too short to see.
 | `landmarks/{active,promoted,accepted,removed}` | Schmidt landmarks |
 | `promotion_gap_mm` | Largest distance this frame between a new landmark's estimate and the triangulated point its Jacobians use. Only logged in frames with a promotion |
 | `filter_rows` | Residual rows in the update |
-| `timing_ms/{rectify,track,update}` | Time per stage |
+| `timing_ms/{track,update}` | Time per stage |
 | `dropped_frames` | Frames a live viewer was too slow for, in total |
 
 Ground truth is interpolated between the two samples around the frame. Gaps over 0.06 s are

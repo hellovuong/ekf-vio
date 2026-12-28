@@ -16,7 +16,7 @@
 //    world/{est,gt}_trajectory, world/clones, world/position_3sigma
 //    world/landmarks, world/landmarks/sigma3   Schmidt landmarks with 3σ ellipsoids
 //    world/stereo_points              tracker points of this frame
-//    world/camera/left                pinhole + rectified left image
+//    world/camera/left                pinhole + raw left image
 //    world/camera/left/{trails,points,lost,tracks,landmarks}   2D overlays
 //    right, right/{matches,disparity}                right image (debug)
 //    plots/...                        time series, see scripts/rerun_layout.py
@@ -68,10 +68,9 @@ struct VioFrame {
 
   std::optional<GroundTruth> ground_truth;
 
-  cv::Mat left;   // rectified, grayscale (reference-counted, not modified)
+  cv::Mat left;   // raw, grayscale (reference-counted, not modified)
   cv::Mat right;  // debug only
 
-  double rectify_ms = 0.0;
   double track_ms = 0.0;
   double update_ms = 0.0;
 };
@@ -90,7 +89,8 @@ class RerunLogger {
     std::string target;       // viewer URL (kConnect) or file (kSave)
     std::string layout_file;  // .rbl written by scripts/rerun_layout.py; empty = none
     std::string config_text;  // shown as is
-    StereoCamera camera{};    // rectified
+    CameraModel camera;       // left; the viewer shows it without its distortion
+    Sophus::SE3d T_cam_imu;
     bool gt_has_bias = false;
   };
 

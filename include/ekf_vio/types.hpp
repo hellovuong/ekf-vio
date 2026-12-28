@@ -68,13 +68,6 @@ struct Feature {
   bool stereo = true;   // false: seen by the left camera only, u_r and v_r unused
 };
 
-// Camera intrinsics & stereo extrinsics
-struct StereoCamera {
-  double fx, fy, cx, cy;   // left camera intrinsics
-  double baseline;         // metres (stereo baseline along camera X)
-  Sophus::SE3d T_cam_imu;  // T_{cam←imu}
-};
-
 // Default gravity magnitude; a config can set its own (imu.gravity, TUM-VI 9.8077)
 constexpr double GRAVITY = 9.81;
 

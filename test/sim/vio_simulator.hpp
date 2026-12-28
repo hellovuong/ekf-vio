@@ -17,7 +17,7 @@
 //    a_m = Rᵀ(a_w − g) + b_a + n_a,  n_a ~ N(0, σ_a² / dt)
 //    b_g ← b_g + N(0, σ_bg² dt),   b_a ← b_a + N(0, σ_ba² dt)
 //
-//  Camera: rectified stereo, landmarks scattered on a cylinder wall around
+//  Camera: ideal stereo, landmarks scattered on a cylinder wall around
 //  the trajectory.  Each visible landmark yields a Feature with noisy
 //  (u_l, v_l, u_r, v_r), each with its own noise, and p_c triangulated from the noisy pixels —
 //  the same contract as StereoTracker.  Feature ids are landmark indices, so
@@ -29,6 +29,8 @@
 #include "ekf_vio/math_utils.hpp"
 #include "ekf_vio/msckf_math.hpp"
 #include "ekf_vio/types.hpp"
+
+#include "stereo_camera.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -86,7 +88,7 @@ struct SimConfig {
   double max_depth = 15.0;
 };
 
-// EuRoC-like rectified stereo rig.  Camera looks along body +x:
+// EuRoC-like ideal stereo rig.  Camera looks along body +x:
 //   cam z = body x, cam x = −body y, cam y = −body z.
 inline StereoCamera defaultCamera() {
   StereoCamera cam{};

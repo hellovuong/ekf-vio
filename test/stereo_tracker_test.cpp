@@ -3,6 +3,8 @@
 
 #include "ekf_vio/stereo_tracker.hpp"
 
+#include "sim/stereo_camera.hpp"
+
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
 
@@ -15,14 +17,15 @@
 
 namespace {
 
-ekf_vio::StereoCamera makeCamera() {
-  ekf_vio::StereoCamera cam;
+ekf_vio::sim::StereoCamera makeCamera() {
+  ekf_vio::sim::StereoCamera cam;
   cam.fx = 436.0;
   cam.fy = 436.0;
   cam.cx = 320.0;
   cam.cy = 240.0;
   cam.baseline = 0.11;
-  cam.T_cam_imu = Sophus::SE3d();
+  cam.width = 640;
+  cam.height = 480;
   return cam;
 }
 
@@ -79,11 +82,16 @@ class BlobTexture {
   std::vector<Blob> blobs_;
 };
 
+long countStereo(const std::vector<ekf_vio::Feature>& features) {
+  return std::ranges::count_if(features, &ekf_vio::Feature::stereo);
+}
+
 double medianDepth(const std::vector<ekf_vio::Feature>& features) {
   std::vector<double> z;
   z.reserve(features.size());
-  for (const auto& f : features)
-    z.push_back(f.p_c.z());
+  for (const auto& f : features) {
+    if (f.stereo) z.push_back(f.p_c.z());
+  }
   std::ranges::sort(z);
   return z[z.size() / 2];
 }
@@ -94,8 +102,6 @@ TEST(StereoTrackerTest, TriangulatesExpectedDepthFromKnownDisparity) {
   const auto cam = makeCamera();
   ekf_vio::StereoTracker::Params p;
   p.max_features = 300;
-  p.min_disparity = 2.0;
-  p.max_disparity = 120.0;
 
   ekf_vio::StereoTracker tracker(cam, p);
 
@@ -105,7 +111,7 @@ TEST(StereoTrackerTest, TriangulatesExpectedDepthFromKnownDisparity) {
   makeShiftedStereoPair(640, 480, disparity_px, left, right);
 
   const auto features = tracker.track(left, right);
-  ASSERT_GT(features.size(), 80u);
+  ASSERT_GT(countStereo(features), 80);
 
   const double expected_z = cam.fx * cam.baseline / static_cast<double>(disparity_px);
   const double med_z = medianDepth(features);
@@ -113,18 +119,16 @@ TEST(StereoTrackerTest, TriangulatesExpectedDepthFromKnownDisparity) {
 }
 
 // ---------------------------------------------------------------------------
-// ZNCC-specific tests
+// Left to right
 // ---------------------------------------------------------------------------
 
 // ZNCC uses zero-mean NCC which subtracts the per-patch mean before
 // correlation, making it invariant to uniform brightness scaling between
 // the left and right cameras.  Plain SAD would fail this test.
-TEST(StereoTrackerZncc, IlluminationInvariantMatch) {
+TEST(StereoTrackerRight, IlluminationInvariantMatch) {
   const auto cam = makeCamera();
   ekf_vio::StereoTracker::Params p;
   p.max_features = 300;
-  p.min_disparity = 2.0;
-  p.max_disparity = 120.0;
 
   ekf_vio::StereoTracker tracker(cam, p);
 
@@ -140,20 +144,18 @@ TEST(StereoTrackerZncc, IlluminationInvariantMatch) {
 
   const auto features = tracker.track(left, right_gained);
 
-  ASSERT_GT(features.size(), 40u);
+  ASSERT_GT(countStereo(features), 40);
   const double expected_z = cam.fx * cam.baseline / static_cast<double>(disparity_px);
   EXPECT_NEAR(medianDepth(features), expected_z, 0.5);
 }
 
 // A random-noise right image has no structural correlation with the left.
-// The NCC acceptance threshold (≥ 0.85) should reject all candidates,
-// yielding zero (or near-zero) matched features.
-TEST(StereoTrackerZncc, RejectsRandomRightImage) {
+// The acceptance threshold (min_zncc) should reject all candidates: the features stay, seen by the
+// left camera only.
+TEST(StereoTrackerRight, RejectsRandomRightImage) {
   const auto cam = makeCamera();
   ekf_vio::StereoTracker::Params p;
   p.max_features = 300;
-  p.min_disparity = 1.0;
-  p.max_disparity = 200.0;
 
   ekf_vio::StereoTracker tracker(cam, p);
 
@@ -167,42 +169,17 @@ TEST(StereoTrackerZncc, RejectsRandomRightImage) {
 
   const auto features = tracker.track(left, right_noise);
 
-  EXPECT_LT(features.size(), 5u);
-}
-
-// When the true disparity exceeds stereo_search_radius the search strip
-// [u_L - search_radius, u_L] never covers the true right-image position,
-// so no candidates pass the NCC threshold.
-TEST(StereoTrackerZncc, LargeDisparityBeyondSearchRadiusRejected) {
-  const auto cam = makeCamera();
-  ekf_vio::StereoTracker::Params p;
-  p.max_features = 300;
-  p.min_disparity = 1.0;
-  p.max_disparity = 200.0;
-  p.stereo_search_radius = 20;  // tight window
-
-  ekf_vio::StereoTracker tracker(cam, p);
-
-  cv::Mat left;
-  cv::Mat right;
-  // True disparity 60 px >> search_radius 20 px → strip misses the match.
-  makeShiftedStereoPair(640, 480, 60, left, right);
-
-  const auto features = tracker.track(left, right);
-
-  EXPECT_LT(features.size(), 5u);
+  ASSERT_GT(features.size(), 80u);
+  EXPECT_LT(countStereo(features), 5);
 }
 
 // Smooth texture moved by a fraction of a pixel: the left points sit at sub-pixel positions after
 // the second frame (optical flow), and the right image is the left one shifted by a non-integer
-// disparity.  The ZNCC matcher cuts its template at the rounded left pixel, so the right pixel
-// must carry the left sub-pixel part; before that fix the error was the rounding of u_l.
-TEST(StereoTrackerZncc, KeepsLeftSubPixelPart) {
+// disparity.  The match must keep the sub-pixel part of the left point.
+TEST(StereoTrackerRight, KeepsLeftSubPixelPart) {
   const auto cam = makeCamera();
   ekf_vio::StereoTracker::Params p;
   p.max_features = 200;
-  p.min_disparity = 1.0;
-  p.max_disparity = 120.0;
   ekf_vio::StereoTracker tracker(cam, p);
 
   const BlobTexture texture;
@@ -214,7 +191,7 @@ TEST(StereoTrackerZncc, KeepsLeftSubPixelPart) {
   int n = 0;
   int fractional = 0;
   for (const auto& f : features) {
-    if (f.u_l < 40.0 || f.u_l > 600.0) continue;
+    if (!f.stereo || f.u_l < 40.0 || f.u_l > 600.0) continue;
     const double frac = f.u_l - std::round(f.u_l);
     fractional += static_cast<int>(std::abs(frac) > 0.1);
     const double e = (f.u_l - f.u_r) - kDisparity;
@@ -227,12 +204,10 @@ TEST(StereoTrackerZncc, KeepsLeftSubPixelPart) {
 }
 
 // The right image is also a quarter pixel lower: the two-dimensional refinement measures v_r.
-TEST(StereoTrackerZncc, MeasuresVerticalOffsetOfTheRightImage) {
+TEST(StereoTrackerRight, MeasuresVerticalOffsetOfTheRightImage) {
   const auto cam = makeCamera();
   ekf_vio::StereoTracker::Params p;
   p.max_features = 200;
-  p.min_disparity = 1.0;
-  p.max_disparity = 120.0;
   ekf_vio::StereoTracker tracker(cam, p);
 
   const BlobTexture texture;
@@ -247,7 +222,7 @@ TEST(StereoTrackerZncc, MeasuresVerticalOffsetOfTheRightImage) {
   int n = 0;
   int fractional = 0;
   for (const auto& f : features) {
-    if (f.u_l < 40.0 || f.u_l > 600.0) continue;
+    if (!f.stereo || f.u_l < 40.0 || f.u_l > 600.0) continue;
     const double frac = f.u_l - std::round(f.u_l);
     fractional += static_cast<int>(std::abs(frac) > 0.1);
     const double e = (f.u_l - f.u_r) - kDisparity;
@@ -268,8 +243,6 @@ TEST(StereoTrackerTest, KeepsFeatureIdsAcrossFrames) {
   const auto cam = makeCamera();
   ekf_vio::StereoTracker::Params p;
   p.max_features = 300;
-  p.min_disparity = 2.0;
-  p.max_disparity = 120.0;
 
   ekf_vio::StereoTracker tracker(cam, p);
 
@@ -302,7 +275,6 @@ TEST(StereoTrackerTest, DiagnosticsAccountForEveryPoint) {
   using Outcome = ekf_vio::StereoTracker::PointOutcome;
   ekf_vio::StereoTracker::Params p;
   p.max_features = 200;
-  p.min_disparity = 2.0;
   ekf_vio::StereoTracker plain(makeCamera(), p);
   ekf_vio::StereoTracker traced(makeCamera(), p);
   traced.setDiagnostics(true);
@@ -340,9 +312,7 @@ TEST(StereoTrackerTest, DiagnosticsAccountForEveryPoint) {
     EXPECT_EQ(s.output, static_cast<int>(features.size()));
     EXPECT_EQ(count(Outcome::kLkLost), s.lk_lost);
     EXPECT_EQ(count(Outcome::kRansacOutlier), s.ransac_rejected);
-    EXPECT_EQ(count(Outcome::kStereoFailed), s.stereo_failed);
-    EXPECT_EQ(count(Outcome::kDisparityFailed), s.disparity_failed);
-    EXPECT_EQ(count(Outcome::kDepthFailed), s.depth_failed);
+    EXPECT_EQ(count(Outcome::kNoRay), s.no_ray);
     lost += s.previous + s.detected - s.output;
   }
   EXPECT_GT(lost, 0);
@@ -364,7 +334,7 @@ struct TurnedScene {
   Sophus::SE3d T_c1_c0;
 };
 
-TurnedScene makeTurnedScene(const ekf_vio::StereoCamera& cam, double yaw) {
+TurnedScene makeTurnedScene(const ekf_vio::sim::StereoCamera& cam, double yaw) {
   TurnedScene s;
   constexpr int kDisparity = 24;  // fx · baseline / 2 m
   makeShiftedStereoPair(640, 480, kDisparity, s.left0, s.right0);
@@ -393,7 +363,6 @@ cv::Point2d apply(const cv::Matx33d& H, double u, double v) {
 ekf_vio::StereoTracker::Params priorTestParams() {
   ekf_vio::StereoTracker::Params p;
   p.max_features = 200;
-  p.min_disparity = 2.0;
   return p;
 }
 
@@ -431,12 +400,14 @@ TEST_P(StereoTrackerPriorGate, TracksALargeTurnFromThePrediction) {
   int kept = 0;
   int wrong = 0;  // more than 0.5 px from the true position
   double err2 = 0.0;
+  double worst2 = 0.0;
   for (const auto& f : f1) {
     const auto it = before.find(f.id);
     if (it == before.end()) continue;
     const cv::Point2d q = apply(sc.H, it->second.x, it->second.y);
     const double e2 = ((f.u_l - q.x) * (f.u_l - q.x)) + ((f.v_l - q.y) * (f.v_l - q.y));
     ++kept;
+    worst2 = std::max(worst2, e2);
     if (e2 > 0.25) {
       ++wrong;
       continue;
@@ -447,9 +418,11 @@ TEST_P(StereoTrackerPriorGate, TracksALargeTurnFromThePrediction) {
   EXPECT_GT(kept - wrong, static_cast<int>(0.9 * expected));
   EXPECT_LT(std::sqrt(err2 / (kept - wrong)), 0.25);  // px RMS, mostly image interpolation
   // Under a pure rotation the essential matrix is degenerate, so RANSAC passes a few tracks that
-  // optical flow got wrong (here ~4 %, near the border); the gate rejects them all.
+  // optical flow got wrong (here ~4 %, near the border).  For the gate the epipolar arc is then a
+  // point, so no track can be further than the gate from the true position.
   if (GetParam()) {
-    EXPECT_EQ(wrong, 0);
+    EXPECT_LT(std::sqrt(worst2), params.prior.gate_px);
+    EXPECT_LE(wrong, 1);
   } else {
     EXPECT_LT(wrong, kept / 10);
   }

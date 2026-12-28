@@ -2,10 +2,20 @@
 
 ## Unreleased
 
-- **Reference patches** (`tracker.reference_patches`, on in both TUM-VI configs, fisheye only): each track is
+- **One path for EuRoC and TUM-VI.** EuRoC runs on its raw images: the radtan distortion is a camera model
+  (`model: radtan`) like the equidistant fisheye, and the rectification, the row matcher and the disparity
+  limits are gone. `config/euroc.yaml` has the tracker settings of TUM-VI and estimates the camera extrinsics and
+  the time offset. ATE ratio 0.70 over V1_01–V2_02; V1_02 gets 13 % worse. TUM-VI output is unchanged. Math doc
+  §8, §15.
+- Config: `model: pinhole` is now `model: radtan` (the default). `tracker.min_disparity`, `tracker.max_disparity` and
+  `tracker.stereo_search_radius` are ignored with a warning.
+- `StereoTracker` takes a `StereoRig`; `StereoRectifier`, `StereoCamera` and the `SchmidtMsckf` constructor from it
+  are removed.
+- The Rerun view no longer draws left-only features as stereo points or matches.
+- **Reference patches** (`tracker.reference_patches`, on in all shipped configs): each track is
   matched against its first patch, warped by the predicted motion, with optical flow as fallback.
   Math doc §21.
-- **Selection by information** (`tracker.grid.by_information`, on in both TUM-VI configs): new corners are
+- **Selection by information** (`tracker.grid.by_information`, on in all shipped configs): new corners are
   the ones that add most to the motion estimate. `tracker.max_features` falls from 300 to 150. Math doc §22.
 - Both together: ATE ratio 0.70 (0.60–0.83) over the 20 indoor TUM-VI sequences and outdoors 5, better on 18.
   Magistrales 2 and 3 get about 50 % worse. Total time per frame on an Apple M5: 5.5 to 2.8 ms.

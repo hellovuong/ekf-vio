@@ -6,6 +6,10 @@
 #include "ekf_vio/math_utils.hpp"
 #include "ekf_vio/msckf_math.hpp"
 
+#include "sim/stereo_camera.hpp"
+
+#include <opencv2/calib3d.hpp>
+
 #include <cmath>
 #include <gtest/gtest.h>
 #include <random>
@@ -27,6 +31,13 @@ CameraModel tumviFisheye() {
 
 CameraModel pinhole() {
   return CameraModel::pinhole(200.0, 201.0, 255.5, 254.0, 512, 512);
+}
+
+// EuRoC cam0 (752 × 480, radtan)
+CameraModel eurocCamera() {
+  CameraModel::Intrinsics xi;
+  xi << 458.654, 457.296, 367.215, 248.375, -0.28340811, 0.07395907, 0.00019359, 1.76187114e-05;
+  return {CameraModel::Type::kRadtan, xi, 752, 480};
 }
 
 // Relative error of an analytic Jacobian against central differences
@@ -67,8 +78,8 @@ StereoRig fisheyeRig() {
 // Camera models
 // ==========================================================================
 TEST(CameraModelTest, JacobiansMatchFiniteDifferences) {
-  for (const CameraModel& cam : {pinhole(), tumviFisheye()}) {
-    const double max_theta = cam.type() == CameraModel::Type::kPinhole ? 1.2 : 1.74;
+  for (const CameraModel& cam : {pinhole(), eurocCamera(), tumviFisheye()}) {
+    const double max_theta = cam.type() == CameraModel::Type::kEquidistant ? 1.74 : 0.9;
     for (const double theta : {0.0, 1e-9, 0.3, 0.8, max_theta}) {
       for (const double phi : {0.2, 2.5, -1.9}) {
         const Eigen::Vector3d p = pointAt(theta, phi, 2.7);
@@ -136,6 +147,44 @@ TEST(CameraModelTest, UnprojectInvertsProjectUpTo100Degrees) {
   Eigen::Vector2d uv;
   ASSERT_TRUE(pin.project(ray, uv));
   EXPECT_LT((uv - Eigen::Vector2d(10.0, 400.0)).norm(), 1e-9);
+}
+
+// Every pixel of the EuRoC image has a ray, and the model agrees with OpenCV's on it
+TEST(CameraModelTest, RadtanInvertsOverTheImageAndMatchesOpenCv) {
+  const CameraModel cam = eurocCamera();
+  const auto& xi = cam.intrinsics();
+  const cv::Matx33d K(xi(0), 0.0, xi(2), 0.0, xi(1), xi(3), 0.0, 0.0, 1.0);
+  const cv::Vec4d distortion(xi(4), xi(5), xi(6), xi(7));
+  std::vector<cv::Point3d> rays;
+  std::vector<Eigen::Vector2d> pixels;
+  for (int v = 0; v < cam.height(); v += 20) {
+    for (int u = 0; u < cam.width(); u += 20) {
+      Eigen::Vector3d ray;
+      ASSERT_TRUE(cam.unproject(Eigen::Vector2d(u, v), ray)) << u << " " << v;
+      EXPECT_NEAR(ray.norm(), 1.0, 1e-12);
+      Eigen::Vector2d uv;
+      ASSERT_TRUE(cam.project(ray, uv));
+      EXPECT_LT((uv - Eigen::Vector2d(u, v)).norm(), 1e-9);
+      rays.emplace_back(ray.x(), ray.y(), ray.z());
+      pixels.emplace_back(u, v);
+    }
+  }
+  std::vector<cv::Point2d> reference;
+  cv::projectPoints(rays, cv::Vec3d(), cv::Vec3d(), K, distortion, reference);
+  for (std::size_t i = 0; i < pixels.size(); ++i)
+    EXPECT_LT(std::hypot(reference[i].x - pixels[i].x(), reference[i].y - pixels[i].y()), 1e-8);
+}
+
+// Barrel distortion folds back far outside the image: such points must not project into it
+TEST(CameraModelTest, RadtanRejectsPointsWhereTheDistortionFolds) {
+  CameraModel::Intrinsics xi;
+  xi << 458.654, 457.296, 367.215, 248.375, -0.28340811, 0.0, 0.0, 0.0;
+  const CameraModel cam(CameraModel::Type::kRadtan, xi, 752, 480);
+  // r (1 + k1 r²) is largest at r = 1/√(−3 k1) = 1.0845
+  Eigen::Vector2d uv;
+  EXPECT_TRUE(cam.project(Eigen::Vector3d(1.08, 0.0, 1.0), uv));
+  EXPECT_FALSE(cam.project(Eigen::Vector3d(1.09, 0.0, 1.0), uv));
+  EXPECT_FALSE(cam.project(Eigen::Vector3d(1.9, 0.0, 1.0), uv));  // folds to near the centre
 }
 
 TEST(CameraModelTest, PinholeRejectsPointsBehindAndFisheyeBeyondItsField) {
@@ -295,7 +344,7 @@ TEST(RigMeasurementTest, TriangulationRecoversPointFromFisheyeStereoTrack) {
 // For the rectified pair the rig model is u = fx x/z + cx, v = fy y/z + cy in both images, with
 // u_r = u_l − fx b/z and the v_r row equal to the v_l row.
 TEST(RigMeasurementTest, RectifiedRigMatchesDisparityModel) {
-  ekf_vio::StereoCamera cam;
+  ekf_vio::sim::StereoCamera cam;
   cam.fx = 200.0;
   cam.fy = 200.0;
   cam.cx = 255.5;
@@ -303,8 +352,7 @@ TEST(RigMeasurementTest, RectifiedRigMatchesDisparityModel) {
   cam.baseline = 0.101;
   cam.T_cam_imu = Sophus::SE3d(Sophus::SO3d::exp(Eigen::Vector3d(1.5, 0.1, -0.2)),
                                Eigen::Vector3d(0.04, -0.07, -0.04));
-  const StereoRig rig =
-      StereoRig::rectified(cam.fx, cam.fy, cam.cx, cam.cy, cam.baseline, cam.T_cam_imu);
+  const StereoRig rig = cam;
   const Sophus::SE3d T_wb(Sophus::SO3d::exp(Eigen::Vector3d(0.1, 0.2, 0.3)),
                           Eigen::Vector3d(1, 2, 3));
   const Eigen::Vector3d p_c(0.3, -0.2, 3.0);

@@ -7,16 +7,18 @@ camera:
   image_width:  752
   image_height: 480
 
-  # cam0 (left) intrinsics & distortion (radtan)
+  # cam0 (left) intrinsics & distortion [k1, k2, p1, p2]
   cam0:
+    model: radtan
     fx: 458.654
     fy: 457.296
     cx: 367.215
     cy: 248.375
     distortion: [-0.28340811, 0.07395907, 0.00019359, 1.76187114e-05]
 
-  # cam1 (right) intrinsics & distortion (radtan)
+  # cam1 (right) intrinsics & distortion [k1, k2, p1, p2]
   cam1:
+    model: radtan
     fx: 457.587
     fy: 456.134
     cx: 379.999
@@ -55,25 +57,33 @@ estimator:
 
 # ── Feature Tracker ───────────────────────────────────────────
 tracker:
-  max_features:      300
+  max_features:      150     # enough when chosen by information (docs/ekf_vio_math.md §22)
   lk_win_size:       21
   lk_max_level:      3
-  min_disparity:        1.0   # pixels
-  max_disparity:      200.0   # pixels
-  stereo_search_radius: 40   # ZNCC 1-D search half-width around left x (px); raise for close objects
-  ransac_thresh_px:     1.0   # E-matrix RANSAC inlier threshold (px)
+  ransac_thresh_px:     1.0   # E-matrix RANSAC inlier threshold (px, on normalised rays)
   min_flow_zncc:        0.5   # drop an optical-flow track whose patches in the two frames match
                               # worse (ZNCC; exposure steps); 0 = off (docs/ekf_vio_math.md §18)
+  min_zncc:             0.8   # lowest ZNCC of an accepted left-right match
+  stereo_retry_interval: 5    # a track without a right match (or one beyond 30 m) searches the
+                              # whole curve every 5 frames
+  max_detect_theta:     1.2   # rad: detect within 69° of the axis, the whole image here
   grid:                       # keypoint distribution (docs/ekf_vio_math.md §18)
     cell:             24        # cell size (px)
     fast_threshold:   7         # FAST threshold of the grid pass: weak-texture cells too
     max_per_cell:     2
     min_distance:     8.0       # px from every tracked or chosen corner
+    by_information:   true      # choose the corners that add most to the information on the camera
+                                # motion, not the best one per empty cell (docs/ekf_vio_math.md §22)
+  reference_patches:          # match against the frame where a feature was detected, not the previous
+                              # one, so that errors do not add up (docs/ekf_vio_math.md §21)
+    enabled:          true
+    min_zncc:         0.85      # lowest ZNCC of a match; optical flow gets the rest
+    max_shift:        3.0       # px, farthest from the predicted pixel
   motion_prior:               # camera motion predicted by the filter (docs/ekf_vio_math.md §17)
     enabled:          true
     lk_win_size:      15        # optical flow window when it starts at the predicted pixel (px)
     lk_max_level:     1         # pyramid levels above the base when it starts there
-    gate:             false     # true: the gate below replaces the essential-matrix RANSAC
+    gate:             true      # true: the gate below replaces the essential-matrix RANSAC
     gate_px:          1.0       # outlier gate: angle from the predicted epipolar arc, in px at f
                                 # at the image centre, times cos²θ: tighter than RANSAC at the
                                 # fisheye edge (docs/ekf_vio_math.md §19)
@@ -82,6 +92,16 @@ tracker:
     min_inlier_ratio: 0.5       # fewer tracks pass the gate: essential-matrix RANSAC this frame
     min_tracked_ratio: 0.5      # fewer tracks survive the predicted flow and the outlier test:
                                 # the prior is suspect, track all points again without it
+
+# ── Online calibration ────────────────────────────────────────
+# Each block: fixed (config value), consider (its uncertainty is used, the value never moves) or
+# estimate.  The left-right transform has to be estimated: in the V2 recordings it is 3.7 mrad
+# (1.7 px) away from the data set's calibration, and with the calibration only 9 % of the features
+# find their right match, against 80 % with the estimate (docs/benchmarks.md).
+calibration:
+  imu_extrinsics:    estimate
+  stereo_extrinsics: estimate
+  time_offset:       estimate
 
 # ── Initial Covariance (diagonal blocks, variances) ───────────
 # The EuRoC runner initialises from the ground-truth state (pose, velocity and

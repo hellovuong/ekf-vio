@@ -174,17 +174,10 @@ TEST(StereoTrackerReference, TracksDoNotDriftOverAMovingSequence) {
     p.reference.enabled = reference;
     p.prior.gate = true;
     p.stereo_retry_interval = 100;
-    ekf_vio::StereoTracker tracker({.fx = 190.978,
-                                    .fy = 190.973,
-                                    .cx = 254.932,
-                                    .cy = 256.897,
-                                    .baseline = 0.1,
-                                    .T_cam_imu = Sophus::SE3d()},
-                                   p);
+    ekf_vio::StereoTracker tracker(rig, p);
     std::unordered_map<int, Eigen::Vector3d> start;
     std::vector<double> errors;
     for (int k = 0; k < kFrames; ++k) {
-      tracker.setRig(rig, nullptr);
       if (k > 0) tracker.setMotionPrior(pose(k).inverse() * pose(k - 1), 0.05);
       for (const auto& f : tracker.track(frames[static_cast<std::size_t>(k)], blank)) {
         Eigen::Vector3d P;

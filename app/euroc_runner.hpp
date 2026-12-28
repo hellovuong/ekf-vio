@@ -10,7 +10,6 @@
 #include "ekf_vio/schmidt_msckf.hpp"
 #include "ekf_vio/sequencer.hpp"
 #include "ekf_vio/static_initializer.hpp"
-#include "ekf_vio/stereo_rectifier.hpp"
 #include "ekf_vio/stereo_tracker.hpp"
 
 #include "analysis_log.hpp"
@@ -55,7 +54,6 @@ class EurocRunner {
     std::vector<Feature> features;
     cv::Mat left;   // empty unless shown in Rerun
     cv::Mat right;  // empty unless shown in Rerun with --debug
-    Milliseconds rectify{};
     Milliseconds track{};
     StereoTracker::TrackStats track_stats;
     std::vector<StereoTracker::PointDiagnostic> point_diagnostics;
@@ -66,7 +64,7 @@ class EurocRunner {
 
   void onImu(const ImuData& imu);
   void onStereo(const StereoImages& images);
-  // Front end: rectify (pinhole) or set the rig (fisheye), then track
+  // Front end: the current rig and the motion prior, then track
   [[nodiscard]] PendingFrame trackFrame(const StereoImages& images);
   void updateFilter(PendingFrame&& frame, double exposure_time);
 
@@ -88,11 +86,7 @@ class EurocRunner {
   const EurocReader& reader_;
   std::shared_ptr<spdlog::logger> log_;
 
-  // Raw fisheye input (camera model equidistant) is not rectified: the rig is the calibrated pair
-  // and the tracker matches left to right along its epipolar curve.
-  std::optional<StereoRig> fisheye_rig_;
-  std::optional<StereoRectifier> rectifier_;  // pinhole input
-  StereoCamera camera_;
+  StereoRig rig_;  // calibrated pair of the config; the estimator refines its own copy
 
   SchmidtMsckf estimator_;
   StereoTracker tracker_;
@@ -116,7 +110,6 @@ class EurocRunner {
   // Totals for the summary
   struct {
     int updates = 0;
-    Milliseconds rectify{};
     Milliseconds track{};
     Milliseconds update{};
     long tracked_frames = 0;

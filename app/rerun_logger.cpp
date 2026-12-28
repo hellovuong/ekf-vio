@@ -59,12 +59,8 @@ Style styleOf(PointOutcome o) {
       return {.label = "optical flow lost", .color_name = "red", .color = {230, 70, 70}};
     case PointOutcome::kRansacOutlier:
       return {.label = "RANSAC outlier", .color_name = "magenta", .color = {230, 70, 220}};
-    case PointOutcome::kStereoFailed:
-      return {.label = "no stereo match", .color_name = "orange", .color = {255, 150, 40}};
-    case PointOutcome::kDisparityFailed:
-      return {.label = "disparity out of range", .color_name = "yellow", .color = {255, 220, 60}};
-    case PointOutcome::kDepthFailed:
-      return {.label = "depth out of range", .color_name = "brown", .color = {170, 120, 60}};
+    case PointOutcome::kNoRay:
+      return {.label = "outside the camera model", .color_name = "orange", .color = {255, 150, 40}};
   }
   return {.label = "?", .color_name = "white", .color = {255, 255, 255}};
 }
@@ -180,8 +176,7 @@ std::string legendMarkdown() {
     md += std::format("- {}: **{}**\n", s.color_name, s.label);
   };
   for (const auto o : {PointOutcome::kTracked, PointOutcome::kNew, PointOutcome::kLkLost,
-                       PointOutcome::kRansacOutlier, PointOutcome::kStereoFailed,
-                       PointOutcome::kDisparityFailed, PointOutcome::kDepthFailed}) {
+                       PointOutcome::kRansacOutlier, PointOutcome::kNoRay}) {
     add(styleOf(o));
   }
   md += "\n## Filter tracks (`world/camera/left/tracks`)\n";
@@ -351,9 +346,7 @@ void RerunLogger::logStatic() {
   color("plots/landmarks/removed", styleOf(LandmarkOutcome::kGateRejected).color);
   color("plots/tracker_losses/optical_flow", styleOf(PointOutcome::kLkLost).color);
   color("plots/tracker_losses/ransac", styleOf(PointOutcome::kRansacOutlier).color);
-  color("plots/tracker_losses/stereo", styleOf(PointOutcome::kStereoFailed).color);
-  color("plots/tracker_losses/disparity", styleOf(PointOutcome::kDisparityFailed).color);
-  color("plots/tracker_losses/depth", styleOf(PointOutcome::kDepthFailed).color);
+  color("plots/tracker_losses/no_ray", styleOf(PointOutcome::kNoRay).color);
   color("plots/speed/estimate", estimateColor());
   color("plots/speed/ground_truth", truthColor());
 }
@@ -411,11 +404,12 @@ void RerunLogger::logWorld(const VioFrame& f) {
                .with_colors(estimateColor()));
 
   // Stereo points of this frame
-  const Sophus::SE3d T_wc = T_wb * options_.camera.T_cam_imu.inverse();
+  const Sophus::SE3d T_wc = T_wb * options_.T_cam_imu.inverse();
   std::vector<rerun::Position3D> points;
   points.reserve(f.features.size());
-  for (const auto& feat : f.features)
-    points.push_back(toPosition3D(T_wc * feat.p_c));
+  for (const auto& feat : f.features) {
+    if (feat.stereo) points.push_back(toPosition3D(T_wc * feat.p_c));
+  }
   rec_.log("world/stereo_points", rerun::Points3D(points)
                                       .with_colors(rerun::Color(255, 200, 0))
                                       .with_radii(rerun::Radius::ui_points(2.0F)));
@@ -438,15 +432,15 @@ void RerunLogger::logLandmarks(const VioFrame& f) {
 // ---------------------------------------------------------------------------
 void RerunLogger::logImages(const VioFrame& f) {
   EASY_FUNCTION(profiler::colors::Grey);
-  const StereoCamera& cam = options_.camera;
-  const std::array<float, 9> K{static_cast<float>(cam.fx),
+  const CameraModel::Intrinsics& xi = options_.camera.intrinsics();
+  const std::array<float, 9> K{static_cast<float>(xi(0)),
                                0.F,
                                0.F,  // column-major
                                0.F,
-                               static_cast<float>(cam.fy),
+                               static_cast<float>(xi(1)),
                                0.F,
-                               static_cast<float>(cam.cx),
-                               static_cast<float>(cam.cy),
+                               static_cast<float>(xi(2)),
+                               static_cast<float>(xi(3)),
                                1.F};
   rec_.log("world/camera/left",
            rerun::Pinhole(rerun::components::PinholeProjection(rerun::Mat3x3(K.data())))
@@ -491,6 +485,7 @@ void RerunLogger::logImages(const VioFrame& f) {
   disparity.reserve(f.features.size());
   labels.reserve(f.features.size());
   for (const auto& feat : f.features) {
+    if (!feat.stereo) continue;
     const rerun::Position2D r(static_cast<float>(feat.u_r), static_cast<float>(feat.v_r));
     const rerun::Position2D l(static_cast<float>(feat.u_l), static_cast<float>(feat.v_l));
     matches.push_back(r);
@@ -676,9 +671,7 @@ void RerunLogger::logCounters(const VioFrame& f) {
   count("plots/tracker/detected", t.detected);
   count("plots/tracker_losses/optical_flow", t.lk_lost);
   count("plots/tracker_losses/ransac", t.ransac_rejected);
-  count("plots/tracker_losses/stereo", t.stereo_failed);
-  count("plots/tracker_losses/disparity", t.disparity_failed);
-  count("plots/tracker_losses/depth", t.depth_failed);
+  count("plots/tracker_losses/no_ray", t.no_ray);
 
   const auto& u = f.update_stats;
   count("plots/filter_tracks/processed", u.tracks_processed);
@@ -693,7 +686,6 @@ void RerunLogger::logCounters(const VioFrame& f) {
     logScalar(rec_, "plots/promotion_gap_mm", 1e3 * u.max_promotion_gap);
   }
 
-  logScalar(rec_, "plots/timing_ms/rectify", f.rectify_ms);
   logScalar(rec_, "plots/timing_ms/track", f.track_ms);
   logScalar(rec_, "plots/timing_ms/update", f.update_ms);
 }

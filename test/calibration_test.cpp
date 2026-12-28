@@ -120,7 +120,7 @@ TEST(CalibrationTest, ExactCalibrationStaysAndVariancesOnlyShrink) {
     if (sd(i) > 0.0) {
       EXPECT_LT(std::abs(e(i)), 4.0 * sd(i)) << i;
     } else {
-      EXPECT_EQ(e(i), 0.0) << i;  // fixed (distortion of a pinhole): never moves
+      EXPECT_EQ(e(i), 0.0) << i;  // fixed (distortion): never moves
     }
   }
 }
