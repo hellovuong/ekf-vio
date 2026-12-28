@@ -6,6 +6,7 @@ single design choices are in the [Mathematical Reference](ekf_vio_math.md).
 
 - [TUM-VI: comparison with published filter-based VIO](#tum-vi-comparison-with-published-filter-based-vio)
 - [TUM-VI: refitted right camera](#tum-vi-refitted-right-camera)
+- [TUM-VI: reference patches and selection by information](#tum-vi-reference-patches-and-selection-by-information)
 - [TUM-VI: sensor model](#tum-vi-sensor-model)
 - [EuRoC: Schmidt-MSCKF against the former EKF](#euroc-schmidt-msckf-against-the-former-ekf)
 - [Runtime per stage](#runtime-per-stage)
@@ -95,6 +96,62 @@ accelerometer temperature term on in both:
   are not confirmed independently.
 - The fit uses TUM-VI's own images and ground truth. The comparison with published systems above therefore keeps
   the dataset's calibration.
+
+## TUM-VI: reference patches and selection by information
+
+The front end of sections 21 and 22 of the [Mathematical Reference](ekf_vio_math.md) with 150 features, against
+`main` at `f69ad45` with 300. `config/tumvi_room.yaml`, `initialization.mode: auto`, dataset calibration. ATE RMSE
+in metres, SE(3), mean ± standard deviation over runs. Run 0 is the plain run; each other run drops a random 5 %
+of the new corners, to show the run-to-run spread.
+
+| Sequence | Before | After | Ratio | Runs |
+|---|---|---|---|---|
+| room1 | 0.045 ± 0.001 | 0.039 ± 0.001 | 0.86 | 4 / 2 |
+| room2 | 0.039 ± 0.002 | 0.037 ± 0.002 | 0.95 | 3 / 2 |
+| room3 | 0.061 ± 0.002 | 0.038 ± 0.000 | 0.63 | 3 / 2 |
+| room4 | 0.023 ± 0.002 | 0.020 ± 0.000 | 0.88 | 2 / 2 |
+| room5 | 0.075 ± 0.003 | 0.045 ± 0.003 | 0.59 | 2 / 2 |
+| room6 | 0.029 ± 0.002 | 0.011 ± 0.001 | 0.39 | 2 / 2 |
+| corridor1 | 0.386 ± 0.047 | 0.174 ± 0.017 | 0.45 | 3 / 2 |
+| corridor2 | 0.174 ± 0.014 | 0.153 ± 0.048 | 0.88 | 2 / 2 |
+| corridor3 | 0.270 ± 0.041 | 0.270 ± 0.063 | 1.00 | 2 / 2 |
+| corridor4 | 0.072 ± 0.000 | 0.065 ± 0.003 | 0.91 | 2 / 2 |
+| corridor5 | 0.345 ± 0.149 | 0.175 ± 0.047 | 0.51 | 2 / 2 |
+| slides1 | 0.314 ± 0.032 | 0.234 ± 0.011 | 0.74 | 3 / 2 |
+| slides2 | 0.680 ± 0.125 | 0.366 ± 0.093 | 0.54 | 2 / 2 |
+| slides3 | 1.297 ± 0.187 | 0.581 ± 0.023 | 0.45 | 3 / 2 |
+| magistrale1 | 2.116 ± 0.316 | 1.415 ± 0.116 | 0.67 | 2 / 2 |
+| magistrale2 | 0.577 ± 0.097 | 0.852 ± 0.168 | 1.48 | 6 / 6 |
+| magistrale3 | 0.435 ± 0.099 | 0.651 ± 0.085 | 1.50 | 6 / 6 |
+| magistrale4 | 1.286 ± 0.060 | 0.549 ± 0.208 | 0.43 | 2 / 2 |
+| magistrale5 | 1.061 ± 0.015 | 0.500 ± 0.109 | 0.47 | 3 / 6 |
+| magistrale6 | 0.873 ± 0.282 | 0.733 ± 0.043 | 0.84 | 3 / 2 |
+| outdoors5 (1.2 km) | 8.97 ± 0.55 | 5.69 ± 1.71 | 0.63 | 3 / 2 |
+
+ATE ratio, geometric mean over sequences with a 95 % bootstrap interval:
+
+| | Sequences | Ratio | Better on |
+|---|---|---|---|
+| Rooms | 6 | 0.69 (0.52–0.85) | 6 |
+| Corridors | 5 | 0.71 (0.53–0.94) | 4, corridor 3 equal |
+| Slides | 3 | 0.56 (0.45–0.74) | 3 |
+| Magistrales | 6 | 0.79 (0.54–1.20) | 4 |
+| Outdoors 5 | 1 | 0.63 | 1 |
+| All | 21 | 0.70 (0.60–0.83) | 18 |
+| Not used to choose the settings | 12 | 0.71 (0.57–0.87) | 10 |
+
+- The feature count was chosen on rooms 1–3, corridor 1, slides 1 and 3, magistrales 2 and 5 and outdoors 5. The
+  other 12 sequences were run once the settings were fixed.
+- Outside the rooms the ground truth covers only the start and the end, so the ATE there is mostly end drift.
+- **Magistrales 2 and 3 get about 50 % worse** (six runs each). The cause is not known. On magistrale 2, parts of the
+  big hall come out 2 to 5 % longer than before; there is no ground truth in the hall, so which length is right is
+  not known. The refitted right camera does not remove the difference. The parts, tested alone with a prototype (2 to
+  3 runs each): 150 features chosen by grid 1.45 m, 150 chosen by information 0.79 m, reference patches with 300
+  features chosen by grid 0.88 m. The longer path comes with the reference patches.
+- Single runs on the magistrales mislead: a difference of one feature grows to tenths of a metre by the end.
+- Time per frame on room 1, one thread, mean of 3 runs on an Apple M5 (ARM): tracking 3.61 to 1.52 ms, update 1.89 to
+  1.29 ms, total 5.51 to 2.81 ms. About 1.8 of the factor 2.4 in tracking comes from having fewer features. Measured
+  at `4f38787`, before the last fixes of this change.
 
 ## TUM-VI: sensor model
 

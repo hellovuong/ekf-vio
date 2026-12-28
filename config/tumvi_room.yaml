@@ -75,7 +75,7 @@ estimator:
 
 # ── Feature Tracker ───────────────────────────────────────────
 tracker:
-  max_features:      300
+  max_features:      150     # enough when chosen by information (docs/ekf_vio_math.md §22)
   lk_win_size:       21
   lk_max_level:      3
   min_disparity:        1.0   # pixels (pinhole pairs only; unused for the fisheye pair)
@@ -92,6 +92,13 @@ tracker:
     fast_threshold:   7         # FAST threshold of the grid pass: weak-texture cells too
     max_per_cell:     2
     min_distance:     8.0       # px from every tracked or chosen corner
+    by_information:   true      # choose the corners that add most to the information on the camera
+                                # motion, not the best one per empty cell (docs/ekf_vio_math.md §22)
+  reference_patches:          # match against the frame where a feature was detected, not the previous
+                              # one, so that errors do not add up (docs/ekf_vio_math.md §21)
+    enabled:          true
+    min_zncc:         0.85      # lowest ZNCC of a match; optical flow gets the rest
+    max_shift:        3.0       # px, farthest from the predicted pixel
   motion_prior:               # camera motion predicted by the filter (docs/ekf_vio_math.md §17)
     enabled:          true
     lk_win_size:      15        # optical flow window when it starts at the predicted pixel (px)

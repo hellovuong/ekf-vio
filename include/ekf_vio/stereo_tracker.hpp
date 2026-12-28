@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ekf_vio {
@@ -80,7 +81,20 @@ class StereoTracker {
       int fast_threshold = 7;     // low, so that weak-texture cells get corners too
       int max_per_cell = 2;       // cap when cells are filled beyond one corner
       double min_distance = 8.0;  // [px] from every tracked or chosen corner
+      // Fisheye mode: choose the corners by what they add to the information on the camera motion
+      // (FeatureSelector) instead of the best corner per empty cell.  The caps above still hold.
+      bool by_information = false;
     } grid;
+
+    // Fisheye mode, with a motion prior: match a feature against the patch of the frame where it
+    // was detected, warped for the predicted motion, instead of the previous frame's.  The error of
+    // a track then does not add up from frame to frame.  Optical flow gets what fails (math doc
+    // §21).
+    struct Reference {
+      bool enabled = false;
+      double min_zncc = 0.85;  // lowest ZNCC of a match
+      double max_shift = 3.0;  // px, farthest from the predicted pixel
+    } reference;
 
     // Debug image saving (empty = disabled)
     // Saves debug_save_count frames starting at debug_save_start_frame:
@@ -178,13 +192,36 @@ class StereoTracker {
     std::vector<double> moved_inv_range;  // its own moved to the new frame; −1 if it has none
   };
 
+  // The patch around a feature in the frame where it was first seen
+  struct ReferencePatch {
+    cv::Mat image;           // cut out of that frame
+    Eigen::Vector2d center;  // of the feature, in `image`
+    Eigen::Vector2d px;      // and in the frame
+    double inv_range = 0.0;  // 1/m along its ray there, 0: unknown
+    Sophus::SE3d T_cur_ref;  // left camera, newest frame ← that frame
+  };
+
   // The steps of track()
+  // `found`: 1 where `start` is already the match, so no flow is needed
   [[nodiscard]] Flow opticalFlow(const CameraModel& cam, std::vector<cv::Point2f> start, int window,
-                                 int levels) const;
+                                 int levels, const std::vector<uchar>& found = {}) const;
+  // Match the reference patch of a feature near px.  On success px is the match.
+  static bool matchReference(const CameraModel& cam, const ReferencePatch& ref, const cv::Mat& img,
+                             double min_zncc, double max_shift, Eigen::Vector2d& px);
+  // Match the features with a reference patch from their predicted pixels; returns 1 for each match
+  std::vector<uchar> matchReferences(const CameraModel& cam, const Sophus::SE3d& prior,
+                                     std::vector<cv::Point2f>& px);
+  // Move the points that optical flow tracked (ok, not found) onto their reference patches
+  void refineOnReferences(const CameraModel& cam, const Sophus::SE3d& prior,
+                          const std::vector<uchar>& found, const std::vector<uchar>& ok,
+                          std::vector<cv::Point2f>& px);
+  // Move the patches of the points still on them to this frame; forget the others
+  void carryReferences(const std::optional<Sophus::SE3d>& prior, const LeftPoints& points);
+  void addReferences(const cv::Mat& img, const std::vector<Feature>& features);
   TemporalTracks trackTemporal(const cv::Size& size, const std::optional<Sophus::SE3d>& prior);
   LeftPoints keepTracked(const TemporalTracks& tracks);
   [[nodiscard]] std::vector<cv::Point2f> detectGrid(const cv::Mat& img,
-                                                    const std::vector<cv::Point2f>& tracked) const;
+                                                    const LeftPoints& points) const;
   std::vector<Feature> matchRectified(const cv::Mat& left, const cv::Mat& right,
                                       const LeftPoints& points);
   std::vector<Feature> matchFisheye(const StereoRig& rig, const cv::Mat& left, const cv::Mat& right,
@@ -253,6 +290,8 @@ class StereoTracker {
   bool diagnostics_enabled_ = false;
   std::vector<PointDiagnostic> diagnostics_;
   std::unordered_map<int, double> inv_range_;  // feature id → inverse range [1/m] along its ray
+  std::unordered_map<int, ReferencePatch> references_;  // by feature id
+  std::unordered_set<int> on_reference_;  // features whose pixel in this frame is a reference match
   // Fisheye mode
   std::optional<StereoRig> rig_;
   std::optional<Eigen::Matrix<double, 6, 6>> P_S_;
