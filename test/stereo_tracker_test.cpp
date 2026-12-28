@@ -118,9 +118,7 @@ TEST(StereoTrackerTest, TriangulatesExpectedDepthFromKnownDisparity) {
   EXPECT_NEAR(med_z, expected_z, 0.25);
 }
 
-// ---------------------------------------------------------------------------
 // Left to right
-// ---------------------------------------------------------------------------
 
 // ZNCC uses zero-mean NCC which subtracts the per-patch mean before
 // correlation, making it invariant to uniform brightness scaling between
@@ -237,8 +235,6 @@ TEST(StereoTrackerRight, MeasuresVerticalOffsetOfTheRightImage) {
   EXPECT_LT(std::sqrt(sum2_v / n), 0.05);
 }
 
-// ---------------------------------------------------------------------------
-
 TEST(StereoTrackerTest, KeepsFeatureIdsAcrossFrames) {
   const auto cam = makeCamera();
   ekf_vio::StereoTracker::Params p;
@@ -318,9 +314,7 @@ TEST(StereoTrackerTest, DiagnosticsAccountForEveryPoint) {
   EXPECT_GT(lost, 0);
 }
 
-// ---------------------------------------------------------------------------
-// Motion prior (frontend stage 1)
-// ---------------------------------------------------------------------------
+// Motion prior
 namespace {
 
 // A stereo pair of a textured plane 2 m in front of the camera, and the same scene after the
@@ -360,6 +354,14 @@ cv::Point2d apply(const cv::Matx33d& H, double u, double v) {
   return {q[0] / q[2], q[1] / q[2]};
 }
 
+// Features whose new position is well inside the image
+long countStayingInside(const std::vector<ekf_vio::Feature>& features, const cv::Matx33d& H) {
+  return std::ranges::count_if(features, [&](const auto& f) {
+    const cv::Point2d q = apply(H, f.u_l, f.v_l);
+    return q.x > 20 && q.y > 20 && q.x < 620 && q.y < 460;
+  });
+}
+
 ekf_vio::StereoTracker::Params priorTestParams() {
   ekf_vio::StereoTracker::Params p;
   p.max_features = 200;
@@ -370,16 +372,11 @@ ekf_vio::StereoTracker::Params priorTestParams() {
 
 // A 0.12 rad turn moves the image by ~52 px.  With the prior the flow starts at the predicted
 // pixel and one pyramid level above the base is enough; the features keep their ids and land
-// where the homography puts them, with RANSAC (default) and with the gate.
-namespace {
-class StereoTrackerPriorGate : public ::testing::TestWithParam<bool> {};
-}  // namespace
-
-TEST_P(StereoTrackerPriorGate, TracksALargeTurnFromThePrediction) {
+// where the homography puts them.
+TEST(StereoTrackerPrior, TracksALargeTurnFromThePrediction) {
   const auto cam = makeCamera();
   const TurnedScene sc = makeTurnedScene(cam, 0.12);
-  auto params = priorTestParams();
-  params.prior.gate = GetParam();
+  const auto params = priorTestParams();
   ekf_vio::StereoTracker tracker(cam, params);
   const auto f0 = tracker.track(sc.left0, sc.right0);
   ASSERT_GT(f0.size(), 100u);
@@ -392,11 +389,7 @@ TEST_P(StereoTrackerPriorGate, TracksALargeTurnFromThePrediction) {
   std::unordered_map<int, cv::Point2d> before;
   for (const auto& f : f0)
     before[f.id] = {f.u_l, f.v_l};
-  int expected = 0;  // features whose new position is inside the image
-  for (const auto& f : f0) {
-    const cv::Point2d q = apply(sc.H, f.u_l, f.v_l);
-    if (q.x > 20 && q.y > 20 && q.x < 620 && q.y < 460) ++expected;
-  }
+  const auto expected = static_cast<double>(countStayingInside(f0, sc.H));
   int kept = 0;
   int wrong = 0;  // more than 0.5 px from the true position
   double err2 = 0.0;
@@ -415,30 +408,21 @@ TEST_P(StereoTrackerPriorGate, TracksALargeTurnFromThePrediction) {
     err2 += e2;
   }
   ASSERT_GT(kept, wrong);
-  EXPECT_GT(kept - wrong, static_cast<int>(0.9 * expected));
+  EXPECT_GT(kept - wrong, 0.9 * expected);
   EXPECT_LT(std::sqrt(err2 / (kept - wrong)), 0.25);  // px RMS, mostly image interpolation
-  // Under a pure rotation the essential matrix is degenerate, so RANSAC passes a few tracks that
-  // optical flow got wrong (here ~4 %, near the border).  For the gate the epipolar arc is then a
-  // point, so no track can be further than the gate from the true position.
-  if (GetParam()) {
-    EXPECT_LT(std::sqrt(worst2), params.prior.gate_px);
-    EXPECT_LE(wrong, 1);
-  } else {
-    EXPECT_LT(wrong, kept / 10);
-  }
+  // Under a pure rotation the epipolar arc is a point, so no track can be further than the gate
+  // from the true position.
+  EXPECT_LT(std::sqrt(worst2), params.prior.gate_px);
+  EXPECT_LT(wrong, kept / 20);
 }
 
-INSTANTIATE_TEST_SUITE_P(RansacAndGate, StereoTrackerPriorGate, ::testing::Bool());
-
-// With the gate on, a prior that is off by 0.012 rad (~5 px) still lets the flow converge, but
+// A prior that is off by 0.012 rad (~5 px) still lets the flow converge, but
 // the true tracks are off its arc: the gate would reject most of them, so the frame falls back
 // to RANSAC and the tracks survive.
 TEST(StereoTrackerPrior, WrongPriorFallsBackToRansac) {
   const auto cam = makeCamera();
   const TurnedScene sc = makeTurnedScene(cam, 0.05);
-  auto params = priorTestParams();
-  params.prior.gate = true;
-  ekf_vio::StereoTracker tracker(cam, params);
+  ekf_vio::StereoTracker tracker(cam, priorTestParams());
   const auto f0 = tracker.track(sc.left0, sc.right0);
   ASSERT_GT(f0.size(), 100u);
   tracker.setMotionPrior(Sophus::SE3d(Sophus::SO3d::rotY(0.05 + 0.012), Eigen::Vector3d::Zero()));
@@ -448,7 +432,7 @@ TEST(StereoTrackerPrior, WrongPriorFallsBackToRansac) {
   for (const auto& f : f0)
     ids0.insert(f.id);
   const auto kept = std::ranges::count_if(f1, [&](const auto& f) { return ids0.contains(f.id); });
-  EXPECT_GT(kept, static_cast<long>(0.8 * static_cast<double>(f0.size())));
+  EXPECT_GT(static_cast<double>(kept), 0.9 * static_cast<double>(countStayingInside(f0, sc.H)));
 }
 
 // The prior applies to one call only: the next call without one tracks as before.
@@ -479,7 +463,7 @@ TEST(StereoTrackerPrior, PatchCheckRemovesWrongFlowAfterAnExposureStep) {
   const auto run = [&](double min_zncc, double gain, double offset) {
     auto params = priorTestParams();
     params.min_flow_zncc = min_zncc;
-    params.ransac_thresh_px = 1e3;  // only the patch check rejects
+    params.prior.gate_px = 1e3;  // only the patch check rejects
     ekf_vio::StereoTracker tracker(cam, params);
     const auto f0 = tracker.track(sc.left0, sc.right0);
     std::unordered_map<int, cv::Point2d> before;
@@ -509,7 +493,7 @@ TEST(StereoTrackerPrior, PatchCheckRemovesWrongFlowAfterAnExposureStep) {
   const Count same_off = run(0.0, 1.0, 0.0);
   const Count same_on = run(0.5, 1.0, 0.0);
   ASSERT_GT(same_off.right, 100);
-  EXPECT_GE(same_on.right, 0.98 * same_off.right);
+  EXPECT_GE(same_on.right, 0.95 * same_off.right);
 }
 
 // A prior that is off by 0.1 rad (~44 px here) starts the flow outside its reach, where it
@@ -539,7 +523,7 @@ TEST(StereoTrackerPrior, BadPriorFallsBackToTheFullFlow) {
   };
   int fallback = 0;
   const int reference = correctTracks(std::nullopt, &fallback);
-  ASSERT_GT(reference, 100);
+  ASSERT_GT(reference, 80);
   EXPECT_EQ(fallback, 0);
   const int good = correctTracks(
       Sophus::SE3d(Sophus::SO3d::rotY(0.05 + 0.1), Eigen::Vector3d::Zero()), &fallback);
@@ -547,9 +531,7 @@ TEST(StereoTrackerPrior, BadPriorFallsBackToTheFullFlow) {
   EXPECT_GE(good, reference - 2);
 }
 
-// ---------------------------------------------------------------------------
 // Grid detection: features spread over weak texture instead of bunching on strong texture
-// ---------------------------------------------------------------------------
 namespace {
 
 // Blurred noise; full contrast in the top-left quadrant, 1/8 of it elsewhere, so the

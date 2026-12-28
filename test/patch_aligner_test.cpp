@@ -165,42 +165,26 @@ TEST(StereoTrackerReference, TracksDoNotDriftOverAMovingSequence) {
   rig.cam1 = cam;
   rig.T_c1_c0 = Sophus::SE3d(Sophus::SO3d(), Eigen::Vector3d(-0.1, 0.0, 0.0));
   const cv::Mat blank(512, 512, CV_8U, cv::Scalar(0));
-  struct Result {
-    double median = 0.0;
-    int count = 0;
-  };
-  const auto run = [&](bool reference) {
-    ekf_vio::StereoTracker::Params p;
-    p.reference.enabled = reference;
-    p.prior.gate = true;
-    p.stereo_retry_interval = 100;
-    ekf_vio::StereoTracker tracker(rig, p);
-    std::unordered_map<int, Eigen::Vector3d> start;
-    std::vector<double> errors;
-    for (int k = 0; k < kFrames; ++k) {
-      if (k > 0) tracker.setMotionPrior(pose(k).inverse() * pose(k - 1), 0.05);
-      for (const auto& f : tracker.track(frames[static_cast<std::size_t>(k)], blank)) {
-        Eigen::Vector3d P;
-        if (k == 0 && wallPoint(0, {f.u_l, f.v_l}, P)) start[f.id] = P;
-        const auto it = start.find(f.id);
-        Eigen::Vector2d uv;
-        if (k == kFrames - 1 && it != start.end() &&
-            cam.project(pose(k).inverse() * it->second, uv))
-          errors.push_back((uv - Eigen::Vector2d(f.u_l, f.v_l)).norm());
-      }
+  ekf_vio::StereoTracker::Params p;
+  p.stereo_retry_interval = 100;
+  ekf_vio::StereoTracker tracker(rig, p);
+  std::unordered_map<int, Eigen::Vector3d> start;
+  std::vector<double> errors;
+  for (int k = 0; k < kFrames; ++k) {
+    if (k > 0) tracker.setMotionPrior(pose(k).inverse() * pose(k - 1), 0.05);
+    for (const auto& f : tracker.track(frames[static_cast<std::size_t>(k)], blank)) {
+      Eigen::Vector3d P;
+      if (k == 0 && wallPoint(0, {f.u_l, f.v_l}, P)) start[f.id] = P;
+      const auto it = start.find(f.id);
+      Eigen::Vector2d uv;
+      if (k == kFrames - 1 && it != start.end() && cam.project(pose(k).inverse() * it->second, uv))
+        errors.push_back((uv - Eigen::Vector2d(f.u_l, f.v_l)).norm());
     }
-    Result out{.median = 1e9, .count = static_cast<int>(errors.size())};
-    if (errors.empty()) return out;
-    const auto mid = errors.begin() + static_cast<std::ptrdiff_t>(errors.size() / 2);
-    std::ranges::nth_element(errors, mid);
-    out.median = *mid;
-    return out;
-  };
-  const Result flow = run(false);
-  const Result reference = run(true);
-  RecordProperty("flow_px", std::to_string(flow.median));
-  RecordProperty("reference_px", std::to_string(reference.median));
-  EXPECT_LT(reference.median, 0.5 * flow.median);
-  EXPECT_LT(reference.median, 0.25);  // image noise, and no range: the right image is blank
-  EXPECT_GE(reference.count, flow.count);
+  }
+  ASSERT_GT(errors.size(), 50u);
+  const auto mid = errors.begin() + static_cast<std::ptrdiff_t>(errors.size() / 2);
+  std::ranges::nth_element(errors, mid);
+  RecordProperty("median_px", std::to_string(*mid));
+  // Image noise, and no range: the right image is blank.  Frame-to-frame flow reached 0.59 px.
+  EXPECT_LT(*mid, 0.25);
 }

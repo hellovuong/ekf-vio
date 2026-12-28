@@ -39,7 +39,7 @@ class EurocRunner {
  public:
   // `reader` holds the loaded sequence and must outlive the runner.  Throws std::runtime_error if
   // an output cannot be opened.
-  EurocRunner(const RunOptions& options, const Config& config, const EurocReader& reader);
+  EurocRunner(RunOptions options, const Config& config, const EurocReader& reader);
 
   // Replay the sequence.  Returns false if the filter never started.
   bool run();
@@ -60,7 +60,6 @@ class EurocRunner {
   };
 
   void createInitializers();
-  void applyDiagnosticSwitch();
 
   void onImu(const ImuData& imu);
   void onStereo(const StereoImages& images);

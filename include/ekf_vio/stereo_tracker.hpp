@@ -11,7 +11,6 @@
 
 #include <cstdint>
 #include <optional>
-#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -25,7 +24,7 @@ namespace ekf_vio {
 //    (a) Temporal pairs : prev ↔ curr   Lucas-Kanade optical flow, from the motion prior's
 //        prediction when there is one, then the epipolar gate or RANSAC
 //    (b) Stereo pairs   : left ↔ right  along the epipolar curve of the rig (guided_matcher.hpp)
-//  and refills the empty cells of a grid with new corners in every frame.
+//  and adds new corners in every frame, spread over the image by a grid.
 //
 //  Works on the raw images; the camera models of the rig hold the distortion.
 //
@@ -52,15 +51,14 @@ class StereoTracker {
     int stereo_retry_interval = 1;
     double max_detect_theta = 1.45;  // rad from the optical axis (fisheye: inside the circle)
     // Motion prior (setMotionPrior): optical flow starts at the predicted pixel with a smaller
-    // window and fewer pyramid levels.  With `gate`, the epipolar-arc gate replaces the
-    // essential-matrix RANSAC.  Without a prior the tracker runs as above.
+    // window and fewer pyramid levels, and the epipolar-arc gate replaces the essential-matrix
+    // RANSAC.  Without a prior the tracker runs as above.
     struct Prior {
       int lk_win_size = 15;
       int lk_max_level = 1;  // pyramid levels above the base
-      // The threshold is multiplied by c², c = max(min cos θ of the two rays, 0.2) (edgeScale):
-      // it down-weights fisheye edge tracks and is tighter than RANSAC there (math doc §19).
-      bool gate = false;
-      double gate_px = 1.0;           // gate at zero range [px]
+      // Gate at zero range [px].  It is multiplied by c², c = max(min cos θ of the two rays, 0.2)
+      // (edgeScale): tighter than RANSAC at the fisheye edge (math doc §19).
+      double gate_px = 1.0;
       double gate_sigma_t = 0.003;    // m, translation error of the prior: + f λ σ_t
       double gate_sigma_td = 0.001;   // s, time-offset error: rotation error |ω| σ_td, + f |ω| σ_td
       double min_range = 0.3;         // m, nearest point the gate allows
@@ -72,16 +70,13 @@ class StereoTracker {
       double min_tracked_ratio = 0.5;
     } prior;
 
-    // Detection: every frame, the best corner (smaller gradient eigenvalue) of each empty cell, so
-    // tracks stay spread over the image instead of bunching on the strongest texture.
+    // Detection, in every frame: of the corners that keep to the caps below, those that add the
+    // most to the information on the camera motion (FeatureSelector, math doc §22).
     struct Grid {
       int cell = 24;              // cell size [px]
       int fast_threshold = 7;     // low, so that weak-texture cells get corners too
-      int max_per_cell = 2;       // cap when cells are filled beyond one corner
+      int max_per_cell = 2;       // tracked and new corners together
       double min_distance = 8.0;  // [px] from every tracked or chosen corner
-      // Choose the corners by what they add to the information on the camera motion
-      // (FeatureSelector) instead of the best corner per empty cell.  The caps above still hold.
-      bool by_information = false;
     } grid;
 
     // With a motion prior: match a feature against the patch of the frame where it
@@ -89,27 +84,16 @@ class StereoTracker {
     // a track then does not add up from frame to frame.  Optical flow gets what fails (math doc
     // §21).
     struct Reference {
-      bool enabled = false;
       double min_zncc = 0.85;  // lowest ZNCC of a match
       double max_shift = 3.0;  // px, farthest from the predicted pixel
     } reference;
-
-    // Debug image saving (empty = disabled)
-    // Saves debug_save_count frames starting at debug_save_start_frame:
-    //   <dir>/flow_NNNN.png   — temporal LK flow (arrows prev→curr, blue = new detections)
-    //   <dir>/stereo_NNNN.png — stereo match (left|right side-by-side with match lines)
-    std::string debug_save_dir;      // empty = disabled
-    int debug_save_start_frame = 0;  // first frame index to save
-    int debug_save_count = 5;        // how many consecutive frames to save
   };
 
   // `rig` is the calibrated pair; its left camera sets where corners are detected
   StereoTracker(StereoRig rig, const Params& p);
 
-  // -----------------------------------------------------------------------
   // Feed a new stereo pair.  Returns tracked + triangulated features.
   // Call this at camera rate.
-  // -----------------------------------------------------------------------
   std::vector<Feature> track(const cv::Mat& img_left, const cv::Mat& img_right);
 
   // Counters of the last track() call.  Every point ends in exactly one bin:
@@ -234,7 +218,6 @@ class StereoTracker {
 
   void record(int id, const cv::Point2f& previous, const cv::Point2f& current,
               PointOutcome outcome);
-  [[nodiscard]] bool saveDebugImage() const;  // is this frame one of the debug frames?
 
   StereoRig rig_;
   std::optional<Eigen::Matrix<double, 6, 6>> P_S_;
@@ -258,17 +241,7 @@ class StereoTracker {
   std::unordered_map<int, int> last_search_;  // feature id → frame of its last full stereo search
   std::vector<cv::Mat> right_pyramid_;        // right image, for the left-right refinement
   cv::Mat detection_mask_;                    // pixels within max_detect_theta
-  int frame_count_ = 0;                       // track() calls; also indexes the debug images
-
-  void saveFlowImage(const cv::Mat& img_left, const std::vector<cv::Point2f>& prev_pts,
-                     const std::vector<cv::Point2f>& curr_pts,
-                     const std::vector<uchar>& status_temporal,
-                     const std::vector<cv::Point2f>& new_pts) const;
-
-  void saveStereoImage(const cv::Mat& img_left, const cv::Mat& img_right,
-                       const std::vector<cv::Point2f>& left_pts,
-                       const std::vector<cv::Point2f>& right_pts,
-                       const std::vector<uchar>& status_stereo) const;
+  int frame_count_ = 0;                       // track() calls
 };
 
 }  // namespace ekf_vio

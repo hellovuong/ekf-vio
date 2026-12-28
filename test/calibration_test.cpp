@@ -1,7 +1,7 @@
 // Copyright (c) 2026, Long Vuong
 // SPDX-License-Identifier: BSD-3-Clause
 
-// Online calibration of the stereo rig and the camera-IMU time offset (sensor model, stage 3).
+// Online calibration of the stereo rig and the camera-IMU time offset.
 
 #include "ekf_vio/schmidt_msckf.hpp"
 #include "ekf_vio/sequencer.hpp"
@@ -251,7 +251,7 @@ TEST(CalibrationTest, ConsiderModeNeverMovesTheMean) {
   EXPECT_NE(a.filter.timeOffset(), 0.0);
 }
 
-// IMU intrinsics (stage 4): injected off-diagonal gyro entries of 3e-3 and accelerometer
+// IMU intrinsics: injected off-diagonal gyro entries of 3e-3 and accelerometer
 // entries of 5e-3 are recovered under all-axis motion, within 3σ, with σ below half the prior.
 TEST(CalibrationTest, RecoversInjectedImuIntrinsics) {
   sim::SimConfig cfg;
@@ -293,7 +293,7 @@ TEST(CalibrationTest, RecoversInjectedImuIntrinsics) {
   }
 }
 
-// Stage 6: an accelerometer whose bias follows its temperature.  The IMU cools by 4 K over the
+// An accelerometer whose bias follows its temperature.  The IMU cools by 4 K over the
 // run (TUM-VI magistrale 4 cools 4.4 K), with slopes of 0.02, −0.03 and 0.05 m/s²/K (TUM-VI
 // measured +0.020 in x; 0.05 is 1.7σ of the prior).  The filter starts from k_a = 0 and must
 // recover it within 3σ, with σ below half the prior.  The bias random walk runs as usual, so

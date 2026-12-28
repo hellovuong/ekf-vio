@@ -43,9 +43,9 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
@@ -55,7 +55,7 @@ jobs:
       # Dependencies built from source are cached between runs.
       - name: Cache Conan packages
         id: cache-conan
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.conan2/p
           key: conan-linux-${{ hashFiles('conanfile.py', 'conan/profiles/linux') }}
@@ -79,7 +79,7 @@ jobs:
           cmake --build --preset conan-release
 
       - name: Upload euroc_runner
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: euroc_runner
           path: build/Release/euroc_runner
@@ -100,14 +100,14 @@ jobs:
 
     steps:
       # ── Checkout ────────────────────────────────────────────────────────
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # ── Cache test data ─────────────────────────────────────────────────
       # Key includes the sequence name so each sequence has its own cache slot.
       # The cache is keyed on a fixed label (v1) — bump to v2 to force re-download.
       - name: Cache EuRoC test data
         id: cache-data
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/ekf-vio-data/${{ matrix.sequence }}
           key: euroc-testdata-v1-${{ matrix.sequence }}
@@ -116,11 +116,10 @@ jobs:
       - name: Download test sequence
         if: steps.cache-data.outputs.cache-hit != 'true'
         run: |
-          sudo apt-get install -y --no-install-recommends zstd
           bash scripts/download_testdata.sh ${{ matrix.sequence }}
 
       - name: Download euroc_runner
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: euroc_runner
 
@@ -155,7 +154,7 @@ jobs:
       # Always upload so failures can be diagnosed from the metrics CSV.
       - name: Upload results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: regression-${{ matrix.sequence }}-${{ github.sha }}
           path: results/${{ matrix.sequence }}/
@@ -176,9 +175,9 @@ jobs:
         sequence: ${{ (github.event_name == 'workflow_dispatch' && inputs.sequence != '') && fromJson(format('["{0}"]', inputs.sequence)) || fromJson('["tumvi_room1","tumvi_room2","tumvi_room3"]') }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
@@ -188,7 +187,7 @@ jobs:
       # Only the converted sequence (~550 MB) is cached, not the 1.7 GB download.
       - name: Cache converted sequence
         id: cache-data
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/ekf-vio-data/${{ matrix.sequence }}
           key: tumvi-testdata-v2-${{ matrix.sequence }}-${{ hashFiles('scripts/prepare_tumvi.py', 'scripts/tumvi_temperature.py') }}
@@ -198,7 +197,7 @@ jobs:
         run: bash scripts/download_testdata.sh ${{ matrix.sequence }}
 
       - name: Download euroc_runner
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: euroc_runner
 
@@ -222,7 +221,7 @@ jobs:
 
       - name: Upload results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: regression-${{ matrix.sequence }}-${{ github.sha }}
           path: results/${{ matrix.sequence }}/

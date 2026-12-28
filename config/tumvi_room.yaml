@@ -86,23 +86,19 @@ tracker:
   stereo_retry_interval: 5    # a track without a right match (or one beyond 30 m) searches the
                               # whole curve every 5 frames
   max_detect_theta:     1.2   # rad: detect within 69° of the axis (better than 57° and 83° on the rooms)
-  grid:                       # keypoint distribution (docs/ekf_vio_math.md §18)
+  grid:                       # corners that add most to the information on the camera motion
+                              # (docs/ekf_vio_math.md §22), within these limits
     cell:             24        # cell size (px)
     fast_threshold:   7         # FAST threshold of the grid pass: weak-texture cells too
     max_per_cell:     2
     min_distance:     8.0       # px from every tracked or chosen corner
-    by_information:   true      # choose the corners that add most to the information on the camera
-                                # motion, not the best one per empty cell (docs/ekf_vio_math.md §22)
   reference_patches:          # match against the frame where a feature was detected, not the previous
                               # one, so that errors do not add up (docs/ekf_vio_math.md §21)
-    enabled:          true
     min_zncc:         0.85      # lowest ZNCC of a match; optical flow gets the rest
     max_shift:        3.0       # px, farthest from the predicted pixel
   motion_prior:               # camera motion predicted by the filter (docs/ekf_vio_math.md §17)
-    enabled:          true
     lk_win_size:      15        # optical flow window when it starts at the predicted pixel (px)
     lk_max_level:     1         # pyramid levels above the base when it starts there
-    gate:             true      # true: the gate below replaces the essential-matrix RANSAC
     gate_px:          1.0       # outlier gate: angle from the predicted epipolar arc, in px at f
                                 # at the image centre, times cos²θ: tighter than RANSAC at the
                                 # fisheye edge (docs/ekf_vio_math.md §19)

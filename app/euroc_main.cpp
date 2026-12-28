@@ -56,7 +56,6 @@ class ProfilerCapture {
 int main(int argc, char** argv) {
   setThreadName("vio_main");
   EASY_THREAD_SCOPE("vio_main");
-  init_logging(spdlog::level::info);
   const auto log = get_logger();
 
   const auto options = parseOptions({argv, static_cast<std::size_t>(argc)});

@@ -54,7 +54,6 @@ Deriv evalDeriv(const StageIn& in, const PVQ& pvq, const ImuPropagator::LinPoint
 
 }  // namespace
 
-// ---------------------------------------------------------------------------
 ImuPropagator::ImuPropagator(const NoiseParams& noise) : gravity_(noise.gravity) {
   //  State rows     G slice          Contribution
   //  [3:6,  3:6]   -R * σ_a         σ_a² * R*R^T = σ_a² * I
@@ -74,28 +73,24 @@ ImuPropagator::ImuPropagator(const NoiseParams& noise) : gravity_(noise.gravity)
       Eigen::Matrix3d::Identity() * (noise.sigma_gyro_scale * noise.sigma_gyro_scale);
 }
 
-// ---------------------------------------------------------------------------
+ImuData ImuPropagator::startReading(const ImuData& imu, double dt) {
+  // Callers skip steps when dt <= 0 or dt > 0.5 but still advance their clock: a reading from
+  // before such a gap must not be interpolated against.
+  const double span = imu.timestamp - prev_imu_.timestamp;
+  if (span <= 0.0 || std::abs(span - dt) > 1e-3) has_prev_imu_ = false;
+  // Temperature changes count from the first reading that has one
+  if (std::isnan(temp_ref_) && std::isfinite(imu.temperature)) temp_ref_ = imu.temperature;
+  return has_prev_imu_ ? prev_imu_ : imu;
+}
+
 ImuPropagator::Transition ImuPropagator::propagate(ImuState& x, const ImuData& imu, double dt,
                                                    const LinPoint& lin) {
   EASY_FUNCTION(profiler::colors::Amber);
-  // ── Invalidate stale buffered IMU ───────────────────────────────────────
-  // Callers skip steps when dt<=0 or dt>0.5 but still advance their clock.
-  // Without this check the next step would midpoint-interpolate against a
-  // sample from before the gap.
-  if (has_prev_imu_) {
-    const double span = imu.timestamp - prev_imu_.timestamp;
-    if (span <= 0.0 || std::abs(span - dt) > 1e-3) {
-      has_prev_imu_ = false;
-    }
-  }
-
-  // ── Temperature change, against the first reading that has one ─────────
-  if (std::isnan(temp_ref_) && std::isfinite(imu.temperature)) temp_ref_ = imu.temperature;
+  const ImuData first = startReading(imu, dt);
 
   // ── Corrected start / end / midpoint IMU readings ───────────────────────
   const Eigen::Matrix3d Tg = Eigen::Matrix3d::Identity() + gyroMatrix(x.s_g, x.m_g);
   const Eigen::Matrix3d Ta = Eigen::Matrix3d::Identity() + accelMatrix(x.d_a);
-  const ImuData& first = has_prev_imu_ ? prev_imu_ : imu;
   StageIn s1;
   StageIn s4;
   s1.dT = temperatureDelta(first);
@@ -165,8 +160,7 @@ ImuPropagator::Transition ImuPropagator::propagate(ImuState& x, const ImuData& i
   tr.Q_d = 0.5 * (tr.Q_d + tr.Q_d.transpose());
   tr.Gamma = dt * k1_6 * (d1.dGamma + 2.0 * d2.dGamma + 2.0 * d3.dGamma + d4.dGamma);
 
-  prev_imu_ = imu;
-  has_prev_imu_ = true;
+  setPreviousReading(imu);
   return tr;
 }
 
@@ -176,14 +170,9 @@ double ImuPropagator::temperatureDelta(const ImuData& imu) const {
 }
 
 void ImuPropagator::propagateMean(ImuState& x, const ImuData& imu, double dt) {
-  if (has_prev_imu_) {
-    const double span = imu.timestamp - prev_imu_.timestamp;
-    if (span <= 0.0 || std::abs(span - dt) > 1e-3) has_prev_imu_ = false;
-  }
-  if (std::isnan(temp_ref_) && std::isfinite(imu.temperature)) temp_ref_ = imu.temperature;
+  const ImuData first = startReading(imu, dt);
   const Eigen::Matrix3d Tg = Eigen::Matrix3d::Identity() + gyroMatrix(x.s_g, x.m_g);
   const Eigen::Matrix3d Ta = Eigen::Matrix3d::Identity() + accelMatrix(x.d_a);
-  const ImuData& first = has_prev_imu_ ? prev_imu_ : imu;
   const Eigen::Vector3d w1 = Tg * (first.gyro - x.b_g);
   const Eigen::Vector3d w4 = Tg * (imu.gyro - x.b_g);
   const Eigen::Vector3d a1 = Ta * (first.accel - x.b_a - (temperatureDelta(first) * x.k_a));
@@ -212,8 +201,7 @@ void ImuPropagator::propagateMean(ImuState& x, const ImuData& imu, double dt) {
   x.T_wb.translation() = p0 + (dt * k1_6 * (dp1 + (2.0 * dp2) + (2.0 * dp3) + dp4));
   x.v = v0 + (dt * k1_6 * (dv1 + (2.0 * dv2) + (2.0 * dv3) + dv4));
   x.T_wb.so3() = R_end;
-  prev_imu_ = imu;
-  has_prev_imu_ = true;
+  setPreviousReading(imu);
 }
 
 void ImuPropagator::applyFirstEstimates(ImuMat& Phi, const ImuState& x0, const ImuState& x1,
@@ -227,7 +215,6 @@ void ImuPropagator::applyFirstEstimates(ImuMat& Phi, const ImuState& x0, const I
   Phi.block<3, 3>(6, 6) = x1.T_wb.rotationMatrix().transpose() * R0;
 }
 
-// ---------------------------------------------------------------------------
 // State order: p(0:3), v(3:6), θ(6:9), b_g(9:12), b_a(12:15), s_g(15:18)
 //   ṗ  = v                 → F[0:3, 3:6]  = I
 //   v̇  = R·a + g           → F[3:6, 6:9]  = −R·[a]×,  F[3:6,12:15] = −R (I + D_a)
@@ -236,7 +223,6 @@ void ImuPropagator::applyFirstEstimates(ImuMat& Phi, const ImuState& x0, const I
 // Intrinsics (not in F, in B):  ∂ω/∂m_g = O(u_g),  ∂a/∂d_a = L(u_a),  ∂a/∂k_a = −(I + D_a) ΔT
 //   → B[6:9, 0:6] = O(u_g),  B[3:6, 6:12] = R L(u_a),  B[3:6, 12:15] = −R (I + D_a) ΔT
 //   (the k_a column is the b_a column of F times ΔT: the temperature term is a bias)
-// ---------------------------------------------------------------------------
 ImuMat ImuPropagator::computeF(const Eigen::Vector3d& omega_c, const Eigen::Vector3d& a_c,
                                const Eigen::Matrix3d& R, const Eigen::Vector3d& omega_lin,
                                const Eigen::Vector3d& s_lin, const Eigen::Matrix<double, 6, 1>& m_g,

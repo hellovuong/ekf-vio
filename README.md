@@ -60,7 +60,7 @@ cmake --preset conan-release
 cmake --build --preset conan-release
 ctest --preset conan-release --output-on-failure
 
-# Run a 60 s EuRoC sequence and evaluate it
+# Run a EuRoC sequence (1 GB download) and evaluate it
 bash scripts/download_testdata.sh V1_01_easy
 ./build/Release/euroc_runner ~/.cache/ekf-vio-data/V1_01_easy config/euroc.yaml
 python3 scripts/evaluate_euroc.py --est euroc_traj.csv \
@@ -225,18 +225,15 @@ The parameters that matter most:
 | `estimator.shift_gate_min_range` | Beyond this range [m], reject tracks whose stereo and motion depth disagree; 0 = off | 0 | 5 |
 | `estimator.min_update_tracks` | Skip an update with fewer accepted residuals; 0 = off | 5 | 5 |
 | `tracker.max_features` | More is slower | 150 | 150 |
-| `tracker.reference_patches.enabled` | Match against the first patch of a track, not the previous frame (§21) | true | true |
-| `tracker.grid.by_information` | Pick new corners by what they add to the motion estimate (§22) | true | true |
-| `tracker.motion_prior.gate` | Epipolar-arc gate instead of RANSAC | true | true |
 | `initial_covariance` | Must match the accuracy of a ground-truth start | tight | tight pose, loose biases |
 
 Take the IMU noise from an Allan variance analysis (e.g. `kalibr` or `imu_utils`). The comments in the config
-files explain the other keys.
+files explain the other keys. A key that the runner does not know is ignored with a warning.
 
 **Online calibration.** Each block under `calibration:` is `fixed`, `consider` (its uncertainty is used, its
 value is kept) or `estimate`: `imu_intrinsics`, `imu_extrinsics`, `stereo_extrinsics`, `time_offset`,
 `intrinsics` and `distortion`. The EuRoC config estimates the two extrinsics and the time offset, the TUM-VI
-configs also the IMU intrinsics.
+config also the IMU intrinsics.
 These states have no process noise and become overconfident on real data, so check an estimated block against
 ground truth (§13, §16).
 

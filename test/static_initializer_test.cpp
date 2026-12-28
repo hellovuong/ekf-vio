@@ -98,7 +98,6 @@ Eigen::Vector3d tiltError(const Sophus::SO3d& R_est, const Sophus::SO3d& R_true)
   return -ekf_vio::math::skew(z) * (zt - z);
 }
 
-// ---------------------------------------------------------------------------
 TEST(StaticInitializerTest, RecoversTiltAndGyroBiasWithoutNoise) {
   StaticInitializer init(StaticInitializer::Params{});
   Scene s;
@@ -243,7 +242,7 @@ TEST(StaticInitializerTest, ErrorsAreConsistentWithCovariance) {
   // The standard deviation of the mean over 1000 trials is √(2·8/1000) = 0.13.
   EXPECT_GT(nees, 6.6);
   EXPECT_LT(nees, 7.5);
-  EXPECT_GE(inside_3sigma, trials * 99 / 100);                    // gate of phase 1
+  EXPECT_GE(inside_3sigma, trials * 99 / 100);                    // at least 99 % within 3 sigma
   EXPECT_NEAR(tilt_rms_deg, 0.1 / GRAVITY * 180.0 / M_PI, 0.05);  // 0.58 deg: the bias prior
 }
 

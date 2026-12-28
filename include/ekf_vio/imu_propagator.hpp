@@ -18,7 +18,7 @@ namespace ekf_vio {
 //    P_II ← Φ P_II Φᵀ + Q_d        (IMU block)
 //    P_IX ← Φ P_IX                 (cross-covariance with clones / landmarks)
 //
-//  Integration (RK4, as used by the former EKFRk4 filter):
+//  Integration (RK4):
 //    - RK4 on (p, v, Φ, Q_d) simultaneously
 //        ṗ = v,  v̇ = R a + g,  Φ̇ = F Φ (Φ(0)=I),  Q̇ = F Q + Q Fᵀ + GQGᵀ (Q(0)=0)
 //    - IMU readings linearly interpolated between the buffered previous
@@ -147,6 +147,10 @@ class ImuPropagator {
   [[nodiscard]] const ImuMat& gqgt() const { return gqgt_; }
 
  private:
+  // The reading at the start of a step of dt that ends at `imu`: the buffered one, or `imu` itself
+  // (zero-order hold) if the buffer does not hold the start
+  ImuData startReading(const ImuData& imu, double dt);
+
   ImuMat gqgt_;
   double gravity_ = GRAVITY;
   ImuData prev_imu_{};

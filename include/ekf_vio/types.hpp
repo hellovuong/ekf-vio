@@ -9,7 +9,6 @@
 
 namespace ekf_vio {
 
-// ---------------------------------------------------------------------------
 // State vector layout (19-dimensional):
 //   [0:2]   position       p  (world frame)
 //   [3:5]   velocity       v  (world frame)
@@ -21,7 +20,6 @@ namespace ekf_vio {
 // Error-state / covariance is 18-dimensional (quaternion error = 3D rotation
 // vector via the "boxplus" convention, so we lose 1 DOF):
 //   [0:2]   δp, [3:5] δv, [6:8] δθ, [9:11] δb_g, [12:14] δb_a, [15:17] δs_g
-// ---------------------------------------------------------------------------
 
 constexpr int ERR_DIM = 18;  // error-state (covariance lives here)
 
@@ -35,7 +33,7 @@ struct ImuState {
   Eigen::Vector3d b_g = Eigen::Vector3d::Zero();  // gyro bias
   Eigen::Vector3d b_a = Eigen::Vector3d::Zero();  // accel bias
   Eigen::Vector3d s_g = Eigen::Vector3d::Zero();  // gyro scale correction
-  // IMU intrinsics (sensor model stage 4), zero = the model above.  With
+  // IMU intrinsics, zero = the model above.  With
   //   D_g = diag(s_g) + offdiag(m_g),  m_g = (d12, d13, d21, d23, d31, d32)
   //   D_a lower triangular,             d_a = (d11, d21, d22, d31, d32, d33)
   // the corrected readings are ω = (I + D_g)(ω_meas − b_g), a = (I + D_a)(a_meas − b_a − ΔT k_a),

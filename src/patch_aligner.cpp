@@ -68,7 +68,6 @@ bool patchSums(const PatchTemplate& t, const cv::Mat& image, const Eigen::Vector
 
 }  // namespace
 
-// ---------------------------------------------------------------------------
 bool makeTemplate(const cv::Mat& source, const Eigen::Vector2d& center,
                   const Eigen::Matrix2d& source_from_target, PatchTemplate& out) {
   // One pixel more on every side, for the central differences
@@ -121,7 +120,6 @@ bool makeTemplate(const cv::Mat& source, const Eigen::Vector2d& center,
   return trace > 0.5f * kN && (out.gxx * out.gyy) - (out.gxy * out.gxy) > 1e-3f * trace * trace;
 }
 
-// ---------------------------------------------------------------------------
 PatchAlignment alignPatch(const PatchTemplate& tmpl, const cv::Mat& image, Eigen::Vector2d& px) {
   constexpr int kMaxIterations = 10;
   constexpr double kMaxStep = 3.0;     // px, a larger step is outside the linear range
@@ -151,7 +149,6 @@ PatchAlignment alignPatch(const PatchTemplate& tmpl, const cv::Mat& image, Eigen
   return out;
 }
 
-// ---------------------------------------------------------------------------
 bool patchWarp(const CameraModel& from, const CameraModel& to, const Sophus::SE3d& T,
                const Eigen::Vector2d& px, double inv_range, Eigen::Matrix2d& to_from) {
   constexpr double kStep = 2.0;     // px, central differences
@@ -172,7 +169,6 @@ bool patchWarp(const CameraModel& from, const CameraModel& to, const Sophus::SE3
   return area > 1.0 / kMaxArea && area < kMaxArea;
 }
 
-// ---------------------------------------------------------------------------
 double znccAt(const float* unit, int size, const cv::Mat& image, const Eigen::Vector2d& px) {
   const int half = size / 2;
   const int ix = static_cast<int>(std::floor(px.x()));

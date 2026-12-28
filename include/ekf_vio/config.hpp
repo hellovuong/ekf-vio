@@ -70,13 +70,13 @@ struct Config {
   CameraConfig camera;
   SchmidtMsckf::Params estimator;  // blocks `estimator:`, `imu:` and `calibration:`
   StereoTracker::Params tracker;
-  bool motion_prior = false;  // tracker.motion_prior.enabled: predict the flow with the filter
   InitialCovarianceConfig initial_covariance;
   InitializationConfig initialization;
 };
 
 // Throws YAML::Exception if a required key is missing or malformed and std::invalid_argument for a
-// value outside its choices.  Keys of removed parameters are ignored with a warning.
+// value outside its choices.  A key that nothing reads (a typo, a removed parameter) is
+// ignored with a warning.
 [[nodiscard]] Config loadConfig(const std::string& path);
 
 }  // namespace ekf_vio

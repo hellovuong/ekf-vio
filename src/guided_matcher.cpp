@@ -172,8 +172,7 @@ std::vector<GuidedMatch> matchOnce(const cv::Mat& left, const cv::Mat& right, co
       if (curvePoint(rig, rays[i], std::min(seeds[i], lambda_max), uv) &&
           rig.cam1.inImage(uv, margin)) {
         out[i].direct = true;
-        if (params.align_patches &&
-            alignRight(left, right, rig, left_px[i], seeds[i], params, uv)) {
+        if (alignRight(left, right, rig, left_px[i], seeds[i], params, uv)) {
           aligned.emplace_back(i,
                                cv::Point2f(static_cast<float>(uv.x()), static_cast<float>(uv.y())));
           continue;

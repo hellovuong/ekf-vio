@@ -109,9 +109,7 @@ double chi2Quantile95(int dof) {
   return k * c * c * c;
 }
 
-// ---------------------------------------------------------------------------
 // Stereo-rig measurement model
-// ---------------------------------------------------------------------------
 bool projectRig(const StereoRig& rig, const Sophus::SE3d& T_wb, const Eigen::Vector3d& p_f,
                 bool stereo, Eigen::Vector4d& z) {
   const Eigen::Vector3d p_c0 = rig.T_c0_i * (T_wb.inverse() * p_f);

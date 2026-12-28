@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Cleanup, output unchanged** (byte-identical trajectories on EuRoC and TUM-VI):
+  - The tracker switches that every shipped config had on are gone and the features are always on:
+    `tracker.motion_prior.enabled`, `tracker.motion_prior.gate`, `tracker.grid.by_information` and
+    `tracker.reference_patches.enabled`. `tracker.motion_prior.min_range` is no longer read either.
+  - Any key that the loader does not know, a typo as well as a removed parameter, is ignored with a warning. This
+    replaces the list of removed keys.
+  - The diagnostics of the finished first-estimate cost study are removed: `setFejDiagnostics`,
+    `setDiagnosticJacobians`, `EKF_VIO_DIAG_JACOBIANS`, `fej.csv`, `fej_clones.csv` and two arguments of `sim_nees`.
+    The result stays in math doc §10.7.
+  - `--debug` no longer writes tracker images to `debug_frames/`; the Rerun view shows the points and matches.
+  - `download_testdata.sh` no longer looks for the 60 s subsets, whose release does not exist.
 - `docs/benchmarks.md` and the README show only the results of the current code.
 - `config/tumvi_refit.yaml` is removed. With the current front end it no longer helps: on 9 sequences the ATE is
   about 8 % higher than with `config/tumvi_room.yaml`, although rooms 1 and 2 are 18–29 % better (measured at a track

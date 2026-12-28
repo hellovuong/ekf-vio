@@ -15,7 +15,7 @@
 namespace ekf_vio {
 
 // ===========================================================================
-//  Motion prior for the tracker (frontend stage 1)
+//  Motion prior for the tracker
 //
 //  The filter knows the camera motion between two frames before the second
 //  image is tracked: the state at the first exposure plus the IMU readings up

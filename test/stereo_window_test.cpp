@@ -105,7 +105,6 @@ double deg(double rad) {
   return rad * 180.0 / std::numbers::pi;
 }
 
-// ---------------------------------------------------------------------------
 TEST(StereoWindowTest, ExactWithoutNoise) {
   HandheldMotion m;
   m.R0 = Sophus::SO3d::exp(Eigen::Vector3d(0.1, -0.2, 0.7));
