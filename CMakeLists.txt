@@ -94,7 +94,6 @@ add_library(ekf_vio_core
     src/msckf_math.cpp
     src/schmidt_msckf.cpp
     src/stereo_tracker.cpp
-    src/stereo_rectifier.cpp
     src/euroc_reader.cpp
 )
 

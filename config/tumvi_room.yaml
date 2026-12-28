@@ -78,8 +78,6 @@ tracker:
   max_features:      150     # enough when chosen by information (docs/ekf_vio_math.md §22)
   lk_win_size:       21
   lk_max_level:      3
-  min_disparity:        1.0   # pixels (pinhole pairs only; unused for the fisheye pair)
-  max_disparity:      200.0   # pixels (pinhole pairs only; unused for the fisheye pair)
   ransac_thresh_px:     1.0   # E-matrix RANSAC inlier threshold (px, on normalised rays)
   min_flow_zncc:        0.5   # drop an optical-flow track whose patches in the two frames match
                               # worse (ZNCC; exposure steps); 0 = off (docs/ekf_vio_math.md §18)

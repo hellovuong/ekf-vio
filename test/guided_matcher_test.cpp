@@ -1,7 +1,7 @@
 // Copyright (c) 2026, Long Vuong
 // SPDX-License-Identifier: BSD-3-Clause
 
-// Left-to-right matching along the epipolar curve of a fisheye pair (sensor model, stage 5).
+// Left-to-right matching along the epipolar curve of the raw pair.
 
 #include "ekf_vio/guided_matcher.hpp"
 
@@ -44,6 +44,20 @@ StereoRig tumviRig() {
   return rig;
 }
 
+// The EuRoC 752×480 pair (config/euroc.yaml): radtan, 11 cm baseline
+StereoRig eurocRig() {
+  CameraModel::Intrinsics x0;
+  x0 << 458.654, 457.296, 367.215, 248.375, -0.28340811, 0.07395907, 0.00019359, 1.76187114e-05;
+  CameraModel::Intrinsics x1;
+  x1 << 457.587, 456.134, 379.999, 255.238, -0.28368365, 0.07451284, -0.00010473, -3.55590700e-05;
+  StereoRig rig;
+  rig.cam0 = CameraModel(CameraModel::Type::kRadtan, x0, 752, 480);
+  rig.cam1 = CameraModel(CameraModel::Type::kRadtan, x1, 752, 480);
+  rig.T_c1_c0 = Sophus::SE3d(Sophus::SO3d::exp(Eigen::Vector3d(-0.014091, 0.000360, -0.002315)),
+                             Eigen::Vector3d(-0.110074, 0.000399, -0.000854));
+  return rig;
+}
+
 // A textured plane z = Z (left camera frame) rendered through both cameras.  The texture is
 // smooth noise on a 2 mm grid (blurred over ~12 mm, about 1.5 px at 1.5 m), sampled
 // bilinearly, so each camera sees the same continuous surface.
@@ -82,10 +96,11 @@ struct PlaneScene {
   }
 
   [[nodiscard]] cv::Mat render(const StereoRig& rig, int i) const {
-    cv::Mat mx(512, 512, CV_32F, cv::Scalar(-1));
-    cv::Mat my(512, 512, CV_32F, cv::Scalar(-1));
-    for (int v = 0; v < 512; ++v) {
-      for (int u = 0; u < 512; ++u) {
+    const CameraModel& cam = rig.camera(i);
+    cv::Mat mx(cam.height(), cam.width(), CV_32F, cv::Scalar(-1));
+    cv::Mat my(cam.height(), cam.width(), CV_32F, cv::Scalar(-1));
+    for (int v = 0; v < cam.height(); ++v) {
+      for (int u = 0; u < cam.width(); ++u) {
         Eigen::Vector3d P;
         if (!hit(rig, i, Eigen::Vector2d(u, v), P)) continue;
         mx.at<float>(v, u) = static_cast<float>((P.x() / cell) + half);
@@ -131,10 +146,18 @@ TEST(GuidedMatcherTest, CurvePassesThroughTheTrueMatch) {
   EXPECT_LT(worst, 0.01);
 }
 
-// Matches on a textured plane rendered through both fisheye models are within 0.1 px (RMS) of
-// the true right pixel; with and without a range seed.
-TEST(GuidedMatcherTest, MatchesTexturedPlaneThroughFisheyeModels) {
-  const StereoRig rig = tumviRig();
+// Matches on a textured plane rendered through both cameras of a pair are within 0.1 px (RMS) of
+// the true right pixel; with and without a range seed, for either camera model.
+namespace {
+class GuidedMatcherRigs : public ::testing::TestWithParam<CameraModel::Type> {};
+}  // namespace
+
+INSTANTIATE_TEST_SUITE_P(FisheyeAndRadtan, GuidedMatcherRigs,
+                         ::testing::Values(CameraModel::Type::kEquidistant,
+                                           CameraModel::Type::kRadtan));
+
+TEST_P(GuidedMatcherRigs, MatchesTexturedPlane) {
+  const StereoRig rig = GetParam() == CameraModel::Type::kRadtan ? eurocRig() : tumviRig();
   const PlaneScene scene(rig);
   std::vector<Eigen::Vector2d> left_px;
   std::vector<Eigen::Vector2d> truth;
@@ -304,19 +327,12 @@ TEST(StereoTrackerRetry, RangelessTracksSearchEveryNthFrame) {
   const StereoRig rig = tumviRig();
   const PlaneScene scene(rig);
   const cv::Mat blank(scene.right.size(), CV_8U, cv::Scalar(0));  // nothing to match
-  const ekf_vio::StereoCamera cam{.fx = 190.97,
-                                  .fy = 190.97,
-                                  .cx = 254.93,
-                                  .cy = 256.90,
-                                  .baseline = 0.101,
-                                  .T_cam_imu = Sophus::SE3d()};
   ekf_vio::StereoTracker::Params p;
   p.stereo_retry_interval = 5;
-  ekf_vio::StereoTracker tracker(cam, p);
+  ekf_vio::StereoTracker tracker(rig, p);
   std::vector<int> skipped;
   std::vector<int> mono;
   for (int k = 0; k < 7; ++k) {
-    tracker.setRig(rig, nullptr);
     const auto features = tracker.track(scene.left, blank);
     skipped.push_back(tracker.lastStats().stereo_skipped);
     mono.push_back(tracker.lastStats().mono);

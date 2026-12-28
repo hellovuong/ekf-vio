@@ -19,7 +19,7 @@ the current accuracy is in [benchmarks.md](benchmarks.md).
 - [12. Numerical Safeguards](#12-numerical-safeguards)
 - [13. Online Calibration and Time Offset](#13-online-calibration-and-time-offset)
 - [14. IMU Intrinsics: Results](#14-imu-intrinsics-results)
-- [15. Fisheye Front End](#15-fisheye-front-end)
+- [15. Raw-Image Front End](#15-raw-image-front-end)
 - [16. Open Findings](#16-open-findings)
 - [17. Motion Prior for the Tracker](#17-motion-prior-for-the-tracker)
 - [18. Keypoint Distribution](#18-keypoint-distribution)
@@ -45,8 +45,8 @@ The architecture is a **tightly-coupled error-state Kalman filter** over a windo
 - The *error state* (small perturbation δx) is kept Gaussian and propagated linearly.
 - The covariance P lives entirely in error-state space: 18 dimensions for the IMU state, plus
   optional IMU intrinsics (15), camera calibration (29), the clones and the landmarks (section 1).
-- Both cameras go through one interface (`CameraModel`: rectified pinhole or raw equidistant
-  fisheye) and one rig (`StereoRig`: left camera ← IMU, right ← left), see section 8.
+- Both cameras go through one interface (`CameraModel`: pinhole with radial-tangential
+  distortion, or equidistant fisheye; raw images) and one rig (`StereoRig`: left camera ← IMU, right ← left), see section 8.
 
 ---
 
@@ -549,9 +549,7 @@ World (w) ←── T_wb ── Body/IMU (I) ←── T_C0_I ── Left camera
 | `T_C0_I = (R_CI, p_CI)` | left camera ← IMU | `StereoRig`, calibration states `θ_CI, p_CI` |
 | `T_C1_C0 = (R_S, p_S)` | right camera ← left camera | `StereoRig`, calibration states `θ_S, p_S` |
 
-For fisheye input (TUM-VI) both rig transforms come from the config: `T_C0_I = T_BS0⁻¹` and
-`T_C1_C0 = T_BS1⁻¹ T_BS0`. For a rectified pinhole pair (EuRoC) the runner builds the rig of the
-rectified cameras: `T_C0_I` from the rectification, `R_S = I` and `p_S = (−b, 0, 0)`. The filter
+Both rig transforms come from the config: `T_C0_I = T_BS0⁻¹` and `T_C1_C0 = T_BS1⁻¹ T_BS0`. The filter
 updates either when its block is `estimate` (section 13).
 
 **Rigid body.** The right camera ← IMU transform is not a state of its own: it is
@@ -571,16 +569,33 @@ p_C1 = R_S p_C0 + p_S
 
 ## 8. Camera Models and the Stereo Measurement
 
-Each camera has a `CameraModel` with intrinsics `ξ = [fx, fy, cx, cy, k1, k2, k3, k4]`.
-For a point `p = [x, y, z]ᵀ` in that camera:
+Each camera has a `CameraModel` with intrinsics `ξ = [fx, fy, cx, cy, d1, d2, d3, d4]`, the last four
+being `[k1, k2, p1, p2]` or `[k1, k2, k3, k4]`. For a point `p = [x, y, z]ᵀ` in that camera:
 
 ```
-Pinhole (rectified):  u = fx·x/z + cx,   v = fy·y/z + cy                 (k1..k4 unused)
+Radtan (pinhole with radial-tangential distortion, EuRoC):
+  m = (x/z, y/z),  r² = ‖m‖²,  ρ = 1 + k1r² + k2r⁴
+  a = m_x ρ + 2 p1 m_x m_y + p2 (r² + 2m_x²)
+  b = m_y ρ + p1 (r² + 2m_y²) + 2 p2 m_x m_y
+  u = fx·a + cx,   v = fy·b + cy
 
-Equidistant fisheye (Kannala-Brandt, raw TUM-VI):
+Equidistant fisheye (Kannala-Brandt, TUM-VI):
   r = √(x² + y²),  θ = atan2(r, z),  d(θ) = θ (1 + k1θ² + k2θ⁴ + k3θ⁶ + k4θ⁸)
   u = fx·d·x/r + cx,   v = fy·d·y/r + cy
 ```
+
+The radtan Jacobian is a product. With `s = 2k1 + 4k2r²` (so that `∂ρ/∂m = s m`),
+
+```
+∂(u, v)/∂p = diag(fx, fy) · D · [ I₂  −m ] / z
+
+D = ∂(a, b)/∂m = [ ρ + s m_x² + 2p1 m_y + 6p2 m_x     s m_x m_y + 2p1 m_x + 2p2 m_y  ]
+                 [ s m_x m_y + 2p1 m_x + 2p2 m_y      ρ + s m_y² + 6p1 m_y + 2p2 m_x ]
+```
+
+The inverse has no closed form: `unproject` solves `(a, b)(m) = ((u − cx)/fx, (v − cy)/fy)` by Newton with `D`.
+Far from the axis the polynomial turns around (`d(rρ)/dr = ρ + s r² ≤ 0`) and points outside the field of view
+would land inside the image, so the model refuses them. With zero distortion this is the ideal pinhole camera.
 
 The fisheye Jacobian, with `ρ² = r² + z²`, `d' = 1 + 3k1θ² + 5k2θ⁴ + 7k3θ⁶ + 9k4θ⁸` and
 `A = d'z/(r²ρ²) − d/r³`:
@@ -600,7 +615,7 @@ points beyond `max_theta` or where `d(θ)` stops increasing, so `unproject` has 
 z_l = π₀(p_C0),     z_r = π₁(p_C1)          (frames of section 7)
 ```
 
-each row with noise `σ = sigma_pixel`. A feature without a right match (fisheye input, section
+each row with noise `σ = sigma_pixel`. A feature without a right match (section
 15) is a left-only observation with the 2 rows `z_l`.
 
 The earlier model used 3 rows, `[u_l, v_l, u_r]`, and assumed `v_r = v_l`. That holds only for a
@@ -610,15 +625,9 @@ between the cameras (the 4-row filter splits it into mean `v` residuals of +0.12
 `v_r` residual in the rooms drops from 0.10–0.16 px to 0.003–0.015 px. The cost is in section 16: the left and right vertical
 errors are correlated, while the model treats the 4 rows as independent.
 
-**Stereo triangulation** of a rectified pair, used as the initial guess:
-
-```
-d = u_l − u_r,   Z = fx·b/d,   X = (u_l − cx)·Z/fx,   Y = (v_l − cy)·Z/fy
-```
-
-For the fisheye pair the guided matcher (section 15) returns the inverse range `λ` of the curve
-point nearest the match, and the initial point is `b/λ` on the left ray `b` (3 m for a left-only
-feature). In both cases the filter re-triangulates over the whole track (section 10.2).
+**Stereo triangulation**, used as the initial guess: the guided matcher (section 15) returns the inverse
+range `λ` of the curve point nearest the match, and the initial point is `b/λ` on the left ray `b` (3 m for a
+left-only feature). The filter re-triangulates over the whole track (section 10.2).
 
 ---
 
@@ -675,7 +684,7 @@ Limits of the parallax rule:
 
 - It is a prediction from the estimated translation and the stereo depth, not a measured image motion. Drift of
   the velocity adds to `t_FK` and can create extra keyframes.
-- `f` is `fx` for both image axes. The rectified cameras of TUM-VI and EuRoC have fx ≈ fy.
+- `f` is `fx` for both image axes. The cameras of TUM-VI and EuRoC have fx ≈ fy.
 - When the camera moves forward, points near the centre of the image hardly shift, so the median stays small.
   There the field-of-view rule does the work.
 
@@ -1861,14 +1870,14 @@ config because it models a measured effect; neither a gain nor a loss of accurac
 
 ---
 
-## 15. Fisheye Front End
+## 15. Raw-Image Front End
 
-With `model: equidistant` (`config/tumvi_room.yaml`) the runner skips rectification and the
-tracker works on the raw images with the `StereoRig` of the filter. TUM-VI runs only this way;
-the rectified path remains for EuRoC, whose radtan pinhole cameras the runner rectifies itself.
+The tracker works on the raw images with the `StereoRig` of the filter. Only the camera model of the config
+(`model: radtan` for EuRoC, `model: equidistant` for TUM-VI) tells the two apart: nothing is rectified, so no
+image is resampled before matching and an estimated left-right transform takes effect in the next frame.
 
 **Detection** keeps to the rays within `tracker.max_detect_theta` of the optical axis: 1.2 rad
-(69°) in the TUM-VI config, chosen on the rooms against 57° and 83°.
+(69°), chosen on the TUM-VI rooms against 57° and 83°. The EuRoC images end at about 50°.
 
 **Left-to-right matching on the epipolar curve** (`guided_matcher`). A left pixel has the unit ray
 `b = π₀⁻¹(u_l)`. The point at inverse range `λ` on it is `b/λ` in the left camera and
@@ -1878,7 +1887,7 @@ the rectified path remains for EuRoC, whose radtan pinhole cameras the runner re
 c(λ) = π₁(R_S b + λ p_S),     λ ∈ [0, 1/r_min]      (λ = 0: at infinity)
 ```
 
-For a rectified pair `c` is the image row; for the fisheye pair it is a curve. The matcher
+For an ideal rectified pair `c` would be the image row; through a real lens it is a curve. The matcher
 
 1. seeds `λ` from the feature's range, predicted to this frame (section 19; a search ±30 % around it
    follows only if that fails), or else takes the best ZNCC along `c`, sampled at most 1 px apart;
@@ -1895,12 +1904,18 @@ left-right transform. The gate widens while the transform is uncertain and never
 1 px, so a confidently wrong transform cannot starve itself of the matches that would correct it.
 This is where the estimated left-right transform is used for matching.
 
-On a textured plane rendered through both fisheye models the matcher is accurate to 0.06 px RMS,
+The gate needs a transform that is right to about a pixel. The calibration of the EuRoC data set is not in the V2
+recordings: the filter finds the left-right rotation 3.7 mrad about the baseline away from it, the same in V2_01
+and V2_02, which moves the right pixel by `f δθ` = 458 · 0.0037 = 1.7 px across the curve. With the transform
+fixed 9 % of the V2_01 features pass, with `stereo_extrinsics: estimate` 80 %: the prior (`σ_θ` = 2 mrad) opens
+the gate to about 3 px at the start and it closes as the estimate settles.
+
+On a textured plane rendered through both cameras of the TUM-VI pair the matcher is accurate to 0.06 px RMS,
 and the curve passes within 8×10⁻⁵ px of the true match for 100 random depths. On TUM-VI 94–97 % of
 room features and 86.5 % on magistrale 2 get a right match. The others stay as left-only features
 (2 rows, section 8). The fisheye front end takes 5.7 ms per frame.
 
-**Outlier rejection** in `config/tumvi_room.yaml` is now the edge-weighted gate of section 19. Its
+**Outlier rejection** is now the edge-weighted gate of section 19. Its
 fallback, and the only test when these results were measured, is an essential-matrix RANSAC on normalised coordinates `(x/z, y/z)` of the
 rays. A pixel error grows there by about `1/cos²θ`, so the 1 px threshold is stricter off-axis:
 on synthetic rays it keeps 85 % of inliers at 45–60°, 52 % at 60–75° and 25 % at 75–78°. An angular
@@ -2028,7 +2043,7 @@ late: no prior). Both poses come from the same estimate, so the relative motion 
 only. The prediction integrates the mean only (`ImuPropagator::propagateMean`, the nominal part of
 the same RK4 step without Φ, Q_d and Γ).
 
-**Epipolar-arc gate (`gate: true`; on for TUM-VI, off for EuRoC).** A static point seen along `b` must appear in the
+**Epipolar-arc gate (`gate: true` in the shipped configs).** A static point seen along `b` must appear in the
 new frame on the arc of directions
 
 ```
@@ -2074,7 +2089,7 @@ the image stayed empty until the count halved.
 
 **Grid detection** (`tracker.grid`). Every frame the image is divided into 24 px cells. FAST runs
 with a low threshold (7), so that weak-texture cells have candidates, outside an 8 px disc around
-every tracked point and inside the fisheye detection mask. Corners are taken best first in two
+every tracked point and inside the detection mask. Corners are taken best first in two
 passes: first the best corner of every cell without a feature, then further corners up to
 `max_per_cell` = 2 per cell until `max_features`, each at least 8 px from every other point.
 
@@ -2221,8 +2236,9 @@ standard errors, noise); they are for speed. The accuracy gain is the gate's. Al
 from one recording per sequence, so the spreads measure sensitivity to the start frame, not
 variation across recordings.
 
-EuRoC keeps RANSAC (`gate: false`): its pinhole images have no fisheye edge, and with the plane
-gate V1_01 / V1_02 are 0.053 / 0.035 m against 0.051 / 0.034 m with RANSAC.
+EuRoC kept RANSAC at this stage, on rectified images (V1_01 / V1_02 with the plane gate 0.053 / 0.035 m, with
+RANSAC 0.051 / 0.034 m). It now runs on the raw images with the same tracker settings as TUM-VI, this gate
+included ([results](benchmarks.md#euroc-one-path-with-tum-vi)).
 
 ## 20. ECC Patch Alignment
 

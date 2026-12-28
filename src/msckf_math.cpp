@@ -136,7 +136,7 @@ bool linearizeRig(const StereoRig& rig, const Sophus::SE3d& T_wb, const Eigen::V
   // Current estimates: residual, J_π and the calibration factors
   const Eigen::Vector3d p_I = T_wb.inverse() * p_f;
   const Eigen::Vector3d p_c0 = rig.T_c0_i * p_I;
-  if (rig.cam0.type() == CameraModel::Type::kPinhole && p_c0.z() <= 1e-3) return false;
+  if (rig.cam0.type() == CameraModel::Type::kRadtan && p_c0.z() <= 1e-3) return false;
   Eigen::Vector2d uv0;
   Eigen::Matrix<double, 2, 3> J0;
   Eigen::Matrix<double, 2, 8> Jxi0;
@@ -163,7 +163,7 @@ bool linearizeRig(const StereoRig& rig, const Sophus::SE3d& T_wb, const Eigen::V
   if (!stereo) return true;
 
   const Eigen::Vector3d p_c1 = rig.T_c1_c0 * p_c0;
-  if (rig.cam1.type() == CameraModel::Type::kPinhole && p_c1.z() <= 1e-3) return false;
+  if (rig.cam1.type() == CameraModel::Type::kRadtan && p_c1.z() <= 1e-3) return false;
   Eigen::Vector2d uv1;
   Eigen::Matrix<double, 2, 3> J1;
   Eigen::Matrix<double, 2, 8> Jxi1;

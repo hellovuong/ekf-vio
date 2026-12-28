@@ -4,13 +4,20 @@
 #pragma once
 
 // ===========================================================================
-//  Camera models: one interface for the rectified pinhole pair and for the raw
-//  equidistant fisheye (Kannala-Brandt, 4 coefficients) of TUM-VI.
+//  Camera models: one interface for the raw images of a pinhole camera with
+//  radial-tangential distortion (EuRoC) and of an equidistant fisheye
+//  (Kannala-Brandt, 4 coefficients; TUM-VI).
 //
-//  Intrinsics vector ξ = [fx, fy, cx, cy, k1, k2, k3, k4] for both models; the
-//  pinhole model ignores k1..k4 (their Jacobian columns are zero).
+//  Intrinsics vector ξ = [fx, fy, cx, cy, d1, d2, d3, d4]; the last four are
+//  [k1, k2, p1, p2] (radtan) or [k1, k2, k3, k4] (equidistant).
 //
-//  Pinhole:       u = fx x/z + cx,            v = fy y/z + cy
+//  Radtan:        m = (x/z, y/z),  r² = ‖m‖²,  ρ = 1 + k1 r² + k2 r⁴
+//                 a = mx ρ + 2 p1 mx my + p2 (r² + 2 mx²)
+//                 b = my ρ + p1 (r² + 2 my²) + 2 p2 mx my
+//                 u = fx a + cx,              v = fy b + cy
+//  Without distortion it is the pinhole camera.  Its Jacobian is that of (a, b)
+//  with respect to m times ∂m/∂p = [I, −m]/z.
+//
 //  Equidistant:   r = √(x² + y²),  θ = atan2(r, z),
 //                 d(θ) = θ (1 + k1 θ² + k2 θ⁴ + k3 θ⁶ + k4 θ⁸)
 //                 u = fx d x/r + cx,          v = fy d y/r + cy
@@ -32,18 +39,19 @@ namespace ekf_vio {
 
 class CameraModel {
  public:
-  enum class Type : std::uint8_t { kPinhole, kEquidistant };
-  using Intrinsics = Eigen::Matrix<double, 8, 1>;  // fx, fy, cx, cy, k1..k4
+  enum class Type : std::uint8_t { kRadtan, kEquidistant };
+  using Intrinsics = Eigen::Matrix<double, 8, 1>;  // fx, fy, cx, cy, 4 distortion
   static constexpr int kNumIntrinsics = 8;
 
   CameraModel() = default;
   CameraModel(Type type, Intrinsics xi, int width, int height)
       : type_(type), xi_(std::move(xi)), width_(width), height_(height) {}
 
+  // Without distortion
   static CameraModel pinhole(double fx, double fy, double cx, double cy, int width, int height) {
     Intrinsics xi;
     xi << fx, fy, cx, cy, 0.0, 0.0, 0.0, 0.0;
-    return {Type::kPinhole, xi, width, height};
+    return {Type::kRadtan, xi, width, height};
   }
 
   [[nodiscard]] Type type() const { return type_; }
@@ -54,8 +62,9 @@ class CameraModel {
   // Largest angle from the optical axis that the fisheye model accepts [rad]
   void setMaxTheta(double theta) { max_theta_ = theta; }
 
-  // Pixel of the camera-frame point p.  Returns false if p cannot be projected (behind a
-  // pinhole camera, or beyond max_theta / where d(θ) stops increasing for the fisheye).
+  // Pixel of the camera-frame point p.  Returns false if p cannot be projected (radtan:
+  // behind the camera, or where the distorted radius stops increasing; fisheye: beyond max_theta,
+  // or where d(θ) stops increasing).
   // J_p (2×3) = ∂uv/∂p and J_xi (2×8) = ∂uv/∂ξ when not null.
   bool project(const Eigen::Vector3d& p, Eigen::Vector2d& uv,
                Eigen::Matrix<double, 2, 3>* J_p = nullptr,
@@ -72,7 +81,7 @@ class CameraModel {
   }
 
  private:
-  Type type_ = Type::kPinhole;
+  Type type_ = Type::kRadtan;
   Intrinsics xi_ = Intrinsics::Zero();
   int width_ = 0;
   int height_ = 0;

@@ -47,10 +47,22 @@ double patchZncc(const cv::Mat& a, const cv::Point2f& p, const cv::Mat& b, const
 }  // namespace
 
 // ---------------------------------------------------------------------------
-StereoTracker::StereoTracker(StereoCamera cam, const Params& p)
-    : cam_(std::move(cam)),
+StereoTracker::StereoTracker(StereoRig rig, const Params& p)
+    : rig_(std::move(rig)),
       params_(p),
-      fast_detector_(cv::FastFeatureDetector::create(p.grid.fast_threshold)) {}
+      fast_detector_(cv::FastFeatureDetector::create(p.grid.fast_threshold)) {
+  // Detect only where the ray is within max_detect_theta of the optical axis
+  const CameraModel& cam = rig_.cam0;
+  detection_mask_ = cv::Mat::zeros(cam.height(), cam.width(), CV_8U);
+  const double cos_max = std::cos(params_.max_detect_theta);
+  for (int v = 0; v < cam.height(); ++v) {
+    for (int u = 0; u < cam.width(); ++u) {
+      Eigen::Vector3d r;
+      if (cam.unproject(Eigen::Vector2d(u, v), r) && r.z() / r.norm() >= cos_max)
+        detection_mask_.at<uchar>(v, u) = 255;
+    }
+  }
+}
 
 // ---------------------------------------------------------------------------
 std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat& img_right) {
@@ -70,7 +82,7 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
   // Left image: the points of the previous frame, then new corners where they are missing
   const std::optional<Sophus::SE3d> prior = std::exchange(prior_, std::nullopt);
   TemporalTracks tracks;
-  if (!prev_pyramid_.empty() && !prev_pts_.empty()) tracks = trackTemporal(img_left.size(), prior);
+  if (!prev_pyramid_.empty() && !prev_pts_.empty()) tracks = trackTemporal(prior);
   LeftPoints points = keepTracked(tracks);
   carryReferences(prior, points);
   const std::vector<cv::Point2f> corners = detectGrid(img_left, points);
@@ -85,11 +97,10 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
   }
 
   // Right image
-  std::vector<Feature> features = rig_ ? matchFisheye(*rig_, img_left, img_right, points)
-                                       : matchRectified(img_left, img_right, points);
+  std::vector<Feature> features = matchRight(img_left, img_right, points);
   stats_.output = static_cast<int>(features.size());
 
-  if (rig_ && params_.reference.enabled) addReferences(img_left, features);
+  if (params_.reference.enabled) addReferences(img_left, features);
 
   std::swap(prev_pyramid_, cur_pyramid_);
   prev_pts_.clear();
@@ -164,9 +175,9 @@ StereoTracker::Flow StereoTracker::opticalFlow(const CameraModel& cam,
 }
 
 StereoTracker::TemporalTracks StereoTracker::trackTemporal(
-    const cv::Size& size, const std::optional<Sophus::SE3d>& prior) {
+    const std::optional<Sophus::SE3d>& prior) {
   EASY_FUNCTION(profiler::colors::Blue);
-  const CameraModel cam = leftCamera(size);
+  const CameraModel& cam = rig_.cam0;
   on_reference_.clear();
   const auto full_flow = [&] {
     return opticalFlow(cam, {}, params_.lk_win_size, params_.lk_max_level);
@@ -183,7 +194,7 @@ StereoTracker::TemporalTracks StereoTracker::trackTemporal(
   const Prediction predicted = predictWithPrior(cam, *prior);
   std::vector<cv::Point2f> start = predicted.px;
   std::vector<uchar> found;
-  if (rig_ && params_.reference.enabled) found = matchReferences(cam, *prior, start);
+  if (params_.reference.enabled) found = matchReferences(cam, *prior, start);
   auto [px, ok] = opticalFlow(cam, std::move(start), params_.prior.lk_win_size,
                               std::min(params_.prior.lk_max_level, params_.lk_max_level), found);
   if (!found.empty()) refineOnReferences(cam, *prior, found, ok, px);
@@ -371,57 +382,6 @@ StereoTracker::LeftPoints StereoTracker::keepTracked(const TemporalTracks& track
 }
 
 // ---------------------------------------------------------------------------
-// Rectified pair: match along the row and triangulate from the disparity
-// ---------------------------------------------------------------------------
-std::vector<Feature> StereoTracker::matchRectified(const cv::Mat& left, const cv::Mat& right,
-                                                   const LeftPoints& points) {
-  EASY_FUNCTION(profiler::colors::Blue);
-  std::vector<cv::Point2f> right_px;
-  std::vector<uchar> matched;
-  matchZncc(left, right, points.px, right_px, matched);
-  if (saveDebugImage()) saveStereoImage(left, right, points.px, right_px, matched);
-
-  std::vector<Feature> out;
-  std::unordered_map<int, double> next_range;
-  for (const auto& [px, id, origin, px_r, ok] :
-       std::views::zip(points.px, points.ids, points.origins, right_px, matched)) {
-    if (ok == 0) {
-      ++stats_.stereo_failed;
-      record(id, origin, px, PointOutcome::kStereoFailed);
-      continue;
-    }
-    // The left pixel is to the right of the right one
-    const double u_l = px.x;
-    const double v_l = px.y;
-    const double u_r = px_r.x;
-    const double disparity = u_l - u_r;
-    if (disparity < params_.min_disparity || disparity > params_.max_disparity) {
-      ++stats_.disparity_failed;
-      record(id, origin, px, PointOutcome::kDisparityFailed);
-      continue;
-    }
-    const Eigen::Vector3d p_c = triangulate(u_l, v_l, u_r);
-    if (p_c.z() < 0.2 || p_c.z() > 30.0) {
-      ++stats_.depth_failed;
-      record(id, origin, px, PointOutcome::kDepthFailed);
-      continue;
-    }
-    const Feature& f = out.emplace_back(Feature{.id = id >= 0 ? id : next_id_++,
-                                                .u_l = u_l,
-                                                .v_l = v_l,
-                                                .u_r = u_r,
-                                                .v_r = px_r.y,
-                                                .p_c = p_c});
-    next_range[f.id] = 1.0 / p_c.norm();
-    record(f.id, origin, px, id >= 0 ? PointOutcome::kTracked : PointOutcome::kNew);
-  }
-  inv_range_ = std::move(next_range);
-  get_logger()->debug("[Tracker] stereo: {} ok, {} unmatched, {} disparity, {} depth", out.size(),
-                      stats_.stereo_failed, stats_.disparity_failed, stats_.depth_failed);
-  return out;
-}
-
-// ---------------------------------------------------------------------------
 namespace {
 // Smaller eigenvalue of the 2×2 gradient matrix G = Σ ∇I ∇Iᵀ over a 7×7 window (Shi-Tomasi).
 // It bounds the sub-pixel error of the patch aligner, whose covariance is σ² G⁻¹.
@@ -471,9 +431,7 @@ std::vector<cv::Point2f> StereoTracker::detectGrid(const cv::Mat& img,
            static_cast<std::size_t>(cx);
   };
 
-  cv::Mat mask = circle_mask_.empty() || circle_mask_.size() != img.size()
-                     ? cv::Mat(cv::Mat::ones(img.size(), CV_8U) * 255)
-                     : circle_mask_.clone();
+  cv::Mat mask = detection_mask_.clone();
   std::vector<int> occupied(static_cast<std::size_t>(gw) * static_cast<std::size_t>(gh), 0);
   const int radius = static_cast<int>(std::ceil(gp.min_distance));
   for (const auto& p : tracked) {
@@ -518,7 +476,7 @@ std::vector<cv::Point2f> StereoTracker::detectGrid(const cv::Mat& img,
   };
 
   std::vector<cv::Point2f> corners;
-  if (rig_ && gp.by_information) {
+  if (gp.by_information) {
     std::vector<FeatureSelector::Known> known;
     for (const auto& [px, id] : std::views::zip(tracked, points.ids)) {
       // A negative entry is a stereo match too far to give a range: far, not unknown
@@ -537,7 +495,7 @@ std::vector<cv::Point2f> StereoTracker::detectGrid(const cv::Mat& img,
       keepDistance(p);
       return true;
     };
-    FeatureSelector selector(rig_->cam0, known);
+    FeatureSelector selector(rig_.cam0, known);
     for (const std::size_t i : selector.select(candidates, need, occupied, accept))
       corners.push_back(kps[i].pt);
     return corners;
@@ -560,119 +518,8 @@ std::vector<cv::Point2f> StereoTracker::detectGrid(const cv::Mat& img,
 }
 
 // ---------------------------------------------------------------------------
-void StereoTracker::matchZncc(const cv::Mat& left, const cv::Mat& right,
-                              const std::vector<cv::Point2f>& left_pts,
-                              std::vector<cv::Point2f>& right_pts,
-                              std::vector<uchar>& status) const {
-  EASY_FUNCTION(profiler::colors::Blue);
-  status.assign(left_pts.size(), 0);
-  right_pts.assign(left_pts.size(), cv::Point2f(0.0f, 0.0f));
-
-  const int win_size = 11;
-  const int half_win = win_size / 2;
-  constexpr float kMinNCC = 0.85f;  // ZNCC acceptance threshold (illumination-invariant)
-
-  for (size_t i = 0; i < left_pts.size(); ++i) {
-    const float lx = left_pts[i].x;
-    const float ly = left_pts[i].y;
-
-    const int u_L = static_cast<int>(std::round(lx));
-    const int v_L = static_cast<int>(std::round(ly));
-
-    if (u_L < half_win || u_L >= left.cols - half_win || v_L < half_win ||
-        v_L >= left.rows - half_win)
-      continue;
-
-    // 1. Left patch
-    const cv::Mat patch_L = left(cv::Rect(u_L - half_win, v_L - half_win, win_size, win_size));
-
-    // 2. 1D search strip: tight window [u_L - stereo_search_radius, u_L] rather than the full
-    // disparity range.
-    const int x_start = std::max(half_win, u_L - params_.stereo_search_radius);
-    const int strip_w = u_L - x_start + 1;  // number of candidate positions
-
-    if (strip_w < 1) continue;
-
-    // Build the right search strip: 1 row tall, strip_w + win_size - 1 wide
-    const cv::Mat strip =
-        right(cv::Rect(x_start - half_win, v_L - half_win, strip_w + win_size - 1, win_size));
-
-    // cv::matchTemplate with CCOEFF_NORMED = ZNCC: illumination-invariant, score in [-1, 1]
-    cv::Mat response;
-    cv::matchTemplate(strip, patch_L, response, cv::TM_CCOEFF_NORMED);
-    // response is 1 × strip_w
-
-    double max_val{};
-    cv::Point max_loc;
-    cv::minMaxLoc(response, nullptr, &max_val, nullptr, &max_loc);
-
-    if (static_cast<float>(max_val) < kMinNCC) continue;
-
-    // 3. Parabolic sub-pixel refinement on the NCC response curve
-    auto refined_x = static_cast<float>(x_start + max_loc.x);
-    const int col = max_loc.x;
-    if (col > 0 && col < response.cols - 1) {
-      const float r_m1 = response.at<float>(0, col - 1);
-      const float r_0 = response.at<float>(0, col);
-      const float r_p1 = response.at<float>(0, col + 1);
-      const float denom = 2.0f * (r_m1 - (2.0f * r_0) + r_p1);
-      if (std::abs(denom) > 1e-5f) {
-        refined_x += (r_m1 - r_p1) / denom;  // NCC: higher is better, same parabola formula
-      }
-    }
-
-    // The template was cut at the rounded left pixel u_L, so refined_x matches u_L, not lx.
-    // Carry the left sub-pixel part over; without it the disparity error is ~0.3 px RMS.
-    refined_x += lx - static_cast<float>(u_L);
-    right_pts[i] = cv::Point2f(refined_x, ly);
-    status[i] = 1;
-  }
-
-  // 4. Two-dimensional Lucas-Kanade refinement from the ZNCC match, on the full-resolution
-  //    images.  It measures v_r, which the row search cannot (a real pair is not exactly
-  //    row-aligned: TUM-VI has a 0.25 px offset), and removes the bias of the parabola through
-  //    three ZNCC samples.  A refinement that fails or moves more than one pixel keeps the
-  //    ZNCC match.
-  std::vector<cv::Point2f> l_in;
-  std::vector<cv::Point2f> r_in;
-  std::vector<std::size_t> which;
-  for (std::size_t i = 0; i < left_pts.size(); ++i) {
-    if (!status[i]) continue;
-    l_in.push_back(left_pts[i]);
-    r_in.push_back(right_pts[i]);
-    which.push_back(i);
-  }
-  if (l_in.empty()) return;
-  std::vector<cv::Point2f> r_out = r_in;
-  std::vector<uchar> ok;
-  std::vector<float> err;
-  const cv::TermCriteria criteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 20, 0.001);
-  cv::calcOpticalFlowPyrLK(left, right, l_in, r_out, ok, err, cv::Size(win_size, win_size), 0,
-                           criteria, cv::OPTFLOW_USE_INITIAL_FLOW);
-  for (std::size_t k = 0; k < which.size(); ++k) {
-    const cv::Point2f d = r_out[k] - r_in[k];
-    if (ok[k] && std::abs(d.x) < 1.0f && std::abs(d.y) < 1.0f) right_pts[which[k]] = r_out[k];
-  }
-}
-
-// ---------------------------------------------------------------------------
-Eigen::Vector3d StereoTracker::triangulate(double u_l, double v_l, double u_r) const {
-  // Stereo triangulation (rectified horizontal stereo):
-  const double disp = u_l - u_r;
-  const double Z = cam_.fx * cam_.baseline / disp;
-  const double X = (u_l - cam_.cx) * Z / cam_.fx;
-  const double Y = (v_l - cam_.cy) * Z / cam_.fy;
-  return {X, Y, Z};
-}
-
-// ---------------------------------------------------------------------------
 // Motion prior (frontend stage 1)
 // ---------------------------------------------------------------------------
-CameraModel StereoTracker::leftCamera(const cv::Size& size) const {
-  if (rig_) return rig_->cam0;
-  return CameraModel::pinhole(cam_.fx, cam_.fy, cam_.cx, cam_.cy, size.width, size.height);
-}
-
 // û = π(R b + λ t) for a point at inverse range λ on the unit ray b of the previous pixel.
 // A track without a range uses the median of the others (all ranges unknown: λ = 0, rotation
 // only); a prediction that leaves the image falls back to rotation only, then to the
@@ -753,66 +600,8 @@ int StereoTracker::gateWithPrior(const CameraModel& cam, const Sophus::SE3d& T,
 }
 
 // ---------------------------------------------------------------------------
-void StereoTracker::rejectOutliers(const std::vector<cv::Point2f>& prev,
-                                   const std::vector<cv::Point2f>& curr,
-                                   std::vector<uchar>& status) const {
-  EASY_FUNCTION(profiler::colors::Blue);
-  if (rig_) {
-    rejectOutliersOnRays(*rig_, prev, curr, status);
-    return;
-  }
-  std::vector<cv::Point2f> p_in;
-  std::vector<cv::Point2f> c_in;
-  for (size_t i = 0; i < status.size(); ++i) {
-    if (status[i]) {
-      p_in.push_back(prev[i]);
-      c_in.push_back(curr[i]);
-    }
-  }
-
-  // min 5 pts for finding E
-  if (p_in.size() < 5) return;
-
-  const cv::Mat K =
-      cv::Mat(cv::Matx33d(cam_.fx, 0.0, cam_.cx, 0.0, cam_.fy, cam_.cy, 0.0, 0.0, 1.0));
-  std::vector<uchar> ransac_status;
-  cv::findEssentialMat(p_in, c_in, K, cv::RANSAC, 0.99, params_.ransac_thresh_px, ransac_status);
-
-  // Map ransac_status back to full status vector
-  int idx = 0;
-  for (auto& s : status) {
-    if (s) {
-      s = ransac_status[idx++];
-    }
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Fisheye mode (sensor model, stage 5)
-// ---------------------------------------------------------------------------
-void StereoTracker::setRig(const StereoRig& rig, const Eigen::Matrix<double, 6, 6>* P_S) {
-  const bool first = !rig_;
-  rig_ = rig;
-  P_S_.reset();
-  if (P_S != nullptr) P_S_ = *P_S;
-  if (first || circle_mask_.empty()) {
-    // Detect only where the ray is within max_detect_theta of the optical axis
-    const int w = rig.cam0.width();
-    const int h = rig.cam0.height();
-    circle_mask_ = cv::Mat::zeros(h, w, CV_8U);
-    const double cos_max = std::cos(params_.max_detect_theta);
-    for (int v = 0; v < h; ++v) {
-      for (int u = 0; u < w; ++u) {
-        Eigen::Vector3d r;
-        if (rig.cam0.unproject(Eigen::Vector2d(u, v), r) && r.z() / r.norm() >= cos_max)
-          circle_mask_.at<uchar>(v, u) = 255;
-      }
-    }
-  }
-}
-
 // Essential-matrix RANSAC on normalised rays (x/z, y/z) instead of pixels: the pixel model
-// of findEssentialMat is a pinhole, which the fisheye is not.  Rays more than ~78° off the
+// of findEssentialMat is a pinhole without distortion.  Rays more than ~78° off the
 // axis (z < 0.2 of the unit ray) have no usable normalised coordinates and are kept.
 // Known limitation: in x/z a pixel error grows as 1/cos²θ, so the threshold is in effect
 // stricter off-axis (on synthetic rays with 0.3 px noise and a 1 px threshold it keeps 85 % of
@@ -821,9 +610,11 @@ void StereoTracker::setRig(const StereoRig& rig, const Eigen::Matrix<double, 6, 
 // the end yaw error (2.3° → 4.5°, ATE 1.37 → 2.22 m).  Edge tracks seem to carry a
 // systematic error that this gate happens to filter; fix that first (camera model or
 // per-angle noise) before making the gate uniform.
-void StereoTracker::rejectOutliersOnRays(const StereoRig& rig, const std::vector<cv::Point2f>& prev,
-                                         const std::vector<cv::Point2f>& curr,
-                                         std::vector<uchar>& status) const {
+void StereoTracker::rejectOutliers(const std::vector<cv::Point2f>& prev,
+                                   const std::vector<cv::Point2f>& curr,
+                                   std::vector<uchar>& status) const {
+  EASY_FUNCTION(profiler::colors::Blue);
+  const CameraModel& cam = rig_.cam0;
   std::vector<cv::Point2f> p_in;
   std::vector<cv::Point2f> c_in;
   std::vector<std::size_t> idx;
@@ -831,8 +622,8 @@ void StereoTracker::rejectOutliersOnRays(const StereoRig& rig, const std::vector
     if (!status[i]) continue;
     Eigen::Vector3d a;
     Eigen::Vector3d b;
-    if (!rig.cam0.unproject(Eigen::Vector2d(prev[i].x, prev[i].y), a) ||
-        !rig.cam0.unproject(Eigen::Vector2d(curr[i].x, curr[i].y), b)) {
+    if (!cam.unproject(Eigen::Vector2d(prev[i].x, prev[i].y), a) ||
+        !cam.unproject(Eigen::Vector2d(curr[i].x, curr[i].y), b)) {
       status[i] = 0;
       continue;
     }
@@ -843,7 +634,7 @@ void StereoTracker::rejectOutliersOnRays(const StereoRig& rig, const std::vector
   }
   if (p_in.size() < 5) return;
   std::vector<uchar> inl;
-  const double f = rig.cam0.intrinsics()(0);
+  const double f = cam.intrinsics()(0);
   cv::findEssentialMat(p_in, c_in, cv::Mat::eye(3, 3, CV_64F), cv::RANSAC, 0.99,
                        params_.ransac_thresh_px / f, inl);
   if (inl.size() != idx.size()) return;
@@ -851,8 +642,11 @@ void StereoTracker::rejectOutliersOnRays(const StereoRig& rig, const std::vector
     status[idx[k]] = inl[k];
 }
 
-std::vector<Feature> StereoTracker::matchFisheye(const StereoRig& rig, const cv::Mat& left,
-                                                 const cv::Mat& right, const LeftPoints& points) {
+// ---------------------------------------------------------------------------
+// Left to right, along the epipolar curve
+// ---------------------------------------------------------------------------
+std::vector<Feature> StereoTracker::matchRight(const cv::Mat& left, const cv::Mat& right,
+                                               const LeftPoints& points) {
   EASY_FUNCTION(profiler::colors::Blue);
   const auto& left_pts = points.px;
   const auto& ids = points.ids;
@@ -892,19 +686,29 @@ std::vector<Feature> StereoTracker::matchFisheye(const StereoRig& rig, const cv:
       static_cast<int>(cur_pyramid_.size()) / 2 > params_.guided.lk_levels &&
       params_.lk_win_size >= params_.guided.lk_win;
   const auto todo_matches = matchLeftToRight(
-      left, right, rig, todo_px, todo_seeds, P_S_ ? &*P_S_ : nullptr, params_.guided,
+      left, right, rig_, todo_px, todo_seeds, P_S_ ? &*P_S_ : nullptr, params_.guided,
       left_pyramid_ok ? &cur_pyramid_ : nullptr, left_pyramid_ok ? &right_pyramid_ : nullptr);
   std::vector<GuidedMatch> matches(left_pts.size());
   for (std::size_t k = 0; k < todo.size(); ++k)
     matches[todo[k]] = todo_matches[k];
+  if (saveDebugImage()) {
+    std::vector<cv::Point2f> right_px;
+    std::vector<uchar> matched;
+    for (const GuidedMatch& m : matches) {
+      right_px.emplace_back(static_cast<float>(m.uv_r.x()), static_cast<float>(m.uv_r.y()));
+      matched.push_back(m.ok ? 1 : 0);
+    }
+    saveStereoImage(left, right, left_pts, right_px, matched);
+  }
   std::unordered_map<int, int> next_search;
   std::vector<Feature> out;
   std::unordered_map<int, double> next_range;
   constexpr double kDefaultRange = 3.0;  // m, triangulation seed of a left-only feature
   for (std::size_t i = 0; i < left_pts.size(); ++i) {
     Eigen::Vector3d ray;
-    if (!rig.cam0.unproject(px[i], ray)) {
-      ++stats_.stereo_failed;
+    if (!rig_.cam0.unproject(px[i], ray)) {
+      ++stats_.no_ray;
+      record(ids[i], points.origins[i], left_pts[i], PointOutcome::kNoRay);
       continue;
     }
     Feature f;
@@ -933,7 +737,8 @@ std::vector<Feature> StereoTracker::matchFisheye(const StereoRig& rig, const cv:
     } else if (const auto last = last_search_.find(f.id); last != last_search_.end()) {
       next_search[f.id] = last->second;
     }
-    record(f.id, left_pts[i], left_pts[i], PointOutcome::kTracked);
+    record(f.id, points.origins[i], left_pts[i],
+           ids[i] >= 0 ? PointOutcome::kTracked : PointOutcome::kNew);
     out.push_back(f);
   }
   inv_range_ = std::move(next_range);

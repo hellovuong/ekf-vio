@@ -52,15 +52,29 @@ TEST(ConfigTest, ShippedConfigsLoadWithoutWarning) {
     EXPECT_DOUBLE_EQ(est.shift_gate_min_range, name == "euroc.yaml" ? 0.0 : 5.0) << name;
     EXPECT_DOUBLE_EQ(ekf_vio::loadConfig(path).tracker.min_flow_zncc, 0.5) << name;
     const ekf_vio::StereoTracker::Params tracker = ekf_vio::loadConfig(path).tracker;
-    EXPECT_EQ(tracker.reference.enabled, name != "euroc.yaml") << name;
-    EXPECT_EQ(tracker.guided.align_patches, name != "euroc.yaml") << name;
-    EXPECT_EQ(tracker.grid.by_information, name != "euroc.yaml") << name;
+    EXPECT_TRUE(tracker.reference.enabled) << name;
+    EXPECT_TRUE(tracker.guided.align_patches) << name;
+    EXPECT_TRUE(tracker.grid.by_information) << name;
+    EXPECT_TRUE(tracker.prior.gate) << name;
   }
-  // TUM-VI runs on the raw fisheye images
+  // Each data set has its own camera model
+  using Model = ekf_vio::CameraModel::Type;
+  const auto euroc =
+      ekf_vio::loadConfig((std::filesystem::path(kConfigDir) / "euroc.yaml").string());
+  EXPECT_EQ(euroc.camera.cam0.model, Model::kRadtan);
+  EXPECT_EQ(euroc.camera.cam1.model, Model::kRadtan);
   const auto tumvi =
       ekf_vio::loadConfig((std::filesystem::path(kConfigDir) / "tumvi_room.yaml").string());
-  EXPECT_EQ(tumvi.camera.cam0.model, "equidistant");
-  EXPECT_EQ(tumvi.camera.cam1.model, "equidistant");
+  EXPECT_EQ(tumvi.camera.cam0.model, Model::kEquidistant);
+  EXPECT_EQ(tumvi.camera.cam1.model, Model::kEquidistant);
+}
+
+// One front end for all cameras: the tracker block of every shipped config is the same
+TEST(ConfigTest, TrackerBlockIsShared) {
+  const std::filesystem::path dir(kConfigDir);
+  const YAML::Node euroc = YAML::LoadFile((dir / "euroc.yaml").string());
+  const YAML::Node room = YAML::LoadFile((dir / "tumvi_room.yaml").string());
+  EXPECT_EQ(YAML::Dump(euroc["tracker"]), YAML::Dump(room["tracker"]));
 }
 
 // tumvi_refit.yaml is tumvi_room.yaml with another right camera: a parameter changed in one of the

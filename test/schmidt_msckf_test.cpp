@@ -28,7 +28,7 @@ namespace {
 using ekf_vio::ERR_DIM;
 using ekf_vio::ImuMat;
 using ekf_vio::ImuVec;
-using ekf_vio::StereoCamera;
+using ekf_vio::sim::StereoCamera;
 namespace msckf = ekf_vio::msckf;
 namespace sim = ekf_vio::sim;
 
@@ -74,7 +74,7 @@ std::vector<Sophus::SE3d> makePoses(int n) {
 }
 
 ekf_vio::StereoRig rigOf(const StereoCamera& cam) {
-  return ekf_vio::StereoRig::rectified(cam.fx, cam.fy, cam.cx, cam.cy, cam.baseline, cam.T_cam_imu);
+  return cam;
 }
 
 // Noise-free stereo observations of a world point from the given body poses

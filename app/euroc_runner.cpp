@@ -85,14 +85,12 @@ const char* attemptOutcome(const DynamicStart::Attempt& attempt) {
   return statusName(attempt.joint.status);
 }
 
-std::optional<StereoRig> makeFisheyeRig(const CameraConfig& config) {
-  if (config.cam0.model != "equidistant") return std::nullopt;
+StereoRig makeRig(const CameraConfig& config) {
   const auto camera = [&](const CameraIntrinsics& c) {
     CameraModel::Intrinsics xi;
     xi << c.fx, c.fy, c.cx, c.cy, c.distortion[0], c.distortion[1], c.distortion[2],
         c.distortion[3];
-    return CameraModel(CameraModel::Type::kEquidistant, xi, config.image_width,
-                       config.image_height);
+    return CameraModel(c.model, xi, config.image_width, config.image_height);
   };
   const auto pose = [](const Eigen::Matrix4d& T) {
     return Sophus::SE3d(Eigen::Quaterniond(T.topLeftCorner<3, 3>()).normalized(),
@@ -104,18 +102,6 @@ std::optional<StereoRig> makeFisheyeRig(const CameraConfig& config) {
   rig.T_c0_i = pose(config.T_BS0).inverse();
   rig.T_c1_c0 = pose(config.T_BS1).inverse() * pose(config.T_BS0);
   return rig;
-}
-
-// Pinhole view of the fisheye pair: its focal length and extrinsics, for the static start and the
-// Rerun view.  The tracker does not project with it in fisheye mode.
-StereoCamera nominalCamera(const StereoRig& rig) {
-  const auto& xi = rig.cam0.intrinsics();
-  return {.fx = xi(0),
-          .fy = xi(1),
-          .cx = xi(2),
-          .cy = xi(3),
-          .baseline = rig.T_c1_c0.translation().norm(),
-          .T_cam_imu = rig.T_c0_i};
 }
 
 StereoTracker::Params trackerParams(const Config& config, bool debug) {
@@ -143,12 +129,9 @@ EurocRunner::EurocRunner(const RunOptions& options, const Config& config, const 
       config_(config),
       reader_(reader),
       log_(get_logger()),
-      fisheye_rig_(makeFisheyeRig(config.camera)),
-      rectifier_(fisheye_rig_ ? std::nullopt : std::make_optional<StereoRectifier>(config.camera)),
-      camera_(fisheye_rig_ ? nominalCamera(*fisheye_rig_) : rectifier_->camera()),
-      estimator_(fisheye_rig_ ? SchmidtMsckf(*fisheye_rig_, config.estimator)
-                              : SchmidtMsckf(camera_, config.estimator)),
-      tracker_(camera_, trackerParams(config, options.debug)),
+      rig_(makeRig(config.camera)),
+      estimator_(rig_, config.estimator),
+      tracker_(rig_, trackerParams(config, options.debug)),
       motion_prior_(config.estimator.imu.gravity),
       sequencer_({.time_offset = [this] { return estimator_.timeOffset(); },
                   .predict =
@@ -161,9 +144,9 @@ EurocRunner::EurocRunner(const RunOptions& options, const Config& config, const 
                         updateFilter(std::move(frame), exposure_time);
                       }}),
       trajectory_("euroc_traj.csv") {
-  if (fisheye_rig_) {
-    log_->info("Raw fisheye input: equidistant pair, baseline {:.4f} m", camera_.baseline);
-  }
+  log_->info("Cameras: {} pair, baseline {:.4f} m",
+             rig_.cam0.type() == CameraModel::Type::kRadtan ? "radtan" : "equidistant",
+             rig_.T_c1_c0.translation().norm());
   trajectory_ << "# timestamp,px,py,pz,qw,qx,qy,qz\n";
   createInitializers();
   if (!options_.log_dir.empty()) {
@@ -182,7 +165,8 @@ void EurocRunner::createInitializers() {
   const InitializationConfig& init = config_.initialization;
   if (init.mode == Mode::kStatic || init.mode == Mode::kAuto) {
     StaticInitializer::Params params = init.at_rest;
-    params.focal_px = camera_.fx;  // pixels per radian at the image centre, both models
+    params.focal_px =
+        rig_.cam0.intrinsics()(0);  // pixels per radian at the image centre, both models
     static_init_.emplace(params);
     log_->info("Initialisation: from a {:.1f} s window at rest", params.window);
   }
@@ -252,35 +236,24 @@ EurocRunner::PendingFrame EurocRunner::trackFrame(const StereoImages& images) {
   const auto begin = Clock::now();
   PendingFrame frame;
   frame.stamp = images.timestamp;
-  if (fisheye_rig_) {
-    frame.left = images.left;
-    frame.right = images.right;
-    // The matcher uses the current rig estimate and its left-right covariance; before the filter
-    // starts, the calibrated rig
-    if (started_ && estimator_.calibrationDim() > 0) {
-      const Eigen::Matrix<double, 6, 6> P_S =
-          estimator_.calibrationCovariance().block<6, 6>(msckf::kCalibThetaS, msckf::kCalibThetaS);
-      tracker_.setRig(estimator_.rig(), &P_S);
-    } else {
-      tracker_.setRig(started_ ? estimator_.rig() : *fisheye_rig_, nullptr);
-    }
-  } else if (rectifier_) {
-    rectifier_->rectify(images.left, images.right, frame.left, frame.right);
+  // The matcher uses the current rig estimate and its left-right covariance; before the filter
+  // starts, the calibrated rig
+  if (started_ && estimator_.calibrationDim() > 0) {
+    const Eigen::Matrix<double, 6, 6> P_S =
+        estimator_.calibrationCovariance().block<6, 6>(msckf::kCalibThetaS, msckf::kCalibThetaS);
+    tracker_.setRig(estimator_.rig(), &P_S);
   }
-  const auto rectified = Clock::now();
-
   if (config_.motion_prior) {
     motion_prior_.setTemperatureReference(estimator_.temperatureReference());
     if (const auto prior = motion_prior_.prior(frame.stamp, estimator_.state(),
                                                estimator_.timeOffset(), estimator_.rig().T_c0_i))
       tracker_.setMotionPrior(prior->T_c1_c0, prior->dt);
   }
-  frame.features = tracker_.track(frame.left, frame.right);
+  frame.features = tracker_.track(images.left, images.right);
   motion_prior_.onTracked(frame.stamp);
   frame.track_stats = tracker_.lastStats();
   frame.point_diagnostics = tracker_.lastDiagnostics();
-  frame.rectify = rectified - begin;
-  frame.track = Clock::now() - rectified;
+  frame.track = Clock::now() - begin;
 
   ++totals_.tracked_frames;
   totals_.features += std::ssize(frame.features);
@@ -289,8 +262,10 @@ EurocRunner::PendingFrame EurocRunner::trackFrame(const StereoImages& images) {
   totals_.ransac_fallbacks += frame.track_stats.gate_fallback ? 1 : 0;
   totals_.lk_fallbacks += frame.track_stats.lk_fallback;
 
-  if (options_.rerun == RunOptions::Rerun::kOff) frame.left.release();
-  if (options_.rerun == RunOptions::Rerun::kOff || !options_.debug) frame.right.release();
+  if (options_.rerun != RunOptions::Rerun::kOff) {
+    frame.left = images.left;
+    if (options_.debug) frame.right = images.right;
+  }
   return frame;
 }
 
@@ -306,7 +281,6 @@ void EurocRunner::updateFilter(PendingFrame&& frame, double exposure_time) {
   const Milliseconds elapsed = Clock::now() - begin;
 
   ++totals_.updates;
-  totals_.rectify += frame.rectify;
   totals_.track += frame.track;
   totals_.update += elapsed;
 
@@ -434,7 +408,8 @@ void EurocRunner::openRerun() {
   std::ostringstream config_text;
   config_text << std::ifstream(options_.config).rdbuf();
   options.config_text = config_text.str();
-  options.camera = camera_;
+  options.camera = rig_.cam0;
+  options.T_cam_imu = rig_.T_c0_i;
   options.gt_has_bias = std::ranges::any_of(reader_.groundTruth(), [](const GroundTruth& gt) {
     return !gt.b_g.isZero(0.0) || !gt.b_a.isZero(0.0);
   });
@@ -472,7 +447,6 @@ void EurocRunner::showFrame(PendingFrame&& frame, double exposure_time, const Im
   f.ground_truth = interpolateGroundTruth(reader_.groundTruth(), exposure_time, kGtMaxGap);
   f.left = frame.left;
   f.right = frame.right;
-  f.rectify_ms = frame.rectify.count();
   f.track_ms = frame.track.count();
   f.update_ms = update.count();
   rerun_->push(std::move(f));
@@ -487,9 +461,8 @@ void EurocRunner::showFrame(PendingFrame&& /*frame*/, double /*exposure_time*/,
 void EurocRunner::logTiming() const {
   if (totals_.updates == 0) return;
   const double n = totals_.updates;
-  const double total = (totals_.rectify + totals_.track + totals_.update).count() / n;
+  const double total = (totals_.track + totals_.update).count() / n;
   log_->info("── Timing ({} frames) ──────────────────────────────────", totals_.updates);
-  log_->info("  Rectify : {:6.2f} ms/frame", totals_.rectify.count() / n);
   log_->info("  Track   : {:6.2f} ms/frame", totals_.track.count() / n);
   log_->info("  Update  : {:6.2f} ms/frame", totals_.update.count() / n);
   log_->info("  Total   : {:6.2f} ms/frame  →  {:.1f} Hz", total, 1e3 / total);

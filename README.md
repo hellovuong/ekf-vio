@@ -7,7 +7,7 @@ Filter-based visual-inertial odometry for a **stereo camera and a 6-DOF IMU**. T
 **Schmidt-MSCKF**: a multi-state constraint Kalman filter over a window of keyframes and the newest
 frames, with optional Schmidt ("consider") landmarks for features that outlive the window.
 
-- Rectified pinhole pairs (EuRoC) and raw equidistant fisheye pairs (TUM-VI)
+- One path for raw pinhole (radtan, EuRoC) and fisheye (equidistant, TUM-VI) stereo images
 - Starts at rest or in motion without ground truth
 - Optional online calibration of the IMU, the camera extrinsics and intrinsics, and the time offset
 - C++23 with Eigen, Sophus and OpenCV; no ROS. Builds on macOS and Linux with Conan
@@ -184,11 +184,10 @@ and RK4 integrates the state, the transition matrix Φ and the process noise Q_d
 `P ← Φ P Φᵀ + Q_d`. The rotation is integrated on SO(3).
 
 **Track** (§15, 17–22). The filter predicts the camera motion to the next frame, and Lucas-Kanade flow starts
-at the predicted pixels. New FAST corners fill the empty cells of a grid. Left-right matching searches the row
-of a rectified pair or the epipolar curve of a fisheye pair. Outliers are rejected by RANSAC (EuRoC) or by the
-angle to the epipolar arc of the predicted motion (TUM-VI). On fisheye images (§21–22) a track is matched
-against its first patch, warped by the predicted motion, with the flow as fallback, and new corners are the
-ones that add most to the motion estimate.
+at the predicted pixels. A track is matched against its first patch, warped by the predicted motion, with the
+flow as fallback. Outliers are rejected by the angle to the epipolar arc of the predicted motion. New FAST
+corners, spread over a grid, are the ones that add most to the motion estimate. Left-right matching searches
+the epipolar curve through the raw images.
 
 **Update** (§9–10). Every frame clones the current pose. The window keeps the 2 newest frames and up to
 `max_keyframes` keyframes, chosen by overlap, parallax and age. When a track ends or a keyframe that saw it
@@ -209,7 +208,7 @@ never corrected. All Jacobians use first estimates, which keeps global position 
 
 | File | For |
 |---|---|
-| `config/euroc.yaml` | EuRoC, rectified pinhole pair |
+| `config/euroc.yaml` | EuRoC, raw radtan pinhole pair |
 | `config/tumvi_room.yaml` | TUM-VI, raw fisheye pair with the dataset calibration |
 | `config/tumvi_refit.yaml` | TUM-VI with a refitted right camera ([results](docs/benchmarks.md#tum-vi-refitted-right-camera)) |
 
@@ -226,10 +225,10 @@ The parameters that matter most:
 | `estimator.gate_rms_px` | Reject tracks with a larger residual RMS [px]; 0 = off | 0 | 0.8 |
 | `estimator.shift_gate_min_range` | Beyond this range [m], reject tracks whose stereo and motion depth disagree; 0 = off | 0 | 5 |
 | `estimator.min_update_tracks` | Skip an update with fewer accepted residuals; 0 = off | 5 | 5 |
-| `tracker.max_features` | More is slower; TUM-VI needs fewer because it picks them by information | 300 | 150 |
-| `tracker.reference_patches.enabled` | Match against the first patch of a track, not the previous frame; fisheye only (§21) | off | true |
-| `tracker.grid.by_information` | Pick new corners by what they add to the motion estimate (§22) | off | true |
-| `tracker.motion_prior.gate` | Epipolar-arc gate instead of RANSAC | false | true |
+| `tracker.max_features` | More is slower | 150 | 150 |
+| `tracker.reference_patches.enabled` | Match against the first patch of a track, not the previous frame (§21) | true | true |
+| `tracker.grid.by_information` | Pick new corners by what they add to the motion estimate (§22) | true | true |
+| `tracker.motion_prior.gate` | Epipolar-arc gate instead of RANSAC | true | true |
 | `initial_covariance` | Must match the accuracy of a ground-truth start | tight | tight pose, loose biases |
 
 Take the IMU noise from an Allan variance analysis (e.g. `kalibr` or `imu_utils`). The comments in the config
@@ -237,7 +236,8 @@ files explain the other keys.
 
 **Online calibration.** Each block under `calibration:` is `fixed`, `consider` (its uncertainty is used, its
 value is kept) or `estimate`: `imu_intrinsics`, `imu_extrinsics`, `stereo_extrinsics`, `time_offset`,
-`intrinsics` and `distortion`. The EuRoC config fixes all of them. The TUM-VI configs estimate the first four.
+`intrinsics` and `distortion`. The EuRoC config estimates the two extrinsics and the time offset, the TUM-VI
+configs also the IMU intrinsics.
 These states have no process noise and become overconfident on real data, so check an estimated block against
 ground truth (§13, §16).
 

@@ -8,6 +8,7 @@ single design choices are in the [Mathematical Reference](ekf_vio_math.md).
 - [TUM-VI: refitted right camera](#tum-vi-refitted-right-camera)
 - [TUM-VI: reference patches and selection by information](#tum-vi-reference-patches-and-selection-by-information)
 - [TUM-VI: sensor model](#tum-vi-sensor-model)
+- [EuRoC: one path with TUM-VI](#euroc-one-path-with-tum-vi)
 - [EuRoC: Schmidt-MSCKF against the former EKF](#euroc-schmidt-msckf-against-the-former-ekf)
 - [Runtime per stage](#runtime-per-stage)
 
@@ -173,6 +174,37 @@ rooms 1 and 6, and magistrale 2 gets worse (2.25 → 3.27 m). Room 3 is worse th
 sensor-model work. Single runs on magistrale 2 vary by more than 1 m between nearly identical
 settings or start frames, so its numbers rank configurations only roughly. Details and the analysis are in the [Mathematical Reference](ekf_vio_math.md), sections 13–16.
 
+## EuRoC: one path with TUM-VI
+
+EuRoC used to be rectified first and matched along the image rows, with a tracker of its own. It now runs on the raw
+images through the tracker, matcher and tracker settings of TUM-VI (`config/euroc.yaml`: 150 features by information,
+reference patches, epipolar gate). Whole sequences from ground truth, mean over four start frames (0, 2, 4 and 8
+frames dropped):
+
+| Sequence | ATE before | ATE now | Ratio | RPE trans before / now | RPE rot before / now |
+|---|---|---|---|---|---|
+| V1_01_easy | 0.051 m | **0.046 m** | 0.90 | 2.26 / 2.27 cm | 0.234° / 0.232° |
+| V1_02_medium | **0.042 m** | 0.048 m | 1.13 | 1.99 / 2.13 cm | 0.144° / 0.109° |
+| V1_03_difficult | 0.073 m | **0.043 m** | 0.59 | 2.00 / 1.82 cm | 0.133° / 0.128° |
+| V2_01_easy | 0.057 m | **0.041 m** | 0.72 | 1.09 / 1.10 cm | 0.121° / 0.107° |
+| V2_02_medium | 0.103 m | **0.039 m** | 0.38 | 1.53 / 1.17 cm | 0.165° / 0.158° |
+
+The geometric mean of the ATE ratios is 0.70. The five recordings are few, and the settings below were chosen on
+them. The machine hall sequences and V2_03 were not run.
+
+**The calibration must be estimated.** With the calibration of the data set fixed, only 9 % (V2_01) and 6 % (V2_02) of
+the features find a right match, against 71–81 % in V1, and the ATE is 0.075 and 0.097 m (start 0). The filter puts
+the left-right rotation of both V2 recordings 3.7 mrad about the baseline away from the data set's value, 1.7 px at
+the image centre, and 0.2 mrad in V1. Start 0 and 4, geometric mean of the ATE ratios to the former path:
+
+| Estimated | ATE ratio | RPE rot ratio |
+|---|---|---|
+| left-right | 0.75 | 0.88 |
+| **left-right, camera-IMU, time offset** (shipped) | 0.69 | 0.90 |
+| and IMU intrinsics, as on TUM-VI | 0.76 | 1.01 |
+
+The former path had its calibration fixed, so this compares the shipped settings of the two, not the front ends alone.
+
 ## EuRoC: Schmidt-MSCKF against the former EKF
 
 Started from ground truth. These runs predate the frontend work: with the motion prior and grid
@@ -215,7 +247,7 @@ V1_01_easy on a cloud VM, single thread, before the frontend work. Tracking on T
 
 | Stage | ms / frame |
 |---|---|
-| Stereo rectification | 1.7 ms |
+| Stereo rectification (since removed) | 1.7 ms |
 | Feature tracking (LK + RANSAC + triangulation) | 6.0 ms |
 | MSCKF update (11 clones, ≤ 20 landmarks) | 3.3 ms |
 | **Total** | **11 ms (90 Hz)** |

@@ -42,11 +42,6 @@ double overlap(const PointMap& a, const PointMap& b) {
 }  // namespace
 
 // ---------------------------------------------------------------------------
-SchmidtMsckf::SchmidtMsckf(const StereoCamera& cam, const Params& params)
-    : SchmidtMsckf(
-          StereoRig::rectified(cam.fx, cam.fy, cam.cx, cam.cy, cam.baseline, cam.T_cam_imu),
-          params) {}
-
 SchmidtMsckf::SchmidtMsckf(StereoRig rig, const Params& params)
     : rig_(std::move(rig)),
       params_(params),
@@ -162,13 +157,8 @@ void SchmidtMsckf::initialize(const ImuState& x0, const ImuMat& P0) {
         sd(base + 2) = c.sigma_center;
         sd(base + 3) = c.sigma_center;
       }
-      // The pinhole model has no distortion: those states stay at zero variance.
-      if (c.distortion != CalibMode::kFixed && cam.type() == CameraModel::Type::kEquidistant)
+      if (c.distortion != CalibMode::kFixed)
         sd.segment<4>(base + 4).setConstant(c.sigma_distortion);
-      if (cam.type() != CameraModel::Type::kEquidistant) {
-        for (int i = 4; i < 8; ++i)
-          calib_active_[static_cast<std::size_t>(base) + static_cast<std::size_t>(i)] = false;
-      }
     }
     P_.block(calib_start_, calib_start_, calib_dim_, calib_dim_) = sd.cwiseAbs2().asDiagonal();
   }

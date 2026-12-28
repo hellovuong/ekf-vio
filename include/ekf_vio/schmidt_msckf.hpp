@@ -130,7 +130,7 @@ class SchmidtMsckf {
     CalibMode stereo_extrinsics = CalibMode::kFixed;  // right ← left: θ_S, p_S
     CalibMode time_offset = CalibMode::kFixed;        // t_d: image stamp + t_d = IMU time
     CalibMode intrinsics = CalibMode::kFixed;         // fx, fy, cx, cy of both cameras
-    CalibMode distortion = CalibMode::kFixed;         // k1..k4 of both (fisheye only)
+    CalibMode distortion = CalibMode::kFixed;         // 4 coefficients of both
     // IMU intrinsics (stage 4): off-diagonal gyro m_g (6), lower-triangular accel d_a (6) and
     // the accel bias temperature slope k_a (3, stage 6).  Their 15 states sit between the IMU
     // block and the camera calibration block.  k_a only moves when the IMU readings carry a
@@ -199,8 +199,6 @@ class SchmidtMsckf {
   // shift_gate_sigmas <= 0, shift_gate_noise_px <= 0, min_update_tracks < 0,
   // keyframe_min_overlap outside [0, 1], keyframe_min_parallax <= 0 or keyframe_max_interval <= 0.
   SchmidtMsckf(StereoRig rig, const Params& params);
-  // Rectified pinhole pair (see StereoRig::rectified)
-  SchmidtMsckf(const StereoCamera& cam, const Params& params);
 
   // Set the initial IMU state and its 18×18 covariance; clears the window.
   void initialize(const ImuState& x0, const ImuMat& P0);

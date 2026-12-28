@@ -9,6 +9,7 @@
  */
 #pragma once
 
+#include "ekf_vio/camera_model.hpp"
 #include "ekf_vio/dynamic_start.hpp"
 #include "ekf_vio/schmidt_msckf.hpp"
 #include "ekf_vio/static_initializer.hpp"
@@ -24,9 +25,8 @@ namespace ekf_vio {
 
 struct CameraIntrinsics {
   double fx, fy, cx, cy;
+  CameraModel::Type model = CameraModel::Type::kRadtan;
   std::vector<double> distortion;  // radtan [k1, k2, p1, p2]; equidistant [k1, k2, k3, k4]
-  // pinhole (rectified by the runner) or equidistant (raw fisheye, used as is)
-  std::string model = "pinhole";
 };
 
 struct CameraConfig {

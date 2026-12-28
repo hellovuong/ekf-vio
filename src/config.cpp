@@ -58,8 +58,11 @@ constexpr std::array kRemovedKeys = {
               "keyframe_min_parallax and keyframe_max_interval."},
     std::pair{"imu.frequency", "The sample times come from the data."},
     std::pair{"tracker.fast_threshold", "Detection uses grid.fast_threshold."},
-    std::pair{"tracker.use_lk_stereo", "Rectified pairs are matched by ZNCC."},
-    std::pair{"tracker.epipolar_thresh_px", "Rectified pairs are matched by ZNCC."},
+    std::pair{"tracker.use_lk_stereo", "Stereo pairs are matched along the epipolar curve."},
+    std::pair{"tracker.epipolar_thresh_px", "Stereo pairs are matched along the epipolar curve."},
+    std::pair{"tracker.min_disparity", "A match beyond 30 m has no range."},
+    std::pair{"tracker.max_disparity", "The matcher has its own nearest range."},
+    std::pair{"tracker.stereo_search_radius", "Stereo pairs are matched along the epipolar curve."},
     std::pair{"tracker.stereo_ecc", "Matches are refined by Lucas-Kanade."},
     std::pair{"tracker.stereo_direct_seed", "Direct refinement is always on."},
     std::pair{"tracker.grid.enabled", "Grid detection is always on."},
@@ -94,8 +97,9 @@ CameraIntrinsics loadIntrinsics(const YAML::Node& n) {
   require(n, "cx", c.cx);
   require(n, "cy", c.cy);
   require(n, "distortion", c.distortion);
-  readChoice<std::string>(n, "model", {{"pinhole", "pinhole"}, {"equidistant", "equidistant"}},
-                          c.model);
+  using Model = CameraModel::Type;
+  readChoice<Model>(n, "model", {{"radtan", Model::kRadtan}, {"equidistant", Model::kEquidistant}},
+                    c.model);
   if (c.distortion.size() != 4)
     throw std::invalid_argument("camera distortion: expected 4 coefficients");
   return c;
@@ -184,10 +188,7 @@ StereoTracker::Params loadTracker(const YAML::Node& n) {
   require(n, "max_features", p.max_features);
   require(n, "lk_win_size", p.lk_win_size);
   require(n, "lk_max_level", p.lk_max_level);
-  require(n, "min_disparity", p.min_disparity);
-  require(n, "max_disparity", p.max_disparity);
   require(n, "ransac_thresh_px", p.ransac_thresh_px);
-  read(n, "stereo_search_radius", p.stereo_search_radius);
   read(n, "min_zncc", p.guided.min_zncc);
   read(n, "min_flow_zncc", p.min_flow_zncc);
   read(n, "stereo_retry_interval", p.stereo_retry_interval);
