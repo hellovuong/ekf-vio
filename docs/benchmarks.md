@@ -7,6 +7,7 @@ single design choices are in the [Mathematical Reference](ekf_vio_math.md).
 - [TUM-VI: comparison with published filter-based VIO](#tum-vi-comparison-with-published-filter-based-vio)
 - [TUM-VI: refitted right camera](#tum-vi-refitted-right-camera)
 - [TUM-VI: reference patches and selection by information](#tum-vi-reference-patches-and-selection-by-information)
+- [TUM-VI: stricter track gate](#tum-vi-stricter-track-gate)
 - [TUM-VI: sensor model](#tum-vi-sensor-model)
 - [EuRoC: one path with TUM-VI](#euroc-one-path-with-tum-vi)
 - [EuRoC: Schmidt-MSCKF against the former EKF](#euroc-schmidt-msckf-against-the-former-ekf)
@@ -153,6 +154,54 @@ ATE ratio, geometric mean over sequences with a 95 % bootstrap interval:
 - Time per frame on room 1, one thread, mean of 3 runs on an Apple M5 (ARM): tracking 3.61 to 1.52 ms, update 1.89 to
   1.29 ms, total 5.51 to 2.81 ms. About 1.8 of the factor 2.4 in tracking comes from having fewer features. Measured
   at `4f38787`, before the last fixes of this change.
+
+## TUM-VI: stricter track gate
+
+`estimator.gate_rms_px` 0.5 against 0.8 px, everything else as in `config/tumvi_room.yaml`,
+`initialization.mode: auto`, dataset calibration. ATE RMSE in metres, SE(3), mean ± standard deviation over runs;
+each run after the first drops a random 5 % of the new corners.
+
+| Sequence | 0.8 px | 0.5 px | Ratio | Runs |
+|---|---|---|---|---|
+| room1 | 0.038 ± 0.002 | 0.044 ± 0.001 | 1.14 | 3 / 2 |
+| room2 | 0.037 ± 0.001 | 0.033 ± 0.003 | 0.90 | 3 / 2 |
+| room3 | 0.038 ± 0.000 | 0.040 ± 0.002 | 1.04 | 2 / 2 |
+| room4 | 0.020 ± 0.000 | 0.020 ± 0.000 | 1.00 | 2 / 2 |
+| room5 | 0.045 ± 0.003 | 0.044 ± 0.001 | 0.99 | 2 / 2 |
+| room6 | 0.011 ± 0.001 | 0.011 ± 0.000 | 1.00 | 2 / 2 |
+| corridor1 | 0.169 ± 0.015 | 0.122 ± 0.011 | 0.72 | 3 / 2 |
+| corridor2 | 0.163 ± 0.040 | 0.271 ± 0.026 | 1.67 | 4 / 4 |
+| corridor3 | 0.270 ± 0.063 | 0.298 ± 0.041 | 1.10 | 2 / 2 |
+| corridor4 | 0.061 ± 0.007 | 0.047 ± 0.005 | 0.76 | 3 / 2 |
+| corridor5 | 0.175 ± 0.047 | 0.135 ± 0.003 | 0.77 | 2 / 2 |
+| slides1 | 0.238 ± 0.010 | 0.233 ± 0.045 | 0.98 | 3 / 2 |
+| slides2 | 0.394 ± 0.081 | 0.317 ± 0.026 | 0.81 | 3 / 2 |
+| slides3 | 0.581 ± 0.023 | 0.431 ± 0.087 | 0.74 | 2 / 2 |
+| magistrale1 | 1.524 ± 0.228 | 1.122 ± 0.102 | 0.74 | 4 / 4 |
+| magistrale2 | 0.852 ± 0.168 | 0.790 ± 0.057 | 0.93 | 6 / 2 |
+| magistrale3 | 0.651 ± 0.085 | 0.652 ± 0.115 | 1.00 | 6 / 2 |
+| magistrale4 | 0.509 ± 0.172 | 0.391 ± 0.117 | 0.77 | 4 / 4 |
+| magistrale5 | 0.500 ± 0.109 | 0.451 ± 0.233 | 0.90 | 6 / 2 |
+| magistrale6 | 0.720 ± 0.068 | 0.851 ± 0.124 | 1.18 | 4 / 4 |
+| outdoors5 | 5.689 ± 1.712 | 5.159 ± 0.402 | 0.91 | 2 / 2 |
+
+| Geometric mean of the ratios | Sequences | Ratio (95 % bootstrap over sequences) | Better on |
+|---|---|---|---|
+| Rooms | 6 | 1.01 (0.95–1.07) | 3 |
+| Corridors | 5 | 0.95 (0.75–1.30) | 3 |
+| Slides | 3 | 0.84 (0.74–0.98) | 3 |
+| Magistrales | 6 | 0.91 (0.80–1.03) | 4 |
+| All, with outdoors 5 | 21 | 0.94 (0.86–1.02) | 14 |
+
+- **The gain over all sequences is not established**: the interval includes 1. The gate was the best of nine
+  settings tried on magistrale 1, so that sequence is not an independent test; without it the mean ratio is 0.95.
+- On magistrale 1 the end error is mostly heading, which builds up slowly over 770 s. It is 3.4–6.3° at 0.8 px (four
+  runs) and 2.8–3.8° at 0.5 px (four runs). ATE falls steadily with the gate: 1.52, 1.28, 1.12 and 1.06 m at 0.8,
+  0.65, 0.5 and 0.4 px.
+- **Corridor 2 gets 67 % worse** (four runs each, no overlap) and magistrale 6 18 %. The reason is not known.
+- 0.4 px is worse than 0.5 px on five of the six sequences where both were run (corridors 1 and 2, slides 2
+  and 3, magistrales 1 and 4).
+- `config/tumvi_refit.yaml` gets the same value, but was not run with it.
 
 ## TUM-VI: sensor model
 

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Stricter track gate on TUM-VI**: `estimator.gate_rms_px` 0.8 to 0.5 px in both TUM-VI configs. ATE on magistrale 1
+  1.52 to 1.12 m; ratio over 21 sequences 0.94 (0.86–1.02). Corridor 2 gets 67 % worse, magistrale 6 18 %.
 - **One path for EuRoC and TUM-VI.** EuRoC runs on its raw images: the radtan distortion is a camera model
   (`model: radtan`) like the equidistant fisheye, and the rectification, the row matcher and the disparity
   limits are gone. `config/euroc.yaml` has the tracker settings of TUM-VI and estimates the camera extrinsics and

@@ -62,8 +62,9 @@ estimator:
   keyframe_min_parallax: 10.0  # new keyframe above this median parallax, rotation removed (px)
   keyframe_max_interval: 1.0   # new keyframe at least this often (s)
   min_track_length: 3       # observations needed before a feature track is used
-  gate_rms_px:      0.8     # reject tracks with a nullspace-residual RMS above this (pixels):
-                            # occlusion-edge tracks that pass the chi-square gate
+  gate_rms_px:      0.5     # reject tracks with a nullspace-residual RMS above this (pixels):
+                            # occlusion-edge tracks that pass the chi-square gate.  Magistrale 1 ATE
+                            # at 0.4 / 0.5 / 0.65 / 0.8: 1.06 / 1.12 / 1.28 / 1.52 m
   shift_gate_min_range: 5.0   # m: reject tracks farther than this whose stereo depth and depth from
                               # motion disagree, e.g. where a near edge crosses a far one; 0 = off
   shift_gate_sigmas:    2.0   # ... by more than this many standard deviations
