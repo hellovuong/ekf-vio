@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -56,12 +57,12 @@ TEST(ConfigTest, ShippedConfigsLoadWithoutWarning) {
   using Model = ekf_vio::CameraModel::Type;
   const auto euroc =
       ekf_vio::loadConfig((std::filesystem::path(kConfigDir) / "euroc.yaml").string());
-  EXPECT_EQ(euroc.camera.cam0.model, Model::kRadtan);
-  EXPECT_EQ(euroc.camera.cam1.model, Model::kRadtan);
+  EXPECT_EQ(euroc.camera.cameras.at(0).intrinsics.model, Model::kRadtan);
+  EXPECT_EQ(euroc.camera.cameras.at(1).intrinsics.model, Model::kRadtan);
   const auto tumvi =
       ekf_vio::loadConfig((std::filesystem::path(kConfigDir) / "tumvi_room.yaml").string());
-  EXPECT_EQ(tumvi.camera.cam0.model, Model::kEquidistant);
-  EXPECT_EQ(tumvi.camera.cam1.model, Model::kEquidistant);
+  EXPECT_EQ(tumvi.camera.cameras.at(0).intrinsics.model, Model::kEquidistant);
+  EXPECT_EQ(tumvi.camera.cameras.at(1).intrinsics.model, Model::kEquidistant);
 }
 
 // One front end for all cameras: the tracker block of every shipped config is the same
@@ -150,4 +151,36 @@ TEST(ConfigTest, WarnsAboutUnknownKeys) {
         << log;
   }
   EXPECT_EQ(std::ranges::count(log, '\n'), 3) << log;
+}
+
+// `camera.units` picks single cameras and stereo pairs; without it cam0 and cam1 are a pair
+TEST(ConfigTest, CameraUnits) {
+  YAML::Node root = YAML::LoadFile(std::string(kConfigDir) + "/tumvi_room.yaml");
+  const std::filesystem::path path =
+      std::filesystem::temp_directory_path() / "ekf_vio_config_test_units.yaml";
+  const auto load = [&](const std::string& units) {
+    if (!units.empty()) root["camera"]["units"] = YAML::Load(units);
+    std::ofstream(path) << root;
+    return ekf_vio::loadConfig(path.string()).camera;
+  };
+  const auto pair = load("");
+  EXPECT_EQ(pair.cameraNumbers(), (std::vector<int>{0, 1}));
+  ASSERT_EQ(pair.rig().size(), 1);
+  EXPECT_TRUE(pair.rig().unit(0).has_right);
+  EXPECT_NEAR(pair.rig().unit(0).T_c1_c0.translation().norm(), 0.101, 1e-3);
+
+  const auto singles = load("[[1], [0]]");
+  EXPECT_EQ(singles.cameraNumbers(), (std::vector<int>{1, 0}));
+  ASSERT_EQ(singles.rig().size(), 2);
+  EXPECT_FALSE(singles.rig().unit(0).has_right);
+  EXPECT_DOUBLE_EQ(singles.rig().unit(0).cam0.intrinsics()(0), pair.cameras.at(1).intrinsics.fx);
+  // Camera 1 against the IMU is the same transform through the pair
+  const Sophus::SE3d through_left = pair.rig().unit(0).T_c1_c0 * pair.rig().unit(0).T_c0_i;
+  EXPECT_LT((singles.rig().unit(0).T_c0_i.inverse() * through_left).log().norm(), 1e-9);
+
+  EXPECT_EQ(load("[[0]]").rig().size(), 1);
+  for (const char* bad : {"[]", "[[]]", "[[0, 1, 0]]", "[[0], [0]]"})
+    EXPECT_THROW((void)load(bad), std::invalid_argument) << bad;
+  EXPECT_THROW((void)load("[[0], [7]]"), YAML::Exception);  // no block cam7
+  std::filesystem::remove(path);
 }

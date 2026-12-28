@@ -18,6 +18,7 @@
 #include <Eigen/Dense>
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -32,10 +33,19 @@ struct CameraIntrinsics {
 struct CameraConfig {
   int image_width;
   int image_height;
-  CameraIntrinsics cam0;
-  CameraIntrinsics cam1;
-  Eigen::Matrix4d T_BS0;  // sensor→body (EuRoC convention)
-  Eigen::Matrix4d T_BS1;
+  struct Camera {
+    CameraIntrinsics intrinsics;
+    Eigen::Matrix4d T_BS;  // sensor→body (EuRoC convention)
+  };
+  // Keys `units`, `cam<N>` and `T_BS<N>`, N the number in the image folder mav0/cam<N>.  `units`
+  // lists the cameras to use: [N] is a single camera, [N, M] a stereo pair with N on the left.  All
+  // images have the same size.
+  std::vector<std::vector<int>> units = {{0, 1}};
+  std::map<int, Camera> cameras;  // by number, those in `units`
+
+  [[nodiscard]] CameraRig rig() const;
+  // The cameras in the order of the units, left before right: the order of the images of a frame
+  [[nodiscard]] std::vector<int> cameraNumbers() const;
 };
 
 // Variances of the first state, per axis

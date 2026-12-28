@@ -41,8 +41,9 @@ double overlap(const PointMap& a, const PointMap& b) {
 }
 }  // namespace
 
-SchmidtMsckf::SchmidtMsckf(StereoRig rig, const Params& params)
-    : rig_(std::move(rig)), params_(params), propagator_(params.imu) {
+SchmidtMsckf::SchmidtMsckf(CameraRig rig, const Params& params)
+    : rig_(std::move(rig)), layout_(rig_), params_(params), propagator_(params.imu) {
+  if (rig_.units.empty()) throw std::invalid_argument("SchmidtMsckf: the rig has no camera");
   // A track of k observations gives 4k − 3 rows (stereo) after the nullspace projection;
   // k = 1 of a left-only feature gives none, so a track needs two observations.
   if (params_.min_track_length < 2) {
@@ -91,22 +92,28 @@ SchmidtMsckf::SchmidtMsckf(StereoRig rig, const Params& params)
   calib_start_ = kImuDim + imu_intr_dim_;
   fixed_dim_ = calib_start_;
   if (params_.calibration.any()) {
-    calib_dim_ = msckf::kCalibDim;
+    calib_dim_ = layout_.dim;
     fixed_dim_ = calib_start_ + calib_dim_;
     const auto& c = params_.calibration;
     calib_active_.assign(static_cast<std::size_t>(calib_dim_), false);
     const auto mark = [&](int start, int size, CalibMode mode) {
+      if (start < 0) return;  // no right camera
       for (int i = start; i < start + size; ++i)
         calib_active_[i] = mode == CalibMode::kEstimate;
       calib_consider_ = calib_consider_ || mode == CalibMode::kConsider;
     };
-    mark(msckf::kCalibThetaCI, 6, c.imu_extrinsics);
-    mark(msckf::kCalibThetaS, 6, c.stereo_extrinsics);
-    mark(msckf::kCalibTd, 1, c.time_offset);
-    mark(msckf::kCalibXi0, 4, c.intrinsics);
-    mark(msckf::kCalibXi1, 4, c.intrinsics);
-    mark(msckf::kCalibXi0 + 4, 4, c.distortion);
-    mark(msckf::kCalibXi1 + 4, 4, c.distortion);
+    mark(layout_.td, 1, c.time_offset);
+    for (const auto& u : layout_.units) {
+      mark(u.theta_ci, 3, c.imu_extrinsics);
+      mark(u.p_ci, 3, c.imu_extrinsics);
+      mark(u.theta_s, 3, c.stereo_extrinsics);
+      mark(u.p_s, 3, c.stereo_extrinsics);
+      for (const int xi : {u.xi0, u.xi1}) {
+        if (xi < 0) continue;
+        mark(xi, 4, c.intrinsics);
+        mark(xi + 4, 4, c.distortion);
+      }
+    }
   }
   P_ = Eigen::MatrixXd::Identity(fixed_dim_, fixed_dim_) * 1e-6;
 }
@@ -138,23 +145,23 @@ void SchmidtMsckf::initialize(const ImuState& x0, const ImuMat& P0) {
     const auto& c = params_.calibration;
     Eigen::VectorXd sd = Eigen::VectorXd::Zero(calib_dim_);
     const auto set = [&](int start, int size, CalibMode mode, double sigma) {
-      if (mode != CalibMode::kFixed) sd.segment(start, size).setConstant(sigma);
+      if (start >= 0 && mode != CalibMode::kFixed) sd.segment(start, size).setConstant(sigma);
     };
-    set(msckf::kCalibThetaCI, 3, c.imu_extrinsics, c.sigma_theta_ci);
-    set(msckf::kCalibPCI, 3, c.imu_extrinsics, c.sigma_p_ci);
-    set(msckf::kCalibThetaS, 3, c.stereo_extrinsics, c.sigma_theta_s);
-    set(msckf::kCalibPS, 3, c.stereo_extrinsics, c.sigma_p_s);
-    set(msckf::kCalibTd, 1, c.time_offset, c.sigma_time_offset);
-    for (const int base : {msckf::kCalibXi0, msckf::kCalibXi1}) {
-      const CameraModel& cam = base == msckf::kCalibXi0 ? rig_.cam0 : rig_.cam1;
-      if (c.intrinsics != CalibMode::kFixed) {
-        sd(base + 0) = c.sigma_focal_rel * cam.intrinsics()(0);
-        sd(base + 1) = c.sigma_focal_rel * cam.intrinsics()(1);
-        sd(base + 2) = c.sigma_center;
-        sd(base + 3) = c.sigma_center;
+    set(layout_.td, 1, c.time_offset, c.sigma_time_offset);
+    for (int i = 0; i < rig_.size(); ++i) {
+      const auto& u = layout_.units[static_cast<std::size_t>(i)];
+      set(u.theta_ci, 3, c.imu_extrinsics, c.sigma_theta_ci);
+      set(u.p_ci, 3, c.imu_extrinsics, c.sigma_p_ci);
+      set(u.theta_s, 3, c.stereo_extrinsics, c.sigma_theta_s);
+      set(u.p_s, 3, c.stereo_extrinsics, c.sigma_p_s);
+      for (const auto& [xi, cam] :
+           {std::pair{u.xi0, &rig_.unit(i).cam0}, {u.xi1, &rig_.unit(i).cam1}}) {
+        if (xi < 0) continue;
+        set(xi, 1, c.intrinsics, c.sigma_focal_rel * cam->intrinsics()(0));
+        set(xi + 1, 1, c.intrinsics, c.sigma_focal_rel * cam->intrinsics()(1));
+        set(xi + 2, 2, c.intrinsics, c.sigma_center);
+        set(xi + 4, 4, c.distortion, c.sigma_distortion);
       }
-      if (c.distortion != CalibMode::kFixed)
-        sd.segment<4>(base + 4).setConstant(c.sigma_distortion);
     }
     P_.block(calib_start_, calib_start_, calib_dim_, calib_dim_) = sd.cwiseAbs2().asDiagonal();
   }
@@ -175,31 +182,42 @@ Eigen::Index SchmidtMsckf::numActive() const {
 }
 
 Eigen::MatrixXd SchmidtMsckf::calibrationCovariance() const {
-  if (calib_dim_ == 0) return Eigen::MatrixXd::Zero(msckf::kCalibDim, msckf::kCalibDim);
+  if (calib_dim_ == 0) return Eigen::MatrixXd::Zero(layout_.dim, layout_.dim);
   return P_.block(calib_start_, calib_start_, calib_dim_, calib_dim_);
 }
 
 Eigen::VectorXd SchmidtMsckf::calibrationOffset() const {
-  Eigen::VectorXd e(msckf::kCalibDim);
-  e.segment<3>(msckf::kCalibThetaCI) = (rig0_.T_c0_i.so3().inverse() * rig_.T_c0_i.so3()).log();
-  e.segment<3>(msckf::kCalibPCI) = rig_.T_c0_i.translation() - rig0_.T_c0_i.translation();
-  e.segment<3>(msckf::kCalibThetaS) = (rig0_.T_c1_c0.so3().inverse() * rig_.T_c1_c0.so3()).log();
-  e.segment<3>(msckf::kCalibPS) = rig_.T_c1_c0.translation() - rig0_.T_c1_c0.translation();
-  e(msckf::kCalibTd) = td_ - params_.calibration.initial_time_offset;
-  e.segment<8>(msckf::kCalibXi0) = rig_.cam0.intrinsics() - rig0_.cam0.intrinsics();
-  e.segment<8>(msckf::kCalibXi1) = rig_.cam1.intrinsics() - rig0_.cam1.intrinsics();
+  Eigen::VectorXd e(layout_.dim);
+  e(layout_.td) = td_ - params_.calibration.initial_time_offset;
+  for (int i = 0; i < rig_.size(); ++i) {
+    const auto& u = layout_.units[static_cast<std::size_t>(i)];
+    const StereoRig& now = rig_.unit(i);
+    const StereoRig& prior = rig0_.unit(i);
+    e.segment<3>(u.theta_ci) = (prior.T_c0_i.so3().inverse() * now.T_c0_i.so3()).log();
+    e.segment<3>(u.p_ci) = now.T_c0_i.translation() - prior.T_c0_i.translation();
+    e.segment<8>(u.xi0) = now.cam0.intrinsics() - prior.cam0.intrinsics();
+    if (!now.has_right) continue;
+    e.segment<3>(u.theta_s) = (prior.T_c1_c0.so3().inverse() * now.T_c1_c0.so3()).log();
+    e.segment<3>(u.p_s) = now.T_c1_c0.translation() - prior.T_c1_c0.translation();
+    e.segment<8>(u.xi1) = now.cam1.intrinsics() - prior.cam1.intrinsics();
+  }
   return e;
 }
 
 // Rotations on the right (R ← R Exp(δθ)), the rest additive; see msckf::linearizeRig.
 void SchmidtMsckf::applyCalibrationCorrection(const Eigen::VectorXd& dc) {
-  rig_.T_c0_i.so3() = rig_.T_c0_i.so3() * Sophus::SO3d::exp(dc.segment<3>(msckf::kCalibThetaCI));
-  rig_.T_c0_i.translation() += dc.segment<3>(msckf::kCalibPCI);
-  rig_.T_c1_c0.so3() = rig_.T_c1_c0.so3() * Sophus::SO3d::exp(dc.segment<3>(msckf::kCalibThetaS));
-  rig_.T_c1_c0.translation() += dc.segment<3>(msckf::kCalibPS);
-  td_ += dc(msckf::kCalibTd);
-  rig_.cam0.setIntrinsics(rig_.cam0.intrinsics() + dc.segment<8>(msckf::kCalibXi0));
-  rig_.cam1.setIntrinsics(rig_.cam1.intrinsics() + dc.segment<8>(msckf::kCalibXi1));
+  td_ += dc(layout_.td);
+  for (std::size_t i = 0; i < rig_.units.size(); ++i) {
+    const auto& u = layout_.units[i];
+    StereoRig& r = rig_.units[i];
+    r.T_c0_i.so3() = r.T_c0_i.so3() * Sophus::SO3d::exp(dc.segment<3>(u.theta_ci));
+    r.T_c0_i.translation() += dc.segment<3>(u.p_ci);
+    r.cam0.setIntrinsics(r.cam0.intrinsics() + dc.segment<8>(u.xi0));
+    if (!r.has_right) continue;
+    r.T_c1_c0.so3() = r.T_c1_c0.so3() * Sophus::SO3d::exp(dc.segment<3>(u.theta_s));
+    r.T_c1_c0.translation() += dc.segment<3>(u.p_s);
+    r.cam1.setIntrinsics(r.cam1.intrinsics() + dc.segment<8>(u.xi1));
+  }
 }
 
 Eigen::Index SchmidtMsckf::landmarkCol(int j) const {
@@ -341,7 +359,7 @@ void SchmidtMsckf::augmentClone() {
     // The image was exposed at t + t_d; the filter is at t + t̂_d.  The clone is the pose at the
     // true exposure time, so its error has a part from the offset error:
     //   δp_c = δp + v̂ δt_d,   δθ_c = δθ + ω̂ δt_d   (ω̂ corrected body rate, right perturbation)
-    const Eigen::Index td = calib_start_ + msckf::kCalibTd;
+    const Eigen::Index td = calib_start_ + layout_.td;
     const Eigen::RowVectorXd P_td = P_.row(td);
     JP.topRows<3>() += imu_.value.v * P_td;
     JP.bottomRows<3>() += omega_ * P_td;
@@ -365,7 +383,7 @@ void SchmidtMsckf::augmentClone() {
     A.block<3, 3>(pos, 0).setIdentity();
     A.block<3, 3>(pos + 3, 6).setIdentity();
     if (calib_dim_ > 0) {
-      const Eigen::Index td = calib_start_ + msckf::kCalibTd;
+      const Eigen::Index td = calib_start_ + layout_.td;
       A.block<3, 1>(pos, td) = imu_.value.v;
       A.block<3, 1>(pos + 3, td) = omega_;
     }
@@ -386,17 +404,24 @@ int SchmidtMsckf::cloneIndex(int clone_id) const {
 //    between the two frames taken out.  Rotation moves the points but adds no
 //    depth information, so it must not count as a baseline:
 //      p' = p + R_abᵀ t_ab,   shift = f ‖π(p') − π(p)‖,
-//    for a point p in the last keyframe's camera and T_ab = T_frame⁻¹ T_key;
+//    for a point p in the last keyframe's camera and T_ab = T_frame⁻¹ T_key.  Each unit has its
+//    own camera poses; the median is over the points of all units;
 //  - interval: the last keyframe is old.
 SchmidtMsckf::KeyframeReason SchmidtMsckf::judgeKeyframe(const Clone& frame,
                                                          const Clone& last_keyframe) const {
-  const Sophus::SE3d T_bc = rig_.T_c0_i.inverse();
-  const double focal = rig_.cam0.intrinsics()(0);
-  const Sophus::SE3d T_ab = (frame.pose.value * T_bc).inverse() * (last_keyframe.pose.value * T_bc);
-  const Eigen::Vector3d shift = T_ab.so3().inverse() * T_ab.translation();
+  std::vector<Eigen::Vector3d> shifts;  // R_abᵀ t_ab of each unit
+  shifts.reserve(rig_.units.size());
+  for (const StereoRig& cameras : rig_.units) {
+    const Sophus::SE3d T_bc = cameras.T_c0_i.inverse();
+    const Sophus::SE3d T_ab =
+        (frame.pose.value * T_bc).inverse() * (last_keyframe.pose.value * T_bc);
+    shifts.emplace_back(T_ab.so3().inverse() * T_ab.translation());
+  }
   std::vector<double> parallax;
-  for (const auto& [id, p] : last_keyframe.points) {
-    const Eigen::Vector3d q = p + shift;
+  for (const auto& [id, point] : last_keyframe.points) {
+    const Eigen::Vector3d& p = point.p_c;
+    const Eigen::Vector3d q = p + shifts[static_cast<std::size_t>(point.unit)];
+    const double focal = rig_.unit(point.unit).cam0.intrinsics()(0);
     if (!frame.points.contains(id) || p.z() < kMinDepth || q.z() < kMinDepth) continue;
     parallax.push_back(focal * (q.head<2>() / q.z() - p.head<2>() / p.z()).norm());
   }
@@ -482,6 +507,7 @@ std::pair<std::vector<SchmidtMsckf::TrackTask>, std::vector<int>> SchmidtMsckf::
       tasks.push_back({.feature_id = id, .live = live});
     } else if (diagnostics_enabled_) {
       diagnostics_.push_back({.feature_id = id,
+                              .unit = track.back().unit,
                               .observations = static_cast<int>(track.size()),
                               .outcome = TrackOutcome::kTooShort,
                               .pixel = track.back().z.head<2>()});
@@ -556,15 +582,18 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
     int id;
     Eigen::Vector4d z;
     bool stereo;
+    int unit;
   };
   std::vector<LandmarkObs> landmark_obs;
   for (const auto& f : features) {
     if (!seen.insert(f.id).second) continue;  // duplicate id within one frame
     const Eigen::Vector4d z(f.u_l, f.v_l, f.u_r, f.v_r);
+    const bool stereo = f.stereo && rig_.unit(f.unit).has_right;
     if (const auto it = landmark_of_feature_.find(f.id); it != landmark_of_feature_.end()) {
-      landmark_obs.push_back({.id = f.id, .z = z, .stereo = f.stereo});
+      landmark_obs.push_back({.id = f.id, .z = z, .stereo = stereo, .unit = f.unit});
     } else {
-      tracks_[f.id].push_back({.clone_id = current_id, .z = z, .stereo = f.stereo, .p_c = f.p_c});
+      tracks_[f.id].push_back(
+          {.clone_id = current_id, .z = z, .stereo = stereo, .p_c = f.p_c, .unit = f.unit});
     }
   }
 
@@ -575,7 +604,7 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
 
   // 3. Window and tracks to process
   for (const auto& f : features)
-    clones_.back().points.emplace(f.id, f.p_c);
+    clones_.back().points.emplace(f.id, Clone::Point{.p_c = f.p_c, .unit = f.unit});
   const WindowPlan plan = planWindow();
   const auto [tasks, ended] = selectTracks(seen, plan);
 
@@ -585,6 +614,7 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
   const auto process = [&](int id, const Track& track, int min_observations, bool promote) {
     ++stats_.tracks_processed;
     TrackDiagnostic diag{.feature_id = id,
+                         .unit = track.back().unit,
                          .observations = static_cast<int>(track.size()),
                          .pixel = track.back().z.head<2>()};
     TrackResidual res;
@@ -611,12 +641,12 @@ void SchmidtMsckf::update(const std::vector<Feature>& features) {
   EASY_BLOCK("Landmark residuals", profiler::colors::Green);
   std::vector<LandmarkResidual> landmark_res;
   std::vector<int> rejected;
-  for (const auto& [id, z, stereo] : landmark_obs) {
+  for (const auto& [id, z, stereo, unit] : landmark_obs) {
     const int j = landmark_of_feature_.at(id);  // still present: it was seen
     ++stats_.landmark_obs;
     LandmarkResidual res;
-    LandmarkDiagnostic diag{.feature_id = id, .pixel = z.head<2>()};
-    const bool accepted = landmarkResidual(j, z, stereo, res, diag);
+    LandmarkDiagnostic diag{.feature_id = id, .unit = unit, .pixel = z.head<2>()};
+    const bool accepted = landmarkResidual(j, z, stereo, unit, res, diag);
     if (diagnostics_enabled_) landmark_diagnostics_.push_back(diag);
     if (accepted) {
       ++stats_.landmark_obs_accepted;
@@ -689,7 +719,7 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
   for (const auto& o : track) {
     const int k = cloneIndex(o.clone_id);
     if (k < 0) continue;
-    obs.push_back({.T_wb = clones_[k].pose.value, .z = o.z, .stereo = o.stereo});
+    obs.push_back({.T_wb = clones_[k].pose.value, .z = o.z, .stereo = o.stereo, .unit = o.unit});
     idx.push_back(k);
   }
   if (std::cmp_less(obs.size(), min_observations)) return false;
@@ -705,7 +735,7 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
   diag.p_w = p_f;
   {
     const Clone& newest = clones_[idx.back()];
-    diag.depth = (rig_.T_c0_i * (newest.pose.value.inverse() * p_f)).z();
+    diag.depth = (rig_.unit(obs.back().unit).T_c0_i * (newest.pose.value.inverse() * p_f)).z();
   }
   diag.outcome = TrackOutcome::kBehindCamera;
 
@@ -730,13 +760,13 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
     Eigen::MatrixXd Hf;
     Eigen::MatrixXd Hc;
     const Clone& c = clones_[idx[ui]];
-    if (!msckf::linearizeRig(rig_, c.pose.value, p_f, c.pose.first, p_f, obs[ui].z, obs[ui].stereo,
-                             ri, Hp, Hf, cd > 0 ? &Hc : nullptr)) {
+    if (!msckf::linearizeRig(rig_.unit(obs[ui].unit), c.pose.value, p_f, c.pose.first, p_f,
+                             obs[ui].z, obs[ui].stereo, ri, Hp, Hf, cd > 0 ? &Hc : nullptr)) {
       return false;
     }
     const Eigen::Index n_i = ri.size();
     H_loc.block(row, cd + (kCloneDim * i), n_i, kCloneDim) = Hp;
-    if (cd > 0) H_loc.block(row, 0, n_i, cd) = Hc;
+    if (cd > 0) layout_.scatter(obs[ui].unit, Hc, H_loc.block(row, 0, n_i, cd));
     H_f.middleRows(row, n_i) = Hf;
     r.segment(row, n_i) = ri;
     last_row = row;
@@ -856,7 +886,7 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
 
 // Landmark observation from the newest clone (the current pose):
 //   r = z − h(π_N, f_j),   H = [H_pose on π_N, H_f on f_j],   3 rows.
-bool SchmidtMsckf::landmarkResidual(int j, const Eigen::Vector4d& z, bool stereo,
+bool SchmidtMsckf::landmarkResidual(int j, const Eigen::Vector4d& z, bool stereo, int unit,
                                     LandmarkResidual& res, LandmarkDiagnostic& diag) {
   EASY_FUNCTION(profiler::colors::Green);
   const int c = numClones() - 1;
@@ -867,8 +897,8 @@ bool SchmidtMsckf::landmarkResidual(int j, const Eigen::Vector4d& z, bool stereo
   Eigen::MatrixXd Hf;
   Eigen::MatrixXd Hc;
   const Eigen::Index cd = calib_dim_;
-  if (!msckf::linearizeRig(rig_, clone.pose.value, lm.point.value, clone.pose.first, lm.point.first,
-                           z, stereo, r, Hp, Hf, cd > 0 ? &Hc : nullptr)) {
+  if (!msckf::linearizeRig(rig_.unit(unit), clone.pose.value, lm.point.value, clone.pose.first,
+                           lm.point.first, z, stereo, r, Hp, Hf, cd > 0 ? &Hc : nullptr)) {
     return false;
   }
 
@@ -886,9 +916,11 @@ bool SchmidtMsckf::landmarkResidual(int j, const Eigen::Vector4d& z, bool stereo
   for (Eigen::Index i = 0; i < 3; ++i)
     cols.push_back(lc + i);
   const Eigen::MatrixXd Pb = P_(cols, cols);
+  Eigen::MatrixXd H_calib = Eigen::MatrixXd::Zero(r.size(), cd);
+  if (cd > 0) layout_.scatter(unit, Hc, H_calib);
   Eigen::MatrixXd Hb(r.size(), cd + 9);
   if (cd > 0) {
-    Hb << Hc, Hp, Hf;
+    Hb << H_calib, Hp, Hf;
   } else {
     Hb << Hp, Hf;
   }
@@ -906,7 +938,7 @@ bool SchmidtMsckf::landmarkResidual(int j, const Eigen::Vector4d& z, bool stereo
   res.landmark = j;
   res.H_pose = std::move(Hp);
   res.H_f = std::move(Hf);
-  res.H_calib = std::move(Hc);
+  res.H_calib = std::move(H_calib);
   res.r = std::move(r);
   return true;
 }

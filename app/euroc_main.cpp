@@ -68,7 +68,7 @@ int main(int argc, char** argv) {
   try {
     const Config config = loadConfig(options->config);
     log->info("Loaded config from: {}", options->config);
-    EurocReader reader(options->sequence);
+    EurocReader reader(options->sequence, config.camera.cameraNumbers());
     if (const auto loaded = reader.load(); !loaded) {
       log->error("Failed to load the sequence {}: {}", options->sequence, loaded.error());
       return 1;

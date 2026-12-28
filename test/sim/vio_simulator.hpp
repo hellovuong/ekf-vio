@@ -105,6 +105,21 @@ inline StereoCamera defaultCamera() {
   return cam;
 }
 
+// The default camera's pair to the front and single cameras of the same kind that look to the
+// left, back and right: a unit of each kind, without overlap between the units.
+inline CameraRig multiCameraRig(bool stereo_front = true) {
+  const StereoCamera cam = defaultCamera();
+  const StereoRig front = cam;
+  CameraRig rig;
+  for (int k = 0; k < 4; ++k) {
+    // Camera k is camera 0 turned by k · 90° about the body z axis
+    const Sophus::SE3d turn(Sophus::SO3d::rotZ(0.5 * M_PI * k), Eigen::Vector3d::Zero());
+    rig.units.push_back(StereoRig::single(front.cam0, front.T_c0_i * turn.inverse()));
+  }
+  if (stereo_front) rig.units.front() = front;
+  return rig;
+}
+
 class VioSimulator {
  public:
   VioSimulator(const SimConfig& cfg, StereoCamera cam, unsigned seed)
@@ -211,29 +226,39 @@ class VioSimulator {
   }
 
   // ---- Camera rig with calibration errors -----------------------------------
-  // Features of the image stamped t_stamp, exposed at t_stamp + time_offset, seen through the
-  // true rig `truth` (which may differ from the rig the filter is given).  Each pixel gets its
-  // own noise; p_c is the true point in the left camera (a triangulation seed only).
-  std::vector<Feature> rigFeatures(double t_stamp, const StereoRig& truth, double time_offset) {
+  // Features of the images stamped t_stamp, exposed at t_stamp + time_offset, seen through the
+  // true cameras `truth` (which may differ from the rig the filter is given).  Each pixel gets its
+  // own noise; p_c is the true point in the left camera (a triangulation seed only).  A unit with a
+  // right camera gives stereo features only.  A landmark has another id in each unit.
+  std::vector<Feature> rigFeatures(double t_stamp, const CameraRig& truth, double time_offset) {
     std::normal_distribution<double> n(0.0, cfg_.sigma_pixel);
     const double t = t_stamp + time_offset;
     const Sophus::SE3d T_wb(rotation(t), position(t));
+    const auto inside = [&](double u, double v) {
+      return u >= 0 && u < cfg_.width && v >= 0 && v < cfg_.height;
+    };
     std::vector<Feature> out;
-    for (std::size_t i = 0; i < landmarks_.size(); ++i) {
-      const Eigen::Vector3d p_c = truth.T_c0_i * (T_wb.inverse() * landmarks_[i]);
-      if (p_c.z() < cfg_.min_depth || p_c.z() > cfg_.max_depth) continue;
-      Eigen::Vector4d z;
-      if (!msckf::projectRig(truth, T_wb, landmarks_[i], true, z)) continue;
-      if (z(0) < 0 || z(0) >= cfg_.width || z(1) < 0 || z(1) >= cfg_.height) continue;
-      if (z(2) < 0 || z(2) >= cfg_.width || z(3) < 0 || z(3) >= cfg_.height) continue;
-      Feature f;
-      f.id = static_cast<int>(i);
-      f.u_l = z(0) + n(rng_);
-      f.v_l = z(1) + n(rng_);
-      f.u_r = z(2) + n(rng_);
-      f.v_r = z(3) + n(rng_);
-      f.p_c = p_c;
-      out.push_back(f);
+    for (int unit = 0; unit < truth.size(); ++unit) {
+      const StereoRig& cameras = truth.unit(unit);
+      for (std::size_t i = 0; i < landmarks_.size(); ++i) {
+        const Eigen::Vector3d p_c = cameras.T_c0_i * (T_wb.inverse() * landmarks_[i]);
+        if (p_c.z() < cfg_.min_depth || p_c.z() > cfg_.max_depth) continue;
+        Eigen::Vector4d z;
+        if (!msckf::projectRig(cameras, T_wb, landmarks_[i], cameras.has_right, z)) continue;
+        if (!inside(z(0), z(1)) || (cameras.has_right && !inside(z(2), z(3)))) continue;
+        Feature f{};
+        f.id = (static_cast<int>(i) * truth.size()) + unit;
+        f.unit = unit;
+        f.stereo = cameras.has_right;
+        f.u_l = z(0) + n(rng_);
+        f.v_l = z(1) + n(rng_);
+        if (f.stereo) {
+          f.u_r = z(2) + n(rng_);
+          f.v_r = z(3) + n(rng_);
+        }
+        f.p_c = p_c;
+        out.push_back(f);
+      }
     }
     return out;
   }

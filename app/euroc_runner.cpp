@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <iomanip>
+#include <iterator>
 #include <numbers>
 #include <sstream>
 #include <stdexcept>
@@ -83,23 +84,11 @@ const char* attemptOutcome(const DynamicStart::Attempt& attempt) {
   return statusName(attempt.joint.status);
 }
 
-StereoRig makeRig(const CameraConfig& config) {
-  const auto camera = [&](const CameraIntrinsics& c) {
-    CameraModel::Intrinsics xi;
-    xi << c.fx, c.fy, c.cx, c.cy, c.distortion[0], c.distortion[1], c.distortion[2],
-        c.distortion[3];
-    return CameraModel(c.model, xi, config.image_width, config.image_height);
-  };
-  const auto pose = [](const Eigen::Matrix4d& T) {
-    return Sophus::SE3d(Eigen::Quaterniond(T.topLeftCorner<3, 3>()).normalized(),
-                        T.topRightCorner<3, 1>());
-  };
-  StereoRig rig;
-  rig.cam0 = camera(config.cam0);
-  rig.cam1 = camera(config.cam1);
-  rig.T_c0_i = pose(config.T_BS0).inverse();
-  rig.T_c1_c0 = pose(config.T_BS1).inverse() * pose(config.T_BS0);
-  return rig;
+// "equidistant pair, baseline 0.1010 m" or "equidistant camera"
+std::string describe(const StereoRig& unit) {
+  const char* model = unit.cam0.type() == CameraModel::Type::kRadtan ? "radtan" : "equidistant";
+  if (!unit.has_right) return fmt::format("{} camera", model);
+  return fmt::format("{} pair, baseline {:.4f} m", model, unit.T_c1_c0.translation().norm());
 }
 
 ImuMat initialCovariance(const InitialCovarianceConfig& c) {
@@ -117,9 +106,8 @@ EurocRunner::EurocRunner(RunOptions options, const Config& config, const EurocRe
       config_(config),
       reader_(reader),
       log_(get_logger()),
-      rig_(makeRig(config.camera)),
+      rig_(config.camera.rig()),
       estimator_(rig_, config.estimator),
-      tracker_(rig_, config.tracker),
       motion_prior_(config.estimator.imu.gravity),
       sequencer_({.time_offset = [this] { return estimator_.timeOffset(); },
                   .predict =
@@ -132,9 +120,10 @@ EurocRunner::EurocRunner(RunOptions options, const Config& config, const EurocRe
                         updateFilter(std::move(frame), exposure_time);
                       }}),
       trajectory_("euroc_traj.csv") {
-  log_->info("Cameras: {} pair, baseline {:.4f} m",
-             rig_.cam0.type() == CameraModel::Type::kRadtan ? "radtan" : "equidistant",
-             rig_.T_c1_c0.translation().norm());
+  for (int i = 0; i < rig_.size(); ++i) {
+    log_->info("Cameras: {}", describe(rig_.unit(i)));
+    trackers_.emplace_back(rig_.unit(i), config.tracker, i, rig_.size());
+  }
   trajectory_ << "# timestamp,px,py,pz,qw,qx,qy,qz\n";
   createInitializers();
   if (!options_.log_dir.empty()) {
@@ -152,13 +141,22 @@ void EurocRunner::createInitializers() {
   if (init.mode == Mode::kStatic || init.mode == Mode::kAuto) {
     StaticInitializer::Params params = init.at_rest;
     params.focal_px =
-        rig_.cam0.intrinsics()(0);  // pixels per radian at the image centre, both models
+        rig_.unit(0).cam0.intrinsics()(0);  // pixels per radian at the image centre, both models
     static_init_.emplace(params);
     log_->info("Initialisation: from a {:.1f} s window at rest", params.window);
   }
   if (init.mode == Mode::kDynamic || init.mode == Mode::kAuto || !options_.init_eval.empty()) {
-    dynamic_init_.emplace(init.in_motion, estimator_.priorRig(), ImuState{});
-    log_->info("Initialisation: from a {:.1f} s window in motion", init.in_motion.window);
+    // It takes its scale from stereo points, so it uses the first unit that is a pair
+    const auto pair = std::ranges::find_if(rig_.units, &StereoRig::has_right);
+    if (pair != rig_.units.end()) {
+      dynamic_unit_ = static_cast<int>(pair - rig_.units.begin());
+      dynamic_init_.emplace(init.in_motion, *pair, ImuState{});
+      log_->info("Initialisation: from a {:.1f} s window in motion", init.in_motion.window);
+    } else if (static_init_) {
+      log_->warn("No start in motion: it needs a stereo pair");
+    } else {
+      throw std::runtime_error("the start in motion needs a stereo pair");
+    }
   }
   if (!options_.init_eval.empty()) {
     start_log_.emplace(options_.init_eval);
@@ -169,7 +167,7 @@ void EurocRunner::createInitializers() {
 
 bool EurocRunner::run() {
   reader_.replay([this](const ImuData& imu) { onImu(imu); },
-                 [this](const StereoImages& images) { onStereo(images); });
+                 [this](const CameraFrame& images) { onFrame(images); });
   sequencer_.finish();
 #ifdef EKF_VIO_WITH_RERUN
   if (rerun_) rerun_->stop();
@@ -185,9 +183,9 @@ void EurocRunner::onImu(const ImuData& imu) {
   if (!started_ && dynamic_init_) startInMotion(*dynamic_init_, previous, imu);
 }
 
-void EurocRunner::onStereo(const StereoImages& images) {
+void EurocRunner::onFrame(const CameraFrame& images) {
   EASY_BLOCK("Frame", profiler::colors::Blue);
-  if (images.left.empty() || images.right.empty()) return;
+  if (std::ranges::any_of(images.images, &cv::Mat::empty)) return;
   if (!started_ && !static_init_ && !dynamic_init_) {
     startFromGroundTruth(images.timestamp);
     return;
@@ -200,42 +198,62 @@ void EurocRunner::onStereo(const StereoImages& images) {
     return;
   }
   // The window in motion is solved in startInMotion, once the readings have reached the frame
-  if (dynamic_init_) dynamic_init_->addFrame(frame.stamp, frame.features);
+  if (dynamic_init_) {
+    std::vector<Feature> of_pair;
+    std::ranges::copy_if(frame.features, std::back_inserter(of_pair),
+                         [this](const Feature& f) { return f.unit == dynamic_unit_; });
+    dynamic_init_->addFrame(frame.stamp, of_pair);
+  }
   if (static_init_ && !start_log_) startAtRest(*static_init_, frame);
 }
 
-EurocRunner::PendingFrame EurocRunner::trackFrame(const StereoImages& images) {
+EurocRunner::PendingFrame EurocRunner::trackFrame(const CameraFrame& images) {
   EASY_FUNCTION(profiler::colors::Blue);
   const auto begin = Clock::now();
   PendingFrame frame;
   frame.stamp = images.timestamp;
-  // The matcher uses the current rig estimate and its left-right covariance; before the filter
-  // starts, the calibrated rig
-  if (started_ && estimator_.calibrationDim() > 0) {
-    const Eigen::Matrix<double, 6, 6> P_S =
-        estimator_.calibrationCovariance().block<6, 6>(msckf::kCalibThetaS, msckf::kCalibThetaS);
-    tracker_.setRig(estimator_.rig(), &P_S);
-  }
+  const bool calibrating = started_ && estimator_.calibrationDim() > 0;
+  const Eigen::MatrixXd P_calib =
+      calibrating ? estimator_.calibrationCovariance() : Eigen::MatrixXd();
   motion_prior_.setTemperatureReference(estimator_.temperatureReference());
-  if (const auto prior = motion_prior_.prior(frame.stamp, estimator_.state(),
-                                             estimator_.timeOffset(), estimator_.rig().T_c0_i))
-    tracker_.setMotionPrior(prior->T_c1_c0, prior->dt);
-  frame.features = tracker_.track(images.left, images.right);
+  auto image = images.images.begin();
+  for (int i = 0; i < rig_.size(); ++i) {
+    StereoTracker& tracker = trackers_[static_cast<std::size_t>(i)];
+    // The matcher uses the current rig estimate and its left-right covariance; before the filter
+    // starts, the calibrated rig
+    if (calibrating) {
+      const int s = estimator_.calibrationLayout().units[static_cast<std::size_t>(i)].theta_s;
+      Eigen::Matrix<double, 6, 6> P_S = Eigen::Matrix<double, 6, 6>::Zero();
+      if (s >= 0) P_S = P_calib.block<6, 6>(s, s);
+      tracker.setRig(estimator_.rig(i), &P_S);
+    }
+    if (const auto prior = motion_prior_.prior(frame.stamp, estimator_.state(),
+                                               estimator_.timeOffset(), estimator_.rig(i).T_c0_i))
+      tracker.setMotionPrior(prior->T_c1_c0, prior->dt);
+    const cv::Mat left = *image++;
+    const cv::Mat right = rig_.unit(i).has_right ? *image++ : cv::Mat();
+    const auto features = tracker.track(left, right);
+    frame.features.insert(frame.features.end(), features.begin(), features.end());
+
+    const auto& stats = tracker.lastStats();
+    ++totals_.views;
+    totals_.prior_views += stats.prior_used ? 1 : 0;
+    totals_.ransac_fallbacks += stats.gate_fallback ? 1 : 0;
+    totals_.lk_fallbacks += stats.lk_fallback;
+  }
   motion_prior_.onTracked(frame.stamp);
-  frame.track_stats = tracker_.lastStats();
-  frame.point_diagnostics = tracker_.lastDiagnostics();
+  frame.track_stats = trackers_.front().lastStats();
+  frame.point_diagnostics = trackers_.front().lastDiagnostics();
   frame.track = Clock::now() - begin;
 
   ++totals_.tracked_frames;
   totals_.features += std::ssize(frame.features);
   totals_.stereo_features += std::ranges::count_if(frame.features, &Feature::stereo);
-  totals_.prior_frames += frame.track_stats.prior_used ? 1 : 0;
-  totals_.ransac_fallbacks += frame.track_stats.gate_fallback ? 1 : 0;
-  totals_.lk_fallbacks += frame.track_stats.lk_fallback;
 
   if (options_.rerun != RunOptions::Rerun::kOff) {
-    frame.left = images.left;
-    if (options_.debug) frame.right = images.right;
+    // The viewer shows the first unit
+    frame.left = images.images[0];
+    if (options_.debug && rig_.unit(0).has_right) frame.right = images.images[1];
   }
   return frame;
 }
@@ -377,14 +395,14 @@ void EurocRunner::openRerun() {
   std::ostringstream config_text;
   config_text << std::ifstream(options_.config).rdbuf();
   options.config_text = config_text.str();
-  options.camera = rig_.cam0;
-  options.T_cam_imu = rig_.T_c0_i;
+  options.camera = rig_.unit(0).cam0;
+  options.T_cam_imu = rig_.unit(0).T_c0_i;
   options.gt_has_bias = std::ranges::any_of(reader_.groundTruth(), [](const GroundTruth& gt) {
     return !gt.b_g.isZero(0.0) || !gt.b_a.isZero(0.0);
   });
   rerun_.emplace(std::move(options));
   if (!rerun_->start()) throw std::runtime_error("cannot start the Rerun logger");
-  tracker_.setDiagnostics(options_.debug);
+  trackers_.front().setDiagnostics(options_.debug);
   estimator_.setDiagnostics(options_.debug || analysis_log_);
 }
 
@@ -411,6 +429,10 @@ void EurocRunner::showFrame(PendingFrame&& frame, double exposure_time, const Im
   f.track_diagnostics = estimator_.lastDiagnostics();
   f.landmark_diagnostics = estimator_.lastLandmarkDiagnostics();
   f.features = std::move(frame.features);
+  const auto other_unit = [](const auto& x) { return x.unit != 0; };  // the images are of unit 0
+  std::erase_if(f.features, other_unit);
+  std::erase_if(f.track_diagnostics, other_unit);
+  std::erase_if(f.landmark_diagnostics, other_unit);
   f.track_stats = frame.track_stats;
   f.point_diagnostics = std::move(frame.point_diagnostics);
   f.ground_truth = interpolateGroundTruth(reader_.groundTruth(), exposure_time, kGtMaxGap);
@@ -452,7 +474,7 @@ bool EurocRunner::report() const {
   }
   if (!started_) {
     if (!static_init_ && !dynamic_init_) {
-      log_->error("Never initialised: no ground-truth sample within 50 ms of any stereo frame");
+      log_->error("Never initialised: no ground-truth sample within 50 ms of any frame");
     }
     if (static_init_) {
       log_->error("Never initialised: no window at rest (last reason: {})",
@@ -472,12 +494,13 @@ bool EurocRunner::report() const {
                100.0 * static_cast<double>(totals_.stereo_features) /
                    static_cast<double>(std::max(totals_.features, 1L)));
     log_->info(
-        "Motion prior: {} of {} frames, RANSAC fallback in {}, {} points tracked again without it",
-        totals_.prior_frames, totals_.tracked_frames, totals_.ransac_fallbacks,
-        totals_.lk_fallbacks);
+        "Motion prior: {} of {} frames, RANSAC fallback in {}, {} points tracked again without "
+        "it{}",
+        totals_.prior_views, totals_.views, totals_.ransac_fallbacks, totals_.lk_fallbacks,
+        rig_.size() > 1 ? " (summed over the camera units)" : "");
   }
   const auto& p = estimator_.state().T_wb.translation();
-  log_->info("Processed {} stereo frames, {} IMU samples", totals_.updates, reader_.numImu());
+  log_->info("Processed {} frames, {} IMU samples", totals_.updates, reader_.numImu());
   log_->info("Final pos: ({:.3f}, {:.3f}, {:.3f})", p.x(), p.y(), p.z());
   log_->info("Trajectory saved to euroc_traj.csv");
   if (estimator_.calibrationDim() > 0 || estimator_.imuIntrinsicsDim() > 0) {

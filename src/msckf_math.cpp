@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace ekf_vio::msckf {
 
@@ -109,6 +110,36 @@ double chi2Quantile95(int dof) {
   return k * c * c * c;
 }
 
+CalibLayout::CalibLayout(const CameraRig& rig) {
+  const auto take = [this](int size) { return std::exchange(dim, dim + size); };
+  units.reserve(rig.units.size());
+  for (const StereoRig& cameras : rig.units) {
+    Unit u;
+    u.theta_ci = take(3);
+    u.p_ci = take(3);
+    if (cameras.has_right) {
+      u.theta_s = take(3);
+      u.p_s = take(3);
+    }
+    if (units.empty()) td = take(1);
+    u.xi0 = take(CameraModel::kNumIntrinsics);
+    if (cameras.has_right) u.xi1 = take(CameraModel::kNumIntrinsics);
+    units.push_back(u);
+  }
+}
+
+void CalibLayout::scatter(int u, const Eigen::MatrixXd& H_unit,
+                          Eigen::Ref<Eigen::MatrixXd> H) const {
+  const Unit& to = units[static_cast<std::size_t>(u)];
+  H.middleCols<3>(to.theta_ci) = H_unit.middleCols<3>(kCalibThetaCI);
+  H.middleCols<3>(to.p_ci) = H_unit.middleCols<3>(kCalibPCI);
+  H.middleCols<8>(to.xi0) = H_unit.middleCols<8>(kCalibXi0);
+  if (to.xi1 < 0) return;
+  H.middleCols<3>(to.theta_s) = H_unit.middleCols<3>(kCalibThetaS);
+  H.middleCols<3>(to.p_s) = H_unit.middleCols<3>(kCalibPS);
+  H.middleCols<8>(to.xi1) = H_unit.middleCols<8>(kCalibXi1);
+}
+
 // Stereo-rig measurement model
 bool projectRig(const StereoRig& rig, const Sophus::SE3d& T_wb, const Eigen::Vector3d& p_f,
                 bool stereo, Eigen::Vector4d& z) {
@@ -181,12 +212,12 @@ bool linearizeRig(const StereoRig& rig, const Sophus::SE3d& T_wb, const Eigen::V
   return true;
 }
 
-std::optional<Eigen::Vector3d> triangulateRig(const StereoRig& rig,
+std::optional<Eigen::Vector3d> triangulateRig(const CameraRig& rig,
                                               const std::vector<RigObservation>& obs,
                                               const Eigen::Vector3d& p_c_init,
                                               const TriangulationParams& params) {
   if (obs.empty()) return std::nullopt;
-  const Sophus::SE3d T_i_c0 = rig.T_c0_i.inverse();
+  const Sophus::SE3d T_i_c0 = rig.unit(obs.front().unit).T_c0_i.inverse();
   const Sophus::SE3d T_w_cA = obs.front().T_wb * T_i_c0;
 
   // Per row block: camera model, transform anchor → that camera, measured pixel
@@ -199,14 +230,15 @@ std::optional<Eigen::Vector3d> triangulateRig(const StereoRig& rig,
   std::vector<View> views;
   views.reserve(2 * obs.size());
   for (const auto& o : obs) {
-    const Sophus::SE3d T_c0A = rig.T_c0_i * o.T_wb.inverse() * T_w_cA;
-    views.push_back({.cam = &rig.cam0,
+    const StereoRig& cameras = rig.unit(o.unit);
+    const Sophus::SE3d T_c0A = cameras.T_c0_i * o.T_wb.inverse() * T_w_cA;
+    views.push_back({.cam = &cameras.cam0,
                      .R = T_c0A.rotationMatrix(),
                      .t = T_c0A.translation(),
                      .z = o.z.head<2>()});
     if (o.stereo) {
-      const Sophus::SE3d T_c1A = rig.T_c1_c0 * T_c0A;
-      views.push_back({.cam = &rig.cam1,
+      const Sophus::SE3d T_c1A = cameras.T_c1_c0 * T_c0A;
+      views.push_back({.cam = &cameras.cam1,
                        .R = T_c1A.rotationMatrix(),
                        .t = T_c1A.translation(),
                        .z = o.z.tail<2>()});
