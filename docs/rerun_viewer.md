@@ -137,7 +137,7 @@ skipped, so the error and NEES plots have holes there.
 | Promotion gap above about 20 mm | A poorly triangulated landmark. The median is below 1 mm |
 
 **Do not lower `sigma_pixel` just because NIS/dof is low.** On V1_01, NIS/dof is 0.12–0.14 at
-1.5 px, yet 0.6–0.8 px diverges (see [benchmarks.md](benchmarks.md)). Tracking errors are
+1.5 px, yet 0.6–0.8 px diverged in an earlier version. Tracking errors are
 heavy-tailed and correlated in time, so NIS alone does not give the right noise level.
 
 On TUM-VI room1 the position error reaches about 0.2 m, outside its 3σ bounds, and yaw error

@@ -782,7 +782,8 @@ algebraically the same as a SLAM update with the feature followed by marginalisi
   of tracks with a 2 px outlier and 0.05 % of good tracks. On TUM-VI magistrale 2, the gate together
   with the fix to the stereo sub-pixel step, `sigma_pixel` 1.0, ten keyframes and no landmarks took
   the end yaw error from 36.7° to 3.9° (ATE 12.1 m → 3.5 m). It was 0.8 px until the reference patches (§21)
-  lowered the tracker error; the results at 0.5 px are in [benchmarks.md](benchmarks.md#tum-vi-stricter-track-gate).
+  lowered the tracker error. 0.5 instead of 0.8 px gives an ATE ratio of 0.94 over 21 sequences (95 % interval
+  0.86–1.02): magistrale 1 falls from 1.52 to 1.12 m, corridor 2 rises from 0.16 to 0.27 m.
 - **Shift gate** (`estimator.shift_gate_min_range`, 5 m on TUM-VI, off by default): where a near edge
   crosses a far one, the tracker sees a corner that is no point. From left to right it moves with one
   edge, over time with the other, so its stereo depth and its depth from motion disagree. The
@@ -801,15 +802,15 @@ algebraically the same as a SLAM update with the feature followed by marginalisi
   of that is not known. ATE ratio to the filter without the gate, 12 TUM-VI sequences, 3 runs each
   (bootstrap over runs):
 
-| | `tumvi_room.yaml` | `tumvi_refit.yaml` |
-|---|---|---|
-| Slides 3 | 0.63 (2.09 → 1.36 m) | 0.62 (1.86 → 1.16 m) |
-| Slides 1 | 0.81 | 0.24 |
-| Slides 2 | 0.92 | 1.46 (0.99–2.16) |
-| Corridors 1 / 2 / 3 / 4 | 1.25 / 1.02 / 0.88 / 0.93 | 1.16 / 0.94 / 1.21 / 0.88 |
-| Rooms 1 / 2 / 3 / 4 / 5 | 1.14 / 0.92 / 0.97 / 1.02 / 0.99 | 1.12 / 0.96 / 0.98 / 0.92 / 0.97 |
-| Mean of 12 | 0.94 (0.89–1.00) | 0.89 (0.84–0.93) |
-| Without slides 1 and 3 | 1.00 (0.94–1.06) | 1.05 (0.99–1.11) |
+| | ATE ratio |
+|---|---|
+| Slides 3 | 0.63 (2.09 → 1.36 m) |
+| Slides 1 | 0.81 |
+| Slides 2 | 0.92 |
+| Corridors 1 / 2 / 3 / 4 | 1.25 / 1.02 / 0.88 / 0.93 |
+| Rooms 1 / 2 / 3 / 4 / 5 | 1.14 / 0.92 / 0.97 / 1.02 / 0.99 |
+| Mean of 12 | 0.94 (0.89–1.00) |
+| Without slides 1 and 3 | 1.00 (0.94–1.06) |
 
   The gain is on slides 1 and 3, which cross a hall where a bridge and stairs stand in front of a glass
   roof. The 5 m were chosen on slides 2, 3 and corridor 2; other limits, `t` and `σ_g` were not tried
@@ -2239,7 +2240,7 @@ variation across recordings.
 
 EuRoC kept RANSAC at this stage, on rectified images (V1_01 / V1_02 with the plane gate 0.053 / 0.035 m, with
 RANSAC 0.051 / 0.034 m). It now runs on the raw images with the same tracker settings as TUM-VI, this gate
-included ([results](benchmarks.md#euroc-one-path-with-tum-vi)).
+included ([results](benchmarks.md#euroc)).
 
 ## 20. ECC Patch Alignment
 
@@ -2411,7 +2412,7 @@ compete first; the next ones follow while the frame still misses features.
 
 **Results.** Together with the reference patches, and with 150 instead of 300 features, the ATE over 21 TUM-VI
 sequences falls to 0.70 of the previous front end's (95 % interval 0.60–0.83), better on 18. Magistrales 2 and 3
-get worse ([table](benchmarks.md#tum-vi-reference-patches-and-selection-by-information)). On magistrale 2,
+get about 50 % worse. On magistrale 2,
 150 features chosen by grid give 1.45 m and 150 chosen by information 0.79 m, both without reference patches.
 
 ---

@@ -97,7 +97,7 @@ tracker:
 # Each block: fixed (config value), consider (its uncertainty is used, the value never moves) or
 # estimate.  The left-right transform has to be estimated: in the V2 recordings it is 3.7 mrad
 # (1.7 px) away from the data set's calibration, and with the calibration only 9 % of the features
-# find their right match, against 80 % with the estimate (docs/benchmarks.md).
+# find their right match, against 80 % with the estimate.
 calibration:
   imu_extrinsics:    estimate
   stereo_extrinsics: estimate

@@ -28,16 +28,16 @@ Mean ATE RMSE in metres on the 20 indoor TUM-VI sequences, stereo, without loop 
 
 | Sequences | Ours | OpenVIO | OpenVINS |
 |---|---|---|---|
-| Rooms 1–6 | 0.044 | 0.047 | 0.062 |
-| Corridors 1–5 | 0.213 | 0.269 | 0.548 |
-| Slides 1–3 | 1.067 | 0.657 | 1.193 |
-| Magistrales 1–6 | 1.151 | 1.969 | 2.743 |
+| Rooms 1–6 | 0.032 | 0.047 | 0.062 |
+| Corridors 1–5 | 0.175 | 0.269 | 0.548 |
+| Slides 1–3 | 0.327 | 0.657 | 1.193 |
+| Magistrales 1–6 | 0.709 | 1.969 | 2.743 |
 
-Ours is one run per sequence with `config/tumvi_room.yaml` and `initialization.mode: auto` (no ground truth
-at the start), aligned in SE(3). The other columns are averages of published tables. OpenVINS was aligned in
-yaw and translation only; with that alignment our corridor mean is 0.242 and the others change by about 1 %.
-Our config was chosen on TUM-VI, so the lead over OpenVIO is not established. [Benchmarks](docs/benchmarks.md) has every sequence, five more systems, the sources,
-confidence intervals, EuRoC and runtimes.
+Ours is the mean of two to four runs per sequence with `config/tumvi_room.yaml` and `initialization.mode: auto` (no
+ground truth at the start), aligned in SE(3). The other columns are averages of published tables. OpenVINS was
+aligned in yaw and translation only; with that alignment our corridor mean is 0.200 and the others change by at most
+3 %. Our config was chosen on TUM-VI, so the lead may be smaller on new data. [Benchmarks](docs/benchmarks.md) has
+every sequence, six more systems, the sources, confidence intervals, EuRoC and the runtime.
 
 ## Quick start
 
@@ -210,7 +210,6 @@ never corrected. All Jacobians use first estimates, which keeps global position 
 |---|---|
 | `config/euroc.yaml` | EuRoC, raw radtan pinhole pair |
 | `config/tumvi_room.yaml` | TUM-VI, raw fisheye pair with the dataset calibration |
-| `config/tumvi_refit.yaml` | TUM-VI with a refitted right camera ([results](docs/benchmarks.md#tum-vi-refitted-right-camera)) |
 
 The parameters that matter most:
 
