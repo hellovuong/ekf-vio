@@ -2389,10 +2389,10 @@ best possible gain; the cell factor is a heuristic for errors that neighbouring 
 minimum distance and the cap per cell of section 18 stay. A new corner has no range yet and takes a
 mean of the tracked ranges, weighted by about the inverse fourth power of the distance.
 
-**Results.** Together with the reference patches, and with 150 instead of 300 features, the ATE over nine TUM-VI
-sequences falls to 0.71 of the previous front end's (95 % interval 0.58–0.89). Magistrale 2 gets about
-30 % worse ([table](benchmarks.md#tum-vi-reference-patches-and-selection-by-information)). With 200 features
-magistrale 2 has 0.74 m instead of 0.78 m, which is within the spread of the runs.
+**Results.** Together with the reference patches, and with 150 instead of 300 features, the ATE over 21 TUM-VI
+sequences falls to 0.70 of the previous front end's (95 % interval 0.60–0.82), better on 18. Magistrales 2 and 3 and
+corridor 2 get worse ([table](benchmarks.md#tum-vi-reference-patches-and-selection-by-information)). On magistrale 2,
+150 features chosen by grid give 1.45 m and 150 chosen by information 0.79 m, both without reference patches.
 
 ---
 
