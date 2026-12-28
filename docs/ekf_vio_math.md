@@ -774,14 +774,15 @@ algebraically the same as a SLAM update with the feature followed by marginalisi
 ### 10.4 Gating, compression and update
 
 - **χ² gate**: `γ = r_oᵀ (H_o P H_oᵀ + σ²I)⁻¹ r_o < χ²₀.₉₅(m−3)` (Wilson–Hilferty quantile).
-- **RMS gate** (`estimator.gate_rms_px`, 0.8 px on TUM-VI, off by default): a track that passed the
+- **RMS gate** (`estimator.gate_rms_px`, 0.5 px on TUM-VI, off by default): a track that passed the
   χ² gate is rejected if `‖r_o‖ / √(m−3)` exceeds the threshold. For a correct track `r_o` is noise
   only, so its RMS measures the tracking error directly. Unlike γ it does not scale with
   `sigma_pixel` or with `P`, so the threshold can be set from the measured tracker error while
   `sigma_pixel` stays loose enough for the χ² gate. In the unit test a 0.8 px gate rejects 93.5 %
   of tracks with a 2 px outlier and 0.05 % of good tracks. On TUM-VI magistrale 2, the gate together
   with the fix to the stereo sub-pixel step, `sigma_pixel` 1.0, ten keyframes and no landmarks took
-  the end yaw error from 36.7° to 3.9° (ATE 12.1 m → 3.5 m).
+  the end yaw error from 36.7° to 3.9° (ATE 12.1 m → 3.5 m). It was 0.8 px until the reference patches (§21)
+  lowered the tracker error; the results at 0.5 px are in [benchmarks.md](benchmarks.md#tum-vi-stricter-track-gate).
 - **Shift gate** (`estimator.shift_gate_min_range`, 5 m on TUM-VI, off by default): where a near edge
   crosses a far one, the tracker sees a corner that is no point. From left to right it moves with one
   edge, over time with the other, so its stereo depth and its depth from motion disagree. The
