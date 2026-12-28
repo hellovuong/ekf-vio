@@ -14,8 +14,6 @@ namespace ekf_vio {
 // Analysis files of a run (--log-dir):
 //   state.csv       filter state, IMU covariance and calibration per frame
 //   tracks.csv      one line per processed feature track
-//   fej.csv         cost of the first estimates per update (docs/ekf_vio_math.md §10.7)
-//   fej_clones.csv  gap between estimate and first estimate per clone
 class AnalysisLog {
  public:
   // Creates the directory and writes the headers, whose columns depend on the calibration states
@@ -27,12 +25,9 @@ class AnalysisLog {
  private:
   void writeState(double t, const SchmidtMsckf& est);
   void writeTracks(double t, const SchmidtMsckf& est);
-  void writeFej(double t, const SchmidtMsckf& est);
 
   std::ofstream state_;
   std::ofstream tracks_;
-  std::ofstream fej_;
-  std::ofstream fej_clones_;
 };
 
 // Every attempt of the start in motion (--init-eval), for scripts/evaluate_init.py

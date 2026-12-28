@@ -7,12 +7,10 @@
 #include "ekf_vio/profiler.hpp"
 
 #include <algorithm>
-#include <cstdlib>
 #include <iomanip>
 #include <numbers>
 #include <sstream>
 #include <stdexcept>
-#include <string_view>
 #include <utility>
 
 namespace ekf_vio {
@@ -104,15 +102,6 @@ StereoRig makeRig(const CameraConfig& config) {
   return rig;
 }
 
-StereoTracker::Params trackerParams(const Config& config, bool debug) {
-  StereoTracker::Params params = config.tracker;
-  if (debug) {
-    params.debug_save_dir = "debug_frames";
-    get_logger()->debug("Tracker debug frames will be saved to: debug_frames/");
-  }
-  return params;
-}
-
 ImuMat initialCovariance(const InitialCovarianceConfig& c) {
   ImuVec variances;
   variances << Eigen::Vector3d::Constant(c.position), Eigen::Vector3d::Constant(c.velocity),
@@ -123,15 +112,14 @@ ImuMat initialCovariance(const InitialCovarianceConfig& c) {
 
 }  // namespace
 
-// ---------------------------------------------------------------------------
-EurocRunner::EurocRunner(const RunOptions& options, const Config& config, const EurocReader& reader)
-    : options_(options),
+EurocRunner::EurocRunner(RunOptions options, const Config& config, const EurocReader& reader)
+    : options_(std::move(options)),
       config_(config),
       reader_(reader),
       log_(get_logger()),
       rig_(makeRig(config.camera)),
       estimator_(rig_, config.estimator),
-      tracker_(rig_, trackerParams(config, options.debug)),
+      tracker_(rig_, config.tracker),
       motion_prior_(config.estimator.imu.gravity),
       sequencer_({.time_offset = [this] { return estimator_.timeOffset(); },
                   .predict =
@@ -152,9 +140,7 @@ EurocRunner::EurocRunner(const RunOptions& options, const Config& config, const 
   if (!options_.log_dir.empty()) {
     analysis_log_.emplace(options_.log_dir, estimator_);
     estimator_.setDiagnostics(true);
-    estimator_.setFejDiagnostics(true);
   }
-  applyDiagnosticSwitch();
   if (options_.rerun != RunOptions::Rerun::kOff) openRerun();
 }
 
@@ -181,18 +167,6 @@ void EurocRunner::createInitializers() {
   }
 }
 
-// Diagnostic switch, not a configuration option: EKF_VIO_DIAG_JACOBIANS=latest evaluates every
-// Jacobian at the latest estimate (SchmidtMsckf::JacobianPoint::kLatest).
-void EurocRunner::applyDiagnosticSwitch() {
-  const char* value = std::getenv("EKF_VIO_DIAG_JACOBIANS");  // NOLINT(concurrency-mt-unsafe)
-  if (value == nullptr || std::string_view(value) == "first") return;
-  if (std::string_view(value) != "latest")
-    throw std::runtime_error("EKF_VIO_DIAG_JACOBIANS must be first or latest");
-  estimator_.setDiagnosticJacobians(SchmidtMsckf::JacobianPoint::kLatest);
-  log_->warn("Diagnostic run: Jacobians at the latest estimates (EKF_VIO_DIAG_JACOBIANS)");
-}
-
-// ---------------------------------------------------------------------------
 bool EurocRunner::run() {
   reader_.replay([this](const ImuData& imu) { onImu(imu); },
                  [this](const StereoImages& images) { onStereo(images); });
@@ -230,7 +204,6 @@ void EurocRunner::onStereo(const StereoImages& images) {
   if (static_init_ && !start_log_) startAtRest(*static_init_, frame);
 }
 
-// ---------------------------------------------------------------------------
 EurocRunner::PendingFrame EurocRunner::trackFrame(const StereoImages& images) {
   EASY_FUNCTION(profiler::colors::Blue);
   const auto begin = Clock::now();
@@ -243,12 +216,10 @@ EurocRunner::PendingFrame EurocRunner::trackFrame(const StereoImages& images) {
         estimator_.calibrationCovariance().block<6, 6>(msckf::kCalibThetaS, msckf::kCalibThetaS);
     tracker_.setRig(estimator_.rig(), &P_S);
   }
-  if (config_.motion_prior) {
-    motion_prior_.setTemperatureReference(estimator_.temperatureReference());
-    if (const auto prior = motion_prior_.prior(frame.stamp, estimator_.state(),
-                                               estimator_.timeOffset(), estimator_.rig().T_c0_i))
-      tracker_.setMotionPrior(prior->T_c1_c0, prior->dt);
-  }
+  motion_prior_.setTemperatureReference(estimator_.temperatureReference());
+  if (const auto prior = motion_prior_.prior(frame.stamp, estimator_.state(),
+                                             estimator_.timeOffset(), estimator_.rig().T_c0_i))
+    tracker_.setMotionPrior(prior->T_c1_c0, prior->dt);
   frame.features = tracker_.track(images.left, images.right);
   motion_prior_.onTracked(frame.stamp);
   frame.track_stats = tracker_.lastStats();
@@ -299,7 +270,6 @@ void EurocRunner::updateFilter(PendingFrame&& frame, double exposure_time) {
   showFrame(std::move(frame), exposure_time, prior, elapsed);
 }
 
-// ---------------------------------------------------------------------------
 void EurocRunner::startFilter(const ImuState& x0, const ImuMat& P0, double stamp,
                               const ImuData& reading) {
   estimator_.initialize(x0, P0);
@@ -388,7 +358,6 @@ void EurocRunner::startInMotion(DynamicStart& initializer, const ImuData& previo
               between ? ImuPreintegrator::interpolate(previous, imu, attempt->stamp) : imu);
 }
 
-// ---------------------------------------------------------------------------
 #ifdef EKF_VIO_WITH_RERUN
 void EurocRunner::openRerun() {
   RerunLogger::Options options;
@@ -457,7 +426,6 @@ void EurocRunner::showFrame(PendingFrame&& /*frame*/, double /*exposure_time*/,
                             const ImuState& /*prior*/, Milliseconds /*update*/) {}
 #endif  // EKF_VIO_WITH_RERUN
 
-// ---------------------------------------------------------------------------
 void EurocRunner::logTiming() const {
   if (totals_.updates == 0) return;
   const double n = totals_.updates;

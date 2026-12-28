@@ -204,7 +204,6 @@ std::string legendMarkdown() {
 
 }  // namespace
 
-// ---------------------------------------------------------------------------
 std::optional<GroundTruth> interpolateGroundTruth(const std::vector<GroundTruth>& samples, double t,
                                                   double max_gap) {
   const auto after =
@@ -229,7 +228,6 @@ std::optional<GroundTruth> interpolateGroundTruth(const std::vector<GroundTruth>
                      .b_a = mix(a.b_a, b.b_a)};
 }
 
-// ---------------------------------------------------------------------------
 RerunLogger::RerunLogger(Options options) : options_(std::move(options)), rec_("ekf_vio") {}
 
 RerunLogger::~RerunLogger() {
@@ -315,7 +313,6 @@ void RerunLogger::run() {
   }
 }
 
-// ---------------------------------------------------------------------------
 void RerunLogger::logStatic() {
   rec_.log_static("world", rerun::ViewCoordinates::RIGHT_HAND_Z_UP);
   rec_.log_static("info/config", rerun::TextDocument("```yaml\n" + options_.config_text + "\n```")
@@ -365,10 +362,8 @@ void RerunLogger::logFrame(const VioFrame& f) {
   logCounters(f);
 }
 
-// ---------------------------------------------------------------------------
 // Trajectories are logged as one segment per frame.  The layout accumulates
 // them with a visible time range, so the data does not grow quadratically.
-// ---------------------------------------------------------------------------
 void RerunLogger::logWorld(const VioFrame& f) {
   EASY_FUNCTION(profiler::colors::Grey);
   const auto segment = [this](std::string_view path, std::optional<Eigen::Vector3d>& last,
@@ -417,7 +412,6 @@ void RerunLogger::logWorld(const VioFrame& f) {
   rec_.log("world/camera", toTransform(T_wc));
 }
 
-// ---------------------------------------------------------------------------
 void RerunLogger::logLandmarks(const VioFrame& f) {
   std::vector<rerun::Position3D> points;
   points.reserve(f.landmarks.size());
@@ -429,7 +423,6 @@ void RerunLogger::logLandmarks(const VioFrame& f) {
   rec_.log("world/landmarks/sigma3", ellipsoids3Sigma(f.landmarks).with_colors(color));
 }
 
-// ---------------------------------------------------------------------------
 void RerunLogger::logImages(const VioFrame& f) {
   EASY_FUNCTION(profiler::colors::Grey);
   const CameraModel::Intrinsics& xi = options_.camera.intrinsics();
@@ -503,10 +496,8 @@ void RerunLogger::logImages(const VioFrame& f) {
                                   rerun::Radius::ui_points(0.75F)));
 }
 
-// ---------------------------------------------------------------------------
 // Points by tracker outcome.  Without diagnostics, only the tracker's output
 // is known and drawn.
-// ---------------------------------------------------------------------------
 void RerunLogger::logPointOutcomes(const VioFrame& f) {
   struct Layer {
     std::vector<rerun::Position2D> positions;
@@ -603,7 +594,6 @@ void RerunLogger::logLandmarkOutcomes(const VioFrame& f) {
                rerun::Radius::ui_points(1.5F)));
 }
 
-// ---------------------------------------------------------------------------
 void RerunLogger::logFilterPlots(const VioFrame& f) {
   EASY_FUNCTION(profiler::colors::Grey);
   const ImuState& x = f.posterior;

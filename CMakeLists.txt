@@ -5,9 +5,7 @@ project(ekf_vio VERSION 0.2.0 LANGUAGES CXX)
 #   conan install . -pr:a conan/profiles/macos --build=missing   # or conan/profiles/linux
 #   cmake --preset conan-release && cmake --build --preset conan-release
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Build type
-# ──────────────────────────────────────────────────────────────────────────────
+# ── Build type ──────────────────────────────────────────────────────────────────
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE RelWithDebInfo)
 endif()
@@ -16,18 +14,14 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Options
-# ──────────────────────────────────────────────────────────────────────────────
+# ── Options ─────────────────────────────────────────────────────────────────────
 option(WITH_RERUN "Build euroc_runner with Rerun visualization" ON)
 option(WITH_PROFILER "Compile the easy_profiler blocks (euroc_runner --profile)" ON)
 option(BUILD_TESTING "Build unit tests" ON)
 option(USE_COVERAGE "Instrument for coverage (llvm-cov with Clang, gcov with GCC)" OFF)
 option(EKF_VIO_CLANG_TIDY "Run clang-tidy on project targets while compiling" OFF)
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Warning flags (applied per-target below to avoid leaking into dependencies)
-# ──────────────────────────────────────────────────────────────────────────────
+# ── Warning flags (applied per-target below to avoid leaking into dependencies) ───
 set(EKF_VIO_WARN_FLAGS
     -Wall -Wextra -Wpedantic -Werror
     -Wno-unknown-warning-option  # lets clang/clang-tidy ignore GCC-specific flags
@@ -65,18 +59,14 @@ function(ekf_vio_target_defaults target)
   endif()
 endfunction()
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Dependencies
-# ──────────────────────────────────────────────────────────────────────────────
+# ── Dependencies ────────────────────────────────────────────────────────────────
 find_package(Eigen3 3.3 REQUIRED NO_MODULE)
 find_package(OpenCV 4 REQUIRED)
 find_package(Sophus REQUIRED)
 find_package(spdlog REQUIRED)
 find_package(yaml-cpp REQUIRED)
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Library: ekf_vio_core  (Schmidt-MSCKF + StereoTracker)
-# ──────────────────────────────────────────────────────────────────────────────
+# ── Library: ekf_vio_core  (Schmidt-MSCKF + StereoTracker) ──────────────────────
 add_library(ekf_vio_core
     src/camera_model.cpp
     src/config.cpp
@@ -122,9 +112,7 @@ if(WITH_PROFILER)
   target_compile_definitions(ekf_vio_core PUBLIC EKF_VIO_WITH_PROFILER BUILD_WITH_EASY_PROFILER=1)
 endif()
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Executable: euroc_runner (Schmidt-MSCKF VIO)
-# ──────────────────────────────────────────────────────────────────────────────
+# ── Executable: euroc_runner (Schmidt-MSCKF VIO) ────────────────────────────────
 add_executable(euroc_runner
     app/euroc_main.cpp
     app/euroc_runner.cpp
@@ -138,14 +126,10 @@ else()
   ekf_vio_target_defaults(euroc_runner)
 endif()
 
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Rerun visualization (default ON)
-#
+# ── Rerun visualization (default ON) ────────────────────────────────────────────
 # The Rerun C++ SDK is not packaged on ConanCenter: fetch the release archive and
 # build it against the Arrow C++ library that Conan provides.
 # Configure with -DWITH_RERUN=OFF (conan: -o with_rerun=False) for a headless build.
-# ──────────────────────────────────────────────────────────────────────────────
 if(WITH_RERUN)
   set(EKF_VIO_RERUN_VERSION 0.47.0)
   set(RERUN_DOWNLOAD_AND_BUILD_ARROW OFF CACHE BOOL "" FORCE)
@@ -169,9 +153,7 @@ if(WITH_RERUN)
   target_compile_definitions(euroc_runner PRIVATE EKF_VIO_WITH_RERUN)
 endif()
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Install
-# ──────────────────────────────────────────────────────────────────────────────
+# ── Install ─────────────────────────────────────────────────────────────────────
 include(GNUInstallDirs)
 install(TARGETS ekf_vio_core euroc_runner
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
@@ -181,69 +163,46 @@ install(TARGETS ekf_vio_core euroc_runner
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(DIRECTORY config DESTINATION ${CMAKE_INSTALL_DATADIR}/${PROJECT_NAME})
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Tests
-# ──────────────────────────────────────────────────────────────────────────────
+# ── Tests ───────────────────────────────────────────────────────────────────────
 if(BUILD_TESTING)
   enable_testing()
   find_package(GTest REQUIRED)
-  include(GoogleTest)
 
-  function(ekf_vio_add_gtest name)
+  # One ctest entry per binary, so a TIMEOUT applies to the whole suite
+  set(EKF_VIO_TESTS
+      calibration_test
+      camera_model_test
+      config_test
+      dynamic_initializer_test
+      euroc_reader_test
+      feature_selector_test
+      guided_matcher_test
+      imu_preintegration_test
+      imu_propagator_test
+      motion_prior_test
+      patch_aligner_test
+      schmidt_msckf_test
+      sequencer_test
+      static_initializer_test
+      stereo_tracker_test
+      stereo_window_test
+  )
+  foreach(name IN LISTS EKF_VIO_TESTS)
     add_executable(${name} test/${name}.cpp)
+    target_include_directories(${name} PRIVATE test)  # sim/
     target_link_libraries(${name} PRIVATE ekf_vio_core GTest::gtest_main)
     ekf_vio_target_defaults(${name})
-    # One ctest entry per binary, so a per-test TIMEOUT applies to the whole suite.
     add_test(NAME ${name} COMMAND ${name})
-  endfunction()
-
-  ekf_vio_add_gtest(stereo_tracker_test)
-  ekf_vio_add_gtest(camera_model_test)
-  ekf_vio_add_gtest(guided_matcher_test)
-  ekf_vio_add_gtest(motion_prior_test)
-  ekf_vio_add_gtest(patch_aligner_test)
-  ekf_vio_add_gtest(feature_selector_test)
-  ekf_vio_add_gtest(euroc_reader_test)
-  ekf_vio_add_gtest(config_test)
+  endforeach()
   target_compile_definitions(config_test PRIVATE
-    EKF_VIO_CONFIG_DIR="${CMAKE_CURRENT_SOURCE_DIR}/config")
-
-  # Includes a Monte Carlo simulator run: allow for Debug + coverage builds
-  ekf_vio_add_gtest(schmidt_msckf_test)
-  target_include_directories(schmidt_msckf_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test)
-  set_tests_properties(schmidt_msckf_test PROPERTIES TIMEOUT 600)
-
-  # Ordering of IMU samples and frames at the exposure time
-  ekf_vio_add_gtest(sequencer_test)
-
-  # Online calibration on the simulator (tens of seconds of simulated motion)
-  ekf_vio_add_gtest(calibration_test)
-  target_include_directories(calibration_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test)
-  set_tests_properties(calibration_test PROPERTIES TIMEOUT 600)
-
-  # Monte Carlo consistency test: allow for Debug builds (unoptimised Eigen)
-  ekf_vio_add_gtest(imu_propagator_test)
-  target_include_directories(imu_propagator_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test)
+      EKF_VIO_CONFIG_DIR="${CMAKE_CURRENT_SOURCE_DIR}/config")
+  # Monte Carlo runs on the simulator: allow for Debug and coverage builds
+  set_tests_properties(schmidt_msckf_test calibration_test PROPERTIES TIMEOUT 600)
   set_tests_properties(imu_propagator_test PROPERTIES TIMEOUT 300)
-
-  # Start from rest: estimate, covariance and detection (1000-start Monte Carlo)
-  ekf_vio_add_gtest(static_initializer_test)
-
-  # Preintegrated IMU readings: bias Jacobians and covariance (Monte Carlo)
-  ekf_vio_add_gtest(imu_preintegration_test)
-  target_include_directories(imu_preintegration_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test)
-
-  # Start in motion: solver accuracy and covariance on simulated handheld motion
-  ekf_vio_add_gtest(dynamic_initializer_test)
-  target_include_directories(dynamic_initializer_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test)
-
-  # Window bundle adjustment: poses and their covariance, and the chain into the solver
-  ekf_vio_add_gtest(stereo_window_test)
-  target_include_directories(stereo_window_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test)
 
   # Monte Carlo NEES tool on the synthetic simulator (not a test; run by hand)
   add_executable(sim_nees test/sim/sim_nees_main.cpp)
-  target_include_directories(sim_nees PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test/sim)
+  target_include_directories(sim_nees PRIVATE test/sim)
   target_link_libraries(sim_nees PRIVATE ekf_vio_core)
   ekf_vio_target_defaults(sim_nees)
 endif()

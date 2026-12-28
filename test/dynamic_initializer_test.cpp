@@ -132,7 +132,6 @@ double deg(double rad) {
   return rad * 180.0 / std::numbers::pi;
 }
 
-// ---------------------------------------------------------------------------
 // Without noise, and told so (tiny vision noise, a wide accel bias prior), the solver must
 // return the motion's own values: this checks the residuals, Jacobians and frames.
 TEST(DynamicInitializerTest, ExactWithoutNoise) {

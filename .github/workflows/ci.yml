@@ -22,9 +22,9 @@ jobs:
   macos:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
@@ -35,7 +35,7 @@ jobs:
       # Dependencies built from source are cached between runs.
       - name: Cache Conan packages
         id: cache-conan
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.conan2/p
           key: conan-macos-${{ hashFiles('conanfile.py', 'conan/profiles/macos') }}
@@ -68,7 +68,7 @@ jobs:
         run: python3 scripts/export_coverage.py --build build/Release --out coverage.info
 
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@v7
         with:
           files: ./coverage.info
           fail_ci_if_error: true
@@ -80,8 +80,8 @@ jobs:
   lint:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - uses: pre-commit/action@v3.0.1

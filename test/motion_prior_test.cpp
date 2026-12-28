@@ -188,9 +188,7 @@ TEST(MovedInverseRange, MatchesTheTransformedPoint) {
   }
 }
 
-// ---------------------------------------------------------------------------
 // MotionPriorSource: which pose of the filter the prior starts from
-// ---------------------------------------------------------------------------
 namespace {
 
 constexpr double kSpin = 0.7;  // rad/s about world z

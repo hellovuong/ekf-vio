@@ -55,7 +55,6 @@ Eigen::Matrix<double, 9, 1> minus(const ImuPreintegration& a, const ImuPreintegr
   return d;
 }
 
-// ---------------------------------------------------------------------------
 // The deltas reproduce the motion:  R_j = R_i ΔR,  v_j = v_i + g Δt + R_i Δv,
 // p_j = p_i + v_i Δt + ½ g Δt² + R_i Δp, with g = (0, 0, −G) and the true biases.
 TEST(ImuPreintegrationTest, DeltasReproduceTheMotion) {

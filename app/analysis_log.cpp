@@ -28,11 +28,6 @@ constexpr std::array<const char*, IMU_INTRINSICS_DIM> kImuIntrinsicsNames = {
     "mg12", "mg13", "mg21", "mg23", "mg31", "mg32", "da11", "da21",
     "da22", "da31", "da32", "da33", "ka_x", "ka_y", "ka_z"};
 
-// Largest element, 0 for an empty range
-double maxOrZero(const std::vector<double>& v) {
-  return v.empty() ? 0.0 : std::ranges::max(v);
-}
-
 // ",v0,v1,..."
 template <typename Derived>
 void appendRow(std::ostream& out, const Eigen::MatrixBase<Derived>& v) {
@@ -44,10 +39,7 @@ void appendRow(std::ostream& out, const Eigen::MatrixBase<Derived>& v) {
 
 AnalysisLog::AnalysisLog(const std::string& dir, const SchmidtMsckf& est) {
   std::filesystem::create_directories(dir);
-  for (auto [file, name] : {std::pair{&state_, "/state.csv"},
-                            {&tracks_, "/tracks.csv"},
-                            {&fej_, "/fej.csv"},
-                            {&fej_clones_, "/fej_clones.csv"}}) {
+  for (auto [file, name] : {std::pair{&state_, "/state.csv"}, {&tracks_, "/tracks.csv"}}) {
     file->open(dir + name);
     if (!*file) throw std::runtime_error("cannot write " + dir + name);
   }
@@ -69,31 +61,11 @@ AnalysisLog::AnalysisLog(const std::string& dir, const SchmidtMsckf& est) {
   tracks_ << "# t,id,observations,outcome,rms_rejected,u,v,depth,rms,gamma,dof,promoted,"
              "ru_l,rv_l,ru_r,rv_r,shift_rejected\n"
           << std::fixed;
-  fej_ << "# t,rho_track,rho_landmark,track_rows,landmark_rows,track_dhpdh,track_s,"
-          "landmark_dhpdh,landmark_s,jump_p,jump_theta,dh_theta_max,promotion_gap_max\n";
-  fej_clones_ << "# t,clone_id,age,keyframe,gap_p,gap_theta\n";
 }
 
 void AnalysisLog::write(double t, const SchmidtMsckf& est) {
-  writeFej(t, est);
   writeState(t, est);
   writeTracks(t, est);
-}
-
-void AnalysisLog::writeFej(double t, const SchmidtMsckf& est) {
-  const SchmidtMsckf::FejStats& f = est.lastFejStats();
-  const auto time = [t](std::ostream& out) -> std::ostream& {
-    return out << std::fixed << std::setprecision(9) << t << std::defaultfloat
-               << std::setprecision(6);
-  };
-  time(fej_) << "," << f.rhoTrack() << "," << f.rhoLandmark() << "," << f.track_rows << ","
-             << f.landmark_rows << "," << f.track_dhpdh << "," << f.track_s << ","
-             << f.landmark_dhpdh << "," << f.landmark_s << "," << f.jump_p << "," << f.jump_theta
-             << "," << maxOrZero(f.landmark_dh_theta) << "," << maxOrZero(f.promotion_gaps) << "\n";
-  for (const auto& c : f.clones) {
-    time(fej_clones_) << "," << c.clone_id << "," << c.age << "," << (c.keyframe ? 1 : 0) << ","
-                      << c.gap_p << "," << c.gap_theta << "\n";
-  }
 }
 
 void AnalysisLog::writeState(double t, const SchmidtMsckf& est) {
@@ -134,7 +106,6 @@ void AnalysisLog::writeTracks(double t, const SchmidtMsckf& est) {
   }
 }
 
-// ---------------------------------------------------------------------------
 StartEvaluationLog::StartEvaluationLog(const std::string& path) : out_(path) {
   if (!out_) throw std::runtime_error("cannot write " + path);
   out_ << "stamp,frames,vision_ok,imu_ok,status,landmarks,rms_px,variance_factor,"
@@ -170,7 +141,6 @@ void StartEvaluationLog::write(const DynamicStart::Attempt& attempt, double solv
   out_ << "\n";
 }
 
-// ---------------------------------------------------------------------------
 void writeCalibration(const std::string& path, const SchmidtMsckf& est) {
   std::ofstream f(path);
   const StereoRig& rig = est.rig();

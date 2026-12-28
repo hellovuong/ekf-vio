@@ -214,7 +214,7 @@ TEST(ImuPropagatorTest, TransitionMatchesFiniteDifference) {
 }
 
 // ==========================================================================
-// IMU intrinsics (stage 4): with a full gyro matrix and a lower-triangular
+// IMU intrinsics: with a full gyro matrix and a lower-triangular
 // accelerometer matrix, the 18 columns of Φ and the 12 columns of Γ match
 // finite differences of the nominal path over 1 s.  Large entries, so that a
 // missing (I + D) factor shows.

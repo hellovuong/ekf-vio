@@ -1016,20 +1016,14 @@ the latest estimates and 2.97 / 2.96 / 0.91 with the first estimates.
 This holds for the simulator, whose noise matches the filter's model. On real data the
 filter is still overconfident, for other reasons: see §10.8.
 
-**Cost of first estimates.** A first estimate differs from the current one by a gap `x̄ − x̂`,
-so the Jacobian used, `H(x̄)`, differs from the one at the current estimate by
-`ΔH = H(x̂) − H(x̄)`. To first order the residual then carries the extra term `ε = ΔH x̃`, with `x̃`
-the error of the current estimate. Two measures of its size are logged per update when
-`SchmidtMsckf::setFejDiagnostics(true)` is set (`--log-dir` of `euroc_runner` writes them to
-`fej.csv` and `fej_clones.csv`):
+**Cost of first estimates.** *A study that is finished. Its diagnostics and switches are no longer in
+the code; their last version is `src/schmidt_msckf.cpp` at commit dff65de.* A first estimate differs
+from the current one by a gap `x̄ − x̂`, so the Jacobian used, `H(x̄)`, differs from the one at the
+current estimate by `ΔH = H(x̂) − H(x̄)`. To first order the residual then carries the extra term
+`ε = ΔH x̃`, with `x̃` the error of the current estimate. Its size was measured by ε itself (in the
+simulator) and by its share of the innovation covariance, `ρ = var(unmodelled part) / tr(S)`.
 
-```
-ρ = var(unmodelled part) / tr(S)   split into track rows (after projection) and landmark rows
-ε = ΔH x̃                          simulator only, where x̃ is known: RMS and mean per clone, in px
-```
-
-For a landmark the point is in the state, and the unmodelled part is `ΔH x̃` over the calibration,
-pose and point columns, with variance `tr(ΔH P ΔHᵀ)`. The point of a track is not in the state: it is
+For a landmark the variance is `tr(ΔH P ΔHᵀ)`. The point of a track is not in the state: it is
 triangulated, so to first order `p̃ = −A(H_x x̃ + n)`, `A = (H_fᵀ H_f)⁻¹ H_fᵀ`, and the projected
 rows carry
 
@@ -1038,64 +1032,29 @@ Q₂ᵀ(ΔH_x x̃ + ΔH_f p̃) = Q₂ᵀ(G x̃ + B n),     G = ΔH_x − ΔH_f A
 var = tr(Q₂ᵀ G P Gᵀ Q₂) + σ² ‖Q₂ᵀ B‖²_F
 ```
 
-The `ΔH_f` term matters: `H_x x̃` is several pixels (f σ_θ ≈ 4.6 px), and moving the point by it
-changes `H_f` by the same relative gap as the pose term. Leaving it out understates ρ by a factor
-of 5 in the simulator and 6 on EuRoC V1_01.
-
-Also logged: the gap of each clone by age (position, angle), the jump of the IMU state in the
-update, the promotion gap `Landmark::point.first − p_new` and `‖ΔH_θ‖` per landmark update. ρ
-does not depend on the basis of the left nullspace, since `tr(Q₂ᵀ G P Gᵀ Q₂)` is the trace of a
-projection of the same matrix. Two switches, for diagnostics only, break the contract on purpose:
-`setDiagnosticJacobians(kLatest)` evaluates every Jacobian at the current estimate, and
-`kTruth` (simulator) evaluates them at the true state. In both, the bias, scale and intrinsics
-columns of Φ keep the one linearisation point of the run (above). `FejCostTest` checks that the diagnostics
-leave the estimate unchanged, that ρ and ε are zero without a gap, and that both switches violate
-`H N = 0` by more than 10⁻⁶.
-
-The cost is material if the median ρ exceeds 0.05, the mean ε of a clone exceeds 0.05 px, the
-simulator RMSE is more than 10 % above the filter with true-state Jacobians (true-state / first below
-1/1.10 = 0.91), or the latest-estimate
-Jacobians change the magistrale 2 yaw error by more than 5°. None of these holds:
+The cost would be material above the thresholds below. None is reached:
 
 | | threshold | simulator, 50 × 300 s | TUM-VI |
 |---|---|---|---|
-| median ρ, track rows | 0.05 | 7.0·10⁻⁶ (p95 9.4·10⁻⁵, max 3·10⁻³) | pose term only: rooms 1–3 1·10⁻⁶ to 8·10⁻⁶, magistrale 2 3.2·10⁻⁵ (×5–6 for the full ρ, see below) |
+| median ρ, track rows | 0.05 | 7.0·10⁻⁶ (p95 9.4·10⁻⁵, max 3·10⁻³) | about 2·10⁻⁴ on magistrale 2, less on rooms 1–3 |
 | median ρ, landmark rows | 0.05 | 1.6·10⁻⁷ (p95 2.3·10⁻⁵) | |
 | mean ε per clone | 0.05 px | median 0.0015 px, p99 0.021 px; 0.06 % of clones above | |
-| RMSE, true-state / first | below 0.91 | position 1.01 (95 % CI 0.98–1.05), orientation 1.08 (1.00–1.16) | |
+| RMSE, true-state Jacobians / first | below 0.91 | position 1.01 (95 % CI 0.98–1.05), orientation 1.08 (1.00–1.16) | |
 | yaw change, latest vs first | 5° | | magistrale 2: 0.06° |
 
-The ratios are geometric means over the 50 runs of the ratio of the time-RMS errors, paired per
-run, with a bootstrap interval; a ratio above 1 means the filter with true-state Jacobians is
-*worse*. That can happen: it is first order too, and its Jacobians do not match the current
-estimate around which the update is linearised. The TUM-VI ρ was measured on the Mac before the `ΔH_f` term was added, so it holds the pose
-term only. The full ρ is 5 times that in the simulator (7.0·10⁻⁶ against 1.5·10⁻⁶) and 6 times on
-EuRoC V1_01 (median 3.4·10⁻⁶ against 5.5·10⁻⁷, p95 6.9·10⁻⁵); the same factor puts magistrale 2 near
-2·10⁻⁴, 250 times below the threshold.
-
-The reason is the size of the gap. The plan assumed about 0.5° between the first and the current
-estimate of a clone. Measured, the median is 0.4 to 0.9 mrad (0.02° to 0.05°) and 3 to 6 mm in the
-simulator, growing with age (0.1–0.5 s: 3.3 mm / 0.39 mrad; 1–2 s: 6.3 mm / 0.85 mrad). On TUM-VI
-room 3 it grows to 6 mrad for clones older than 5 s. With focal length f, angular gap δ, angle error
-σ_θ and pixel noise σ,
+The TUM-VI ρ is the pose term as measured (3.2·10⁻⁵ on magistrale 2) times 5–6, the ratio of the full
+ρ to the pose term in the simulator and on EuRoC V1_01. The reason for the small cost is the size of
+the gap: 0.4 to 0.9 mrad and 3 to 6 mm in the median in the simulator. With focal length f, angular
+gap δ, angle error σ_θ and pixel noise σ,
 
 ```
 ρ ≈ (f δ σ_θ / σ)² ≈ (458 · 6·10⁻⁴ · 0.01 / 1)² ≈ 7.5·10⁻⁶,      ε ≈ f δ θ̃ ≈ 0.003 px
 ```
 
-in line with the measured median 7.0·10⁻⁶ (pose and point terms together). The update jump is 1.4 mm / 0.15 mrad (median), and the promotion
-gap 0.6 mm (p95 8.7 mm).
-
-With the latest-estimate Jacobians, mean NEES over the last 100 s of the simulator runs rises from
-3.2 / 3.0 / 0.9 to 4.7 / 8.0 / 5.9 (position / orientation / yaw), and the final orientation RMSE
-from 1.0° to 2.8°. On TUM-VI, mean ATE over nine starts per room changes by less than 1 %:
-
-| | ATE first | ATE latest | yaw error first | yaw error latest |
-|---|---|---|---|---|
-| room1 | 0.073 m | 0.073 m | 0.87° | 0.83° |
-| room2 | 0.050 m | 0.050 m | 1.17° | 1.17° |
-| room3 | 0.093 m | 0.094 m | 1.18° | 1.27° |
-| magistrale 2 (one start) | 2.91 m | 2.97 m | −5.78° | −5.84° |
+in line with the measurement. With the latest-estimate Jacobians instead, mean NEES over the last
+100 s of the simulator runs rises from 3.2 / 3.0 / 0.9 to 4.7 / 8.0 / 5.9 (position / orientation /
+yaw) and the final orientation RMSE from 1.0° to 2.8°, while the ATE of the TUM-VI rooms (nine starts
+each) changes by less than 1 %.
 
 So the contract prevents false yaw information that the simulator shows clearly, and costs nothing
 measurable. There is no case for changing `H` away from the first estimates (FEJ2 or other).
@@ -2045,7 +2004,7 @@ late: no prior). Both poses come from the same estimate, so the relative motion 
 only. The prediction integrates the mean only (`ImuPropagator::propagateMean`, the nominal part of
 the same RK4 step without Φ, Q_d and Γ).
 
-**Epipolar-arc gate (`gate: true` in the shipped configs).** A static point seen along `b` must appear in the
+**Epipolar-arc gate.** A static point seen along `b` must appear in the
 new frame on the arc of directions
 
 ```
@@ -2077,7 +2036,7 @@ magistrale 2: six starts from its first ground-truth frame; RPE over 10 frames):
 
 EuRoC (60 s subsets, one run, ATE / RPE trans / RPE rot): V1_01 0.077 m / 2.41 cm / 0.239° without
 the prior, 0.076 m / 2.37 cm / 0.236° with it; V1_02 0.064 m / 2.23 cm / 0.195° and 0.061 m /
-2.09 cm / 0.174°. With `motion_prior.enabled: false` the output is identical to before.
+2.09 cm / 0.174°. The prior is always on.
 
 ## 18. Keypoint Distribution
 
@@ -2185,7 +2144,7 @@ stays a left-only observation in between; new corners always search. A match bey
 (`λ` < 1/30 m⁻¹, under a pixel of disparity) stores no seed, so it too joins this schedule. The
 pyramids of both images are built once per frame and shared with the refinement.
 
-**Edge-weighted gate** (`motion_prior.gate`). The angle gate of section 17 is uniform over
+**Edge-weighted gate** (`motion_prior.gate_px`). The angle gate of section 17 is uniform over
 the sphere. The edge-weighted gate is the same test, but its whole threshold, the allowance for the prior's errors included,
 is multiplied by `c²`, `c = max(min(cos θ₀, cos θ₁), 0.2)`, θ the angle of each ray from the
 optical axis:
@@ -2394,7 +2353,7 @@ H = (f cos θ_b / σ) · P [ [b]×   λ I ],     P: the two directions across b
 gives edge features less weight, as the gate of section 19 does. A distant point (`λ → 0`) measures
 only rotation, a near one both.
 
-**Greedy choice** (`tracker.grid.by_information`). With `C` the covariance that the tracked features
+**Greedy choice.** With `C` the covariance that the tracked features
 and the corners taken so far leave, a corner multiplies the determinant of the information by
 
 ```

@@ -63,13 +63,11 @@ std::vector<CsvRow> readCsv(const std::string& path, std::size_t min_fields) {
 
 }  // namespace
 
-// ---------------------------------------------------------------------------
 EurocReader::EurocReader(const std::string& sequence_path) {
   const fs::path p(sequence_path);
   base_path_ = (fs::exists(p / "mav0") ? p / "mav0" : p).string();
 }
 
-// ---------------------------------------------------------------------------
 std::expected<void, std::string> EurocReader::load() {
   loadImu();
   if (imu_data_.empty()) return std::unexpected("no IMU data in " + base_path_);
@@ -90,7 +88,6 @@ std::expected<void, std::string> EurocReader::load() {
   return {};
 }
 
-// ---------------------------------------------------------------------------
 void EurocReader::loadImu() {
   for (const CsvRow& row : readCsv(base_path_ + "/imu0/data.csv", 6)) {
     ImuData d;
@@ -101,7 +98,6 @@ void EurocReader::loadImu() {
   }
 }
 
-// ---------------------------------------------------------------------------
 // Optional IMU temperature (TUM-VI raw bags carry it, ~5 Hz).  Linear interpolation onto the
 // IMU samples, held constant past either end.  Without the file the readings keep NaN.
 void EurocReader::loadTemperature() {
@@ -128,7 +124,6 @@ void EurocReader::loadTemperature() {
                      imu_data_.front().temperature, imu_data_.back().temperature);
 }
 
-// ---------------------------------------------------------------------------
 EurocReader::CameraEntries EurocReader::loadCamera(const std::string& name) const {
   const std::string dir = base_path_ + "/" + name;
   CameraEntries entries;
@@ -137,7 +132,6 @@ EurocReader::CameraEntries EurocReader::loadCamera(const std::string& name) cons
   return entries;
 }
 
-// ---------------------------------------------------------------------------
 // Pair cam0 and cam1 by timestamp, not by row: rows shift when one stream is truncated or has a
 // dropped frame.
 void EurocReader::pairCameras(const CameraEntries& cam0, const CameraEntries& cam1) {
@@ -157,7 +151,6 @@ void EurocReader::pairCameras(const CameraEntries& cam0, const CameraEntries& ca
   }
 }
 
-// ---------------------------------------------------------------------------
 // Columns: timestamp, p (x, y, z), q (w, x, y, z), v, gyro bias, accelerometer bias
 void EurocReader::loadGroundTruth() {
   for (const CsvRow& row : readCsv(base_path_ + "/state_groundtruth_estimate0/data.csv", 16)) {
@@ -172,7 +165,6 @@ void EurocReader::loadGroundTruth() {
   }
 }
 
-// ---------------------------------------------------------------------------
 void EurocReader::buildTimeline() {
   events_.reserve(imu_data_.size() + stereo_.size());
   for (std::size_t i = 0; i < imu_data_.size(); ++i)
@@ -184,7 +176,6 @@ void EurocReader::buildTimeline() {
   });
 }
 
-// ---------------------------------------------------------------------------
 StereoImages EurocReader::loadStereo(std::size_t index) const {
   EASY_FUNCTION(profiler::colors::Grey);
   const StereoEntry& entry = stereo_.at(index);
@@ -196,7 +187,6 @@ StereoImages EurocReader::loadStereo(std::size_t index) const {
   return {.timestamp = entry.timestamp, .left = read(entry.left), .right = read(entry.right)};
 }
 
-// ---------------------------------------------------------------------------
 std::optional<GroundTruth> EurocReader::closestGroundTruth(double t, double max_dt) const {
   if (ground_truth_.empty()) return std::nullopt;
   auto it = std::ranges::lower_bound(ground_truth_, t, {}, &GroundTruth::timestamp);
@@ -209,7 +199,6 @@ std::optional<GroundTruth> EurocReader::closestGroundTruth(double t, double max_
   return *it;
 }
 
-// ---------------------------------------------------------------------------
 void EurocReader::replay(const ImuCallback& on_imu, const StereoCallback& on_stereo) const {
   for (const auto& [type, index] : events_) {
     if (type == Event::Type::kImu) {

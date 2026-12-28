@@ -8,6 +8,7 @@
 #include <spdlog/sinks/ostream_sink.h>
 #include <yaml-cpp/yaml.h>
 
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -37,8 +38,7 @@ std::string logOfLoading(const std::string& path) {
 }  // namespace
 
 TEST(ConfigTest, ShippedConfigsLoadWithoutWarning) {
-  // TUM-VI room uses 10 keyframes (sensor model stage 1: the only window that kept the yaw of
-  // magistrale 2 within the target)
+  // TUM-VI room uses 10 keyframes: the only window that kept the yaw of magistrale 2 in bounds
   for (const auto& [name, keyframes] :
        {std::pair<std::string, int>{"euroc.yaml", 5}, {"tumvi_room.yaml", 10}}) {
     const std::string path = (std::filesystem::path(kConfigDir) / name).string();
@@ -51,11 +51,6 @@ TEST(ConfigTest, ShippedConfigsLoadWithoutWarning) {
     EXPECT_EQ(est.min_update_tracks, 5) << name;
     EXPECT_DOUBLE_EQ(est.shift_gate_min_range, name == "euroc.yaml" ? 0.0 : 5.0) << name;
     EXPECT_DOUBLE_EQ(ekf_vio::loadConfig(path).tracker.min_flow_zncc, 0.5) << name;
-    const ekf_vio::StereoTracker::Params tracker = ekf_vio::loadConfig(path).tracker;
-    EXPECT_TRUE(tracker.reference.enabled) << name;
-    EXPECT_TRUE(tracker.guided.align_patches) << name;
-    EXPECT_TRUE(tracker.grid.by_information) << name;
-    EXPECT_TRUE(tracker.prior.gate) << name;
   }
   // Each data set has its own camera model
   using Model = ekf_vio::CameraModel::Type;
@@ -138,21 +133,21 @@ TEST(ConfigTest, InitializationMode) {
   std::filesystem::remove(path);
 }
 
-// A config written for an older version: say which values no longer do anything instead of silently
-// ignoring them.
-TEST(ConfigTest, WarnsAboutRemovedKeys) {
+// A removed parameter or a typo: say that the value does nothing instead of silently ignoring it
+TEST(ConfigTest, WarnsAboutUnknownKeys) {
   YAML::Node root = YAML::LoadFile(std::string(kConfigDir) + "/tumvi_room.yaml");
   root["estimator"]["max_clones"] = 15;
-  root["tracker"]["use_lk_stereo"] = false;
-  root["tracker"]["motion_prior"]["ecc"] = true;
+  root["tracker"]["motion_prior"]["gate_pxx"] = 2.0;
+  root["trakcer"]["max_features"] = 10;
   const std::filesystem::path path =
-      std::filesystem::temp_directory_path() / "ekf_vio_config_test_removed.yaml";
+      std::filesystem::temp_directory_path() / "ekf_vio_config_test_unknown.yaml";
   std::ofstream(path) << root;
 
   const std::string log = logOfLoading(path.string());
   std::filesystem::remove(path);
-  EXPECT_NE(log.find("max_clones is ignored"), std::string::npos) << log;
-  EXPECT_NE(log.find("max_keyframes"), std::string::npos) << log;
-  EXPECT_NE(log.find("tracker.use_lk_stereo is ignored"), std::string::npos) << log;
-  EXPECT_NE(log.find("tracker.motion_prior.ecc is ignored"), std::string::npos) << log;
+  for (const char* key : {"estimator.max_clones", "tracker.motion_prior.gate_pxx", "trakcer"}) {
+    EXPECT_NE(log.find(std::string("unknown key ") + key + " is ignored"), std::string::npos)
+        << log;
+  }
+  EXPECT_EQ(std::ranges::count(log, '\n'), 3) << log;
 }
