@@ -60,9 +60,9 @@ class StereoTracker {
       // Gate at zero range [px].  It is multiplied by c², c = max(min cos θ of the two rays, 0.2)
       // (edgeScale): tighter than RANSAC at the fisheye edge (math doc §19).
       double gate_px = 1.0;
-      double gate_sigma_t = 0.003;  // m, translation error of the prior: + f λ σ_t
-      double gate_sigma_td = 0.001;  // s, time-offset error: rotation error |ω| σ_td, + f |ω| σ_td
-      double min_range = 0.3;        // m, nearest point the gate allows
+      double gate_sigma_t = 0.003;    // m, translation error of the prior: + f λ σ_t
+      double gate_sigma_td = 0.001;   // s, time-offset error: rotation error |ω| σ_td, + f |ω| σ_td
+      double min_range = 0.3;         // m, nearest point the gate allows
       double min_inlier_ratio = 0.5;  // fewer tracks pass: RANSAC for this frame instead
       // Fewer tracks than this share of the previous ones survive the predicted flow and the
       // outlier test (a bad prior): all are tracked again from their previous pixels with the
