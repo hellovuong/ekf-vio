@@ -182,5 +182,10 @@ TEST(ConfigTest, CameraUnits) {
   for (const char* bad : {"[]", "[[]]", "[[0, 1, 0]]", "[[0], [0]]"})
     EXPECT_THROW((void)load(bad), std::invalid_argument) << bad;
   EXPECT_THROW((void)load("[[0], [7]]"), YAML::Exception);  // no block cam7
+
+  root["camera"]["cam1"]["readout"] = 0.03;
+  EXPECT_EQ(load("[[0], [1]]").rig().unit(0).readout, 0.0);
+  EXPECT_EQ(load("[[0], [1]]").rig().unit(1).readout, 0.03);
+  EXPECT_THROW((void)load("[[0, 1]]"), std::invalid_argument);
   std::filesystem::remove(path);
 }

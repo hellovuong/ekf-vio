@@ -669,6 +669,44 @@ constant velocity. Two parts of the system still assume a pair:
   far from the scene overestimates the parallax and makes keyframes too often.
 - The dynamic start (section 11.2) needs a pair: `mode: auto` then uses only the static start.
 
+### 8.2 Rolling shutter
+
+A rolling shutter exposes the rows one after the other. With `readout` `t_r` (config `camera.cam<N>.readout`, single
+cameras only) and image height `H`, row `v` is exposed at
+
+```
+τ(v) = t_r (v/H − ½)
+```
+
+from the middle row. The clone is the pose at the middle row, so the time offset `t_d` is that of the middle row and
+`|τ|` is at most `t_r/2`. The measured row `v` stands for the row of the prediction: 1 px of noise is 0.04 ms at
+`t_r` = 31 ms and 720 rows.
+
+**Row pose.** The clone keeps the body-frame rate `ω` (mean of the corrected gyro over the last 5 ms) and velocity
+`v_b = R_wbᵀ v`:
+
+```
+T_row = T_clone Δ(τ),     Δ = (ΔR, Δp) = (Exp(ω τ), v_b τ)
+```
+
+Constant rate and velocity leave errors of `aτ²/2` and `ω̇τ²/2`. At `τ` = 15.5 ms these are 0.6 mm at 5 m/s² and
+1.2 mrad at 10 rad/s². The errors of `ω` and `v_b` themselves are not modelled; 0.05 m/s is 0.8 mm.
+
+**Jacobian.** The measurement is linearised at `T_row`. With right perturbations and `Δ` constant,
+
+```
+δp_row = δp_c − R̄ [Δp]× δθ_c,     δθ_row = ΔRᵀ δθ_c
+```
+
+where `R̄` is the first estimate of the clone. `Δ` lives in the body frame, so a global translation or yaw moves
+`T_row` and the clone together and `H N = 0` still holds (test `HoldsWithARollingShutter`).
+
+In simulation (`RollingShutterModelIsConsistent`: front and back camera, 31 ms, fast motion, 4 runs) the position
+NEES is 2.9 with the model and 290 without it, where 3 is ideal. The position RMSE is 15 and 115 mm.
+
+The tracker does not use the row times. Its motion prior compares two frames in which a point is on nearly the same
+row, so most of the effect cancels. The rest is `ω Δv t_r/H`: 1.3 mrad for a point that moves 30 rows at 1 rad/s.
+
 ---
 
 ## 9. Keyframe Window — Stochastic Cloning

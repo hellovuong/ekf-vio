@@ -125,8 +125,12 @@ CameraConfig loadCamera(const Block& n) {
       const std::string number = std::to_string(i);
       if (c.cameras.contains(i))
         throw std::invalid_argument("camera.units: camera " + number + " is listed twice");
-      c.cameras[i] = {.intrinsics = loadIntrinsics(n.block("cam" + number)),
-                      .T_BS = loadMatrix4d(n, "T_BS" + number)};
+      const Block camera = n.block("cam" + number);
+      auto& entry = c.cameras[i];
+      entry = {.intrinsics = loadIntrinsics(camera), .T_BS = loadMatrix4d(n, "T_BS" + number)};
+      camera.read("readout", entry.readout);
+      if (entry.readout != 0.0 && unit.size() == 2)
+        throw std::invalid_argument("camera.cam" + number + ".readout: not supported in a pair");
     }
   }
   return c;
@@ -306,6 +310,7 @@ CameraRig CameraConfig::rig() const {
   CameraRig rig;
   for (const auto& unit : units) {
     StereoRig cams = StereoRig::single(model(unit.front()), pose(unit.front()).inverse());
+    cams.readout = cameras.at(unit.front()).readout;
     if (unit.size() == 2) {
       cams.has_right = true;
       cams.cam1 = model(unit.back());

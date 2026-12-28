@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Rolling shutter** (`camera.cam<N>.readout`, single cameras only): each observation gets the body pose at the
+  exposure of its image row. Math doc §8.2.
 - **Any number of cameras** (`camera.units`): the rig is a list of stereo pairs and single cameras, each with its own
   tracker, extrinsics and intrinsics. The default is the pair cam0 and cam1, with byte-identical trajectories on
   EuRoC V1_01 and TUM-VI room 1. Math doc §8.1.

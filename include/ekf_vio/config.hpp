@@ -36,6 +36,7 @@ struct CameraConfig {
   struct Camera {
     CameraIntrinsics intrinsics;
     Eigen::Matrix4d T_BS;  // sensor→body (EuRoC convention)
+    double readout = 0.0;  // rolling shutter, StereoRig::readout
   };
   // Keys `units`, `cam<N>` and `T_BS<N>`, N the number in the image folder mav0/cam<N>.  `units`
   // lists the cameras to use: [N] is a single camera, [N, M] a stereo pair with N on the left.  All

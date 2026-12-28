@@ -1558,6 +1558,17 @@ TEST(FirstEstimateContractTest, HoldsWithSeveralCameraUnits) {
   expectContract(run);
 }
 
+// Rolling shutter: each observation has the pose of its image row, which moves with the clone
+TEST(FirstEstimateContractTest, HoldsWithARollingShutter) {
+  ekf_vio::SchmidtMsckf::Params params;
+  auto& c = params.calibration;
+  c.imu_extrinsics = c.time_offset = ekf_vio::SchmidtMsckf::CalibMode::kEstimate;
+  ekf_vio::CameraRig cameras = sim::multiCameraRig(false);
+  for (auto& unit : cameras.units)
+    unit.readout = 0.03;
+  expectContract(runContract(params, 9U, 10.0, cameras));
+}
+
 // The view itself: N has the documented rows, and zero rows where the contract says so
 TEST(FirstEstimateContractTest, UnobservableDirectionsFollowTheTable) {
   View v;
@@ -1584,4 +1595,76 @@ TEST(FirstEstimateContractTest, UnobservableDirectionsFollowTheTable) {
   EXPECT_TRUE(N.block(fixed + 3, 3, 3, 1).isApprox(T_c.rotationMatrix().transpose() * g));
   EXPECT_TRUE(N.block(fixed + 3, 0, 3, 3).isZero());
   EXPECT_TRUE(N.block(fixed + 6, 3, 3, 1).isApprox(g.cross(Eigen::Vector3d(4.0, 5.0, 6.0))));
+}
+
+// Front and back camera with a 31 ms rolling shutter, as on the Hilti 2026 rig.  Seen as a global
+// shutter the row times are an error that the covariance does not know; with the row poses the
+// filter is consistent.
+TEST(SchmidtMsckfTest, RollingShutterModelIsConsistent) {
+  constexpr int runs = 4;
+  const ekf_vio::CameraRig all = sim::multiCameraRig(false);
+  ekf_vio::CameraRig rolling({all.unit(0), all.unit(2)});
+  for (auto& unit : rolling.units)
+    unit.readout = 0.031;
+  const ekf_vio::CameraRig global({all.unit(0), all.unit(2)});
+  const ImuMat P0 = ImuMat::Identity() * 1e-6;
+  const Eigen::LLT<ImuMat> L0(P0);
+  std::array<double, 2> nees_pos{};  // ignored, modelled
+  std::array<double, 2> nees_ori{};
+  std::array<double, 2> se{};
+  int samples = 0;
+  for (unsigned run = 0; run < runs; ++run) {
+    for (const std::size_t modelled : {0U, 1U}) {
+      sim::SimConfig cfg;
+      cfg.motion = sim::Motion::kRich;
+      sim::VioSimulator simu(cfg, sim::defaultCamera(), 5000U + run);
+      ekf_vio::SchmidtMsckf::Params params;
+      params.sigma_pixel = cfg.sigma_pixel;
+      ekf_vio::SchmidtMsckf filter(modelled == 1 ? rolling : global, params);
+      std::mt19937 rng(800U + run);
+      std::normal_distribution<double> nd(0.0, 1.0);
+      const ImuVec e0 = L0.matrixL() * ImuVec::NullaryExpr([&] { return nd(rng); });
+      const ekf_vio::ImuState truth0 = simu.truth(0.0);
+      ekf_vio::ImuState x0 = truth0;
+      x0.T_wb = Sophus::SE3d(truth0.T_wb.so3() * Sophus::SO3d::exp(-e0.segment<3>(6)),
+                             truth0.T_wb.translation() - e0.segment<3>(0));
+      x0.v -= e0.segment<3>(3);
+      x0.b_g -= e0.segment<3>(9);
+      x0.b_a -= e0.segment<3>(12);
+      x0.s_g -= e0.segment<3>(15);
+      filter.initialize(x0, P0);
+      const double dt = simu.imuDt();
+      (void)simu.imu(0.0);
+      for (int k = 1; k <= 1600; ++k) {
+        const double t = k * dt;
+        filter.predict(simu.imu(t), dt);
+        if (k % 10 != 0) continue;
+        filter.update(simu.rigFeatures(t, rolling, 0.0));
+        const auto e = sim::errorState(filter.state(), simu.truth(t));
+        se[modelled] += e.segment<3>(0).squaredNorm();
+        nees_pos[modelled] += sim::nees(e, filter.imuCovariance(), 0, 3);
+        nees_ori[modelled] += sim::nees(e, filter.imuCovariance(), 6, 3);
+        samples += static_cast<int>(modelled);
+      }
+    }
+  }
+  const double n = samples;
+  RecordProperty("anees_pos_ignored", std::to_string(nees_pos[0] / n));
+  RecordProperty("anees_pos", std::to_string(nees_pos[1] / n));
+  RecordProperty("anees_ori_ignored", std::to_string(nees_ori[0] / n));
+  RecordProperty("anees_ori", std::to_string(nees_ori[1] / n));
+  RecordProperty("rmse_ignored", std::to_string(std::sqrt(se[0] / n)));
+  RecordProperty("rmse", std::to_string(std::sqrt(se[1] / n)));
+  // 95 % band of χ²(4·3)/4, as above
+  EXPECT_GT(nees_pos[1] / n, 1.10);
+  EXPECT_LT(nees_pos[1] / n, 5.84);
+  EXPECT_GT(nees_ori[1] / n, 1.10);
+  EXPECT_LT(nees_ori[1] / n, 5.84);
+  EXPECT_LT(se[1], se[0]);
+}
+
+TEST(SchmidtMsckfTest, RollingShutterNeedsASingleCamera) {
+  ekf_vio::StereoRig pair = rigOf(sim::defaultCamera());
+  pair.readout = 0.03;
+  EXPECT_THROW(ekf_vio::SchmidtMsckf(pair, {}), std::invalid_argument);
 }

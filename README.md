@@ -234,6 +234,7 @@ files explain the other keys. A key that the runner does not know is ignored wit
 **Cameras.** `camera.units` lists the cameras to use, each as a stereo pair or alone. `[[0, 1]]`, the default, is
 the pair cam0 and cam1; `[[0], [1]]` uses the same two as single cameras, for a rig whose views do not overlap;
 `[[0, 1], [2], [3]]` adds two more. Camera N needs the blocks `cam<N>` and `T_BS<N>` and the folder `mav0/cam<N>`.
+A rolling shutter needs `readout` in `cam<N>`, the time from the first to the last row in seconds (§8.2).
 `tracker.max_features` counts per unit. Without a pair the filter cannot start in motion (§8.1).
 
 **Online calibration.** Each block under `calibration:` is `fixed`, `consider` (its uncertainty is used, its

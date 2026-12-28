@@ -396,6 +396,13 @@ class SchmidtMsckf {
     Estimate<Sophus::SE3d> pose;  // T_wb; first: the predicted pose at cloning
     double time = 0.0;            // [s] since initialize()
     bool keyframe = false;
+    // Motion around the exposure, in the body frame, for the pose of each image row
+    Eigen::Vector3d omega = Eigen::Vector3d::Zero();     // corrected body rate
+    Eigen::Vector3d velocity = Eigen::Vector3d::Zero();  // R_wbᵀ v
+    // Pose at τ seconds from the clone ← pose of the clone, at constant rate and velocity
+    [[nodiscard]] Sophus::SE3d motion(double tau) const {
+      return {Sophus::SO3d::exp(tau * omega), tau * velocity};
+    }
     struct Point {
       Eigen::Vector3d p_c;  // in the left camera of its unit
       int unit = 0;
@@ -409,6 +416,14 @@ class SchmidtMsckf {
     Eigen::Vector3d p_c;  // stereo-triangulated point (triangulation seed)
     int unit = 0;
   };
+  // Pose T_row of the body when row v of a unit was exposed
+  struct RowPose {
+    Sophus::SE3d value;
+    Sophus::SE3d first;
+    bool shifted = false;  // false: the pose of the clone itself
+    Sophus::SE3d motion;   // T_clone⁻¹ T_row
+  };
+  [[nodiscard]] RowPose rowPose(const Clone& clone, int unit, double v) const;
   using Track = std::vector<TrackObs>;
   struct Landmark {
     int feature_id = 0;
@@ -494,6 +509,7 @@ class SchmidtMsckf {
   bool calib_consider_ = false;         // any calibration state in consider mode
   Eigen::Vector3d omega_ = Eigen::Vector3d::Zero();  // mean corrected body rate, last kOmegaWindow
   static constexpr double kOmegaWindow = 0.04;       // s
+  static constexpr double kRowRateWindow = 0.005;    // s, mean rate for the poses of image rows
   std::deque<std::pair<double, Eigen::Vector3d>> omega_hist_;  // (dt, rate)
   Eigen::Vector3d omega_sum_ = Eigen::Vector3d::Zero();
   double omega_span_ = 0.0;
