@@ -8,5 +8,6 @@ rerun-sdk==0.47.0
 numpy
 opencv-python-headless   # scripts/prepare_tumvi.py
 pyyaml
+scipy                    # scripts/align_floorplan.py
 matplotlib
 pre-commit

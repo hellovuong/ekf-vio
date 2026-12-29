@@ -23,7 +23,7 @@ offline refinement.  The points move with it, and its correction may vary less.
 
 The output holds the pose of cam0 at 100 Hz in the TUM format.  --ground-truth prints the score of the
 challenge before and after step 2; the ground truth is used for nothing else.
-Needs numpy, PyYAML and OpenCV (pip install -r requirements-dev.txt).
+Needs numpy, SciPy, PyYAML and OpenCV (pip install -r requirements-dev.txt).
 """
 
 import argparse
@@ -38,6 +38,7 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # small systems: threads onl
 import cv2
 import numpy as np
 import yaml
+from scipy.spatial import cKDTree
 
 RATE = 100.0           # Hz of the output
 PIXEL = 0.01           # m, floorplan pixel; its bottom-left corner is the origin
@@ -52,6 +53,9 @@ class Params:
     knot_interval: float = 3.0    # s between corrections; linear in between
     walk_yaw: float = 0.12        # deg/√s, random walk of the heading correction
     walk_position: float = 0.03   # m/√s, random walk of the position correction
+    walk_scale: float = 0.0       # 1/√s, random walk of the scale correction; 0 = no scale
+    scale_sigma: float = 0.005    # size of the scale correction, independent every scale_time
+    scale_time: float = 20.0      # s
     start_yaw: float = 0.7        # deg, σ of the start pose
     start_position: float = 0.03  # m
     point_sigma: float = 0.05     # m, distance of a wall point from the drawn wall
@@ -66,10 +70,16 @@ class Params:
     min_observations: int = 4
     max_rms: float = 0.5          # px
     cell: float = 0.05            # m, keep one point per cell and knot interval
+    support_height: float = 0.0   # m: points whose neighbours in plan span less count less; 0 = off
+    support_radius: float = 0.1   # m, neighbours in plan
+    support_time: float = 20.0    # s, seen within this time
+    support_weight: float = 0.1   # weight of a point without support
 
 
-# Random walk for a refined path: it drifts several times less than that of the filter
-REFINED = {"walk_yaw": 0.03, "walk_position": 0.008}
+# For a refined path: it drifts several times less than that of the filter, so a scale error can be told
+# from drift.  Points on tall structure keep the scale from following material on the floor.
+REFINED = {"walk_yaw": 0.03, "walk_position": 0.008, "walk_scale": 0.001, "support_height": 0.6,
+           "point_weight": 0.2}
 
 
 # ---------------------------------------------------------------------------
@@ -207,16 +217,16 @@ def sample(field, xy, grid):
 
 
 class Correction:
-    """Planar correction x(t) = (dx, dy, yaw), linear between knots.
+    """Planar correction x(t) = (dx, dy, yaw, s), linear between knots.
 
-    A point q seen at time t moves to  Rz(yaw) (q - m(t)) + m(t) + (dx, dy)  with m(t) the position of
-    the camera, so the yaw turns the view and the shift moves the camera.
+    A point q seen at time t moves to  (1 + s) Rz(yaw) (q - m(t)) + m(t) + (dx, dy)  with m(t) the
+    position of the camera, so yaw and scale change the view and the shift moves the camera.
     """
 
     def __init__(self, t, p, interval):
         self.t, self.p = t, p[:, :2]
         self.knots = np.linspace(t[0], t[-1], max(2, int(np.ceil((t[-1] - t[0]) / interval)) + 1))
-        self.x = np.zeros((len(self.knots), 3))
+        self.x = np.zeros((len(self.knots), 4))
 
     def camera(self, t):
         return interpolate(t, self.t, self.p)
@@ -231,7 +241,7 @@ class Correction:
 
     def apply(self, t, q):
         x, m = self.at(t), self.camera(t)
-        c, s = np.cos(x[:, 2]), np.sin(x[:, 2])
+        c, s = (1 + x[:, 3]) * np.cos(x[:, 2]), (1 + x[:, 3]) * np.sin(x[:, 2])
         dx, dy = (q - m).T
         return np.stack([c * dx - s * dy, s * dx + c * dy], axis=1) + m + x[:, :2]
 
@@ -239,22 +249,39 @@ class Correction:
 def prior_information(correction, start_time, params):
     """Information matrix of the correction: random walk between the knots and the start pose."""
     n = len(correction.knots)
-    J = np.zeros((3 * n, 3 * n))
+    J = np.zeros((5 * n + 4, 4 * n))
     dt = np.diff(correction.knots)
     path = np.diff(correction.camera(correction.knots), axis=0)
+    walk_scale = max(params.walk_scale, 1e-7)  # 1e-7 keeps the scale at zero
     for i in range(n - 1):
-        a, b = 3 * i, 3 * (i + 1)
+        a, b = 4 * i, 4 * (i + 1)
         w_yaw = 1 / (np.radians(params.walk_yaw) * np.sqrt(dt[i]))
         w_pos = 1 / (params.walk_position * np.sqrt(dt[i]))
+        w_scale = 1 / (walk_scale * np.sqrt(dt[i]))
         J[a + 2, [b + 2, a + 2]] = w_yaw, -w_yaw
-        # A heading error turns the path between the knots: (dx, dy) grows by yaw × path
+        J[a + 3, [b + 3, a + 3]] = w_scale, -w_scale
+        # Heading and scale errors turn and stretch the path between the knots
         for d, turn in ((0, -path[i, 1]), (1, path[i, 0])):
             J[a + d, [b + d, a + d]] = w_pos, -w_pos
             J[a + d, [b + 2, a + 2]] = -w_pos * turn / 2
+            J[a + d, [b + 3, a + 3]] = -w_pos * path[i, d] / 2
     j, f = correction.segment(start_time)
-    for d, sigma in enumerate((params.start_position, params.start_position, np.radians(params.start_yaw))):
-        J[3 * (n - 1) + d, [3 * j + d, 3 * j + 3 + d]] = (1 - f) / sigma, f / sigma
+    # The scale is zero at the start up to a walk of 10 s
+    for d, sigma in enumerate((params.start_position, params.start_position, np.radians(params.start_yaw),
+                               walk_scale * np.sqrt(10.0))):
+        J[4 * n + d, [4 * j + d, 4 * j + 4 + d]] = (1 - f) / sigma, f / sigma
+    for i in range(n):
+        J[4 * n + 4 + i, 4 * i + 3] = np.sqrt(params.knot_interval / params.scale_time) / params.scale_sigma
     return J.T @ J
+
+
+def structure_weights(points, params):
+    """1 for points on tall structure (walls, columns), support_weight for the rest."""
+    if params.support_height <= 0:
+        return np.ones(len(points))
+    tree = cKDTree(np.column_stack([points[:, 1:3] / params.support_radius, points[:, 0] / params.support_time]))
+    tall = [np.ptp(points[near, 3]) > params.support_height for near in tree.query_ball_point(tree.data, 1.0)]
+    return np.where(tall, 1.0, params.support_weight)
 
 
 def match_walls(t, p, points, field, start_time, params):
@@ -266,29 +293,30 @@ def match_walls(t, p, points, field, start_time, params):
     cells = np.column_stack([np.round(points[:, 1:4] / params.cell),
                              np.floor((points[:, 0] - t[0]) / params.knot_interval)]).astype(int)
     points = points[np.unique(cells, axis=0, return_index=True)[1]]
+    weights = structure_weights(points, params)
     prior = prior_information(correction, start_time, params)
     n = len(correction.knots)
 
-    def refine(times, q, scale):
+    def refine(times, q, weight, scale):
         j, f = correction.segment(times)
         m = correction.camera(times)
         for _ in range(params.iterations):
             moved = correction.apply(times, q)
             distance, g = sample(field, moved, params.grid)
             # Geman-McClure kernel, cut off at three times its scale
-            w = params.point_weight / params.point_sigma**2 * (scale**2 / (scale**2 + distance**2))**2
+            w = weight * params.point_weight / params.point_sigma**2 * (scale**2 / (scale**2 + distance**2))**2
             w[distance > 3 * scale] = 0
             arm = moved - m - correction.at(times)[:, :2]
-            row = np.column_stack([g, g[:, 1] * arm[:, 0] - g[:, 0] * arm[:, 1]])
+            row = np.column_stack([g, g[:, 1] * arm[:, 0] - g[:, 0] * arm[:, 1], np.sum(g * arm, axis=1)])
             J = np.hstack([row * (1 - f)[:, None], row * f[:, None]])
             H, b = prior.copy(), prior @ correction.x.ravel()
             for k in np.unique(j):
-                s, at = j == k, slice(3 * k, 3 * k + 6)
+                s, at = j == k, slice(4 * k, 4 * k + 8)
                 Jw = J[s] * w[s, None]
                 H[at, at] += Jw.T @ J[s]
                 b[at] += Jw.T @ distance[s]
             step = -np.linalg.solve(H, b)
-            correction.x += step.reshape(n, 3)
+            correction.x += step.reshape(n, 4)
             if np.abs(step).max() < 1e-3:
                 break
 
@@ -297,14 +325,15 @@ def match_walls(t, p, points, field, start_time, params):
     end = start_time
     while end < t[-1]:
         end = min(end + params.step, t[-1])
-        seen = points[points[:, 0] <= end]
+        seen = points[:, 0] <= end
         for scale in params.scales:
-            refine(seen[:, 0], seen[:, 1:3], scale)
+            refine(points[seen, 0], points[seen, 1:3], weights[seen], scale)
     distance = [sample(field, xy, params.grid)[0]
                 for xy in (points[:, 1:3], correction.apply(points[:, 0], points[:, 1:3]))]
     print(f"{len(points)} points, within 10 cm of a wall: {np.mean(distance[0] < 0.1):.0%} before, "
           f"{np.mean(distance[1] < 0.1):.0%} after; largest correction "
-          f"{np.hypot(*correction.x[:, :2].T).max():.2f} m, {np.degrees(np.abs(correction.x[:, 2]).max()):.1f} deg")
+          f"{np.hypot(*correction.x[:, :2].T).max():.2f} m, {np.degrees(np.abs(correction.x[:, 2]).max()):.1f} deg, "
+          f"{100 * np.abs(correction.x[:, 3]).max():.1f} % of scale")
     return correction
 
 

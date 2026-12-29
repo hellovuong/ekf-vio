@@ -2691,22 +2691,37 @@ and the score fell to 64. On the five recordings above the mean score is 97.5 in
 92.4 on floor UG1. A twofold change of the random walk or a threefold one of the point weight changes the mean by at most
 0.2.
 
+**Length.** A refined path drifts so little that an error of its length can be told from drift. Its correction has a
+fourth component, the scale `s_k`: `q' = (1 + s) Rz(ψ) (q − m) + m + d`, and `½(s_k + s_{k+1}) Δm_k` joins the turn in the
+third term of the cost. The scale is a random walk of 0.001 /√s, held near zero by σ = 0.005 for every 20 s. On its own
+this makes floor UG1 worse, because the scale lets the path follow material next to the walls. Points therefore count
+fully only on tall structure: the points within 10 cm in plan and 20 s span more than 0.6 m in height. The others get a
+weight of 0.1. Mean score of the five recordings with a length error added over 80 s:
+
+| Largest length error added | No scale | Scale | Scale and tall structure |
+|---|---|---|---|
+| none | 97.5 | 97.3 | 97.5 |
+| +2 % | 95.8 | 96.4 | 97.0 |
+| −2 % | 95.4 | 97.3 | 97.4 |
+| +4 % | 92.3 | 95.2 | 95.9 |
+
 **Limits.** A jump of 2 m within a few seconds is not recovered: the path then stays where the filter put it, or locks onto
 a parallel wall. In large halls with few walls (floor UG1) single stretches stay up to 0.7 m off.
 
 **Scored recordings.** One run each on the 24 recordings of the task, with the settings frozen before. The refined paths
 come from an offline batch solution that is not part of this repository yet.
 
-| | Filter, start pose only | Filter, with the walls | Refined path, start pose only | Refined path, with the walls |
-|---|---|---|---|---|
-| Total score (of 2400) | 2042 | 2267 | 2261 | 2327 |
-| Mean RMSE | 0.42 m | 0.18 m | | 0.08 m |
-| Median RMSE | 0.34 m | 0.09 m | | 0.05 m |
+| | Filter, start pose only | Filter, with the walls | Refined path, start pose only | Refined path, walls without scale | Refined path, walls with scale |
+|---|---|---|---|---|---|
+| Total score (of 2400) | 2042 | 2267 | 2261 | 2327 | 2334 |
+| Mean RMSE | 0.42 m | 0.18 m | | 0.08 m | 0.07 m |
+| Median RMSE | 0.34 m | 0.09 m | | 0.05 m | 0.06 m |
 
 The evaluation server gave 2267.36 for the second column. The other totals were computed with the published ground truth
 and the formula of the challenge. With the path of the filter, 22 of the 24 recordings gain from the walls and two lose
-0.1 and 0.4 points; the refined path is better than that on all 24. The weakest is floor UG1, 2025-12-03, run 1, with 86
-points: the refined path is up to 2 % too long there, few points lie on walls, and the correction has no scale.
+0.1 and 0.4 points. The scale and the tall structure were added after the fourth column showed 86 points for floor UG1,
+2025-12-03, run 1, whose refined path is up to 2 % too long; it now gets 94.5. The gain is not uniform: floor 6,
+2025-07-07, run 1 falls from 98.4 to 95.8, and eleven others lose up to 0.8.
 
 ---
 
