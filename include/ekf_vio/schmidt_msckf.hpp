@@ -322,6 +322,7 @@ class SchmidtMsckf {
     int tracks_triangulated = 0;
     int tracks_accepted = 0;        // passed all gates
     int tracks_rms_rejected = 0;    // passed the χ² gate, failed the RMS gate
+    bool rms_gate_open = false;     // the RMS gate was off: it would reject most tracks
     int tracks_shift_rejected = 0;  // passed both, stereo and motion depth disagree
     int rows = 0;                   // residual rows before compression
     double nis_sum = 0.0;           // Σ γ over accepted tracks (normalised innovation²)
@@ -528,6 +529,7 @@ class SchmidtMsckf {
     return aux_start_ + kAuxReferenceDim + (AuxiliaryLayout::kDim * Eigen::Index{k});
   }
   void startAuxiliaryInterval();
+  void updateRmsGate();
   // Mean corrected body rate of the last kOmegaWindow seconds without the two newest readings,
   // whose noise is in the residual of the auxiliary IMUs
   [[nodiscard]] Eigen::Vector3d pastRate() const;
@@ -578,6 +580,11 @@ class SchmidtMsckf {
   Eigen::Vector3d last_gyro_ = Eigen::Vector3d::Zero();  // newest base reading
   double sample_dt_ = 0.0;                               // longest of the last two steps [s]
   double last_dt_ = 0.0;
+  // Tracks that reached the RMS gate and those over its limit, both fading with time
+  double rms_checked_ = 0.0;
+  double rms_over_ = 0.0;
+  double rms_gate_time_ = 0.0;
+  bool rms_gate_open_ = false;
   std::deque<Clone> clones_;
   Eigen::MatrixXd P_;
   std::unordered_map<int, Track> tracks_;

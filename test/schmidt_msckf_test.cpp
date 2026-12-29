@@ -837,6 +837,47 @@ TEST(SchmidtMsckfTest, RmsGateRejectsTracksThatTheChi2GatePasses) {
   EXPECT_LT(good_rejected, 0.02 * good_passed_chi2);
 }
 
+// A start with a wrong state makes most residuals exceed the RMS limit.  The gate then lets the
+// tracks through until the filter has corrected the state, and works again after that.
+TEST(SchmidtMsckfTest, RmsGateOpensWhenItWouldRejectMostTracks) {
+  sim::SimConfig cfg;
+  cfg.sigma_pixel = 0.2;
+  sim::VioSimulator simu(cfg, sim::defaultCamera(), 78U);
+  ekf_vio::SchmidtMsckf::Params params;
+  params.sigma_pixel = 1.0;
+  params.gate_rms_px = 0.4;
+  params.max_landmarks = 0;
+  ekf_vio::SchmidtMsckf filter(simu.camera(), params);
+  ekf_vio::ImuState x0 = simu.truth(0.0);
+  x0.v += Eigen::Vector3d(0.6, -0.6, 0.3);
+  x0.b_g += Eigen::Vector3d(0.05, -0.05, 0.05);
+  ImuMat P0 = ImuMat::Identity() * 1e-6;
+  P0.diagonal().segment<3>(3).setConstant(0.25);
+  P0.diagonal().segment<3>(9).setConstant(2.5e-3);
+  filter.initialize(x0, P0);
+
+  const double dt = simu.imuDt();
+  (void)simu.imu(0.0);
+  int open = 0;
+  double last_open = 0.0;
+  for (int k = 1; k <= 2000; ++k) {  // 10 s
+    filter.predict(simu.imu(k * dt), dt);
+    if (k % 10 != 0) continue;
+    filter.update(simu.stereoFeatures(k * dt));
+    if (filter.lastStats().rms_gate_open) {
+      ++open;
+      last_open = k * dt;
+    }
+  }
+  const auto e = sim::errorState(filter.state(), simu.truth(10.0));
+  RecordProperty("frames_open", std::to_string(open));
+  RecordProperty("last_open", std::to_string(last_open));
+  RecordProperty("velocity_error", std::to_string(e.segment<3>(3).norm()));
+  EXPECT_GT(open, 0);
+  EXPECT_LT(last_open, 5.0);
+  EXPECT_LT(e.segment<3>(3).norm(), 0.05);
+}
+
 // The shift gate rejects far tracks whose stereo depth contradicts the camera motion, although the
 // other gates pass them.  Every tenth feature has its right observations shifted by 4 px, like a
 // corner where a near edge crosses a far one.

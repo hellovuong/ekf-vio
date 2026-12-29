@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **The RMS gate no longer locks the filter out**: when it would reject more than half of the tracks, it stays open until
+  most of them agree again. This stops the divergence of one Hilti 2026 recording. Math doc §10.4.
+- `state.csv` again has as many values as columns with `imu_intrinsics` on: the accelerometer temperature slope was missing.
 - **Auxiliary IMUs** (`imu.auxiliary`): further IMUs on the same body, each preintegrated between frames into a
   measurement of the relative motion, with its pose, time offset, biases and gyro scale estimated. On a Hilti 2021
   recording, two of them lower the RMS position error after 4 s without images from 0.38 to 0.25 m. With images the
