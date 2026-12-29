@@ -348,7 +348,7 @@ TEST(StaticInitializerTest, NeedsEnoughFeaturesAndAFullWindow) {
 // must be right within the covariance (tilt NEES, 2 degrees of freedom), and the bias stays at the
 // prior although the mean rate is not zero.
 TEST(HeldInitializerTest, TiltIsConsistentForADeviceThatTurns) {
-  ekf_vio::HeldInitializer::Params params;
+  const ekf_vio::HeldInitializer::Params params;
   std::mt19937 rng(3U);
   std::normal_distribution<double> n(0.0, 1.0);
   const auto random = [&](double sigma) {
@@ -396,9 +396,9 @@ TEST(HeldInitializerTest, TiltIsConsistentForADeviceThatTurns) {
 TEST(HeldInitializerTest, WaitsForReadingsOfTheSizeOfGravity) {
   ekf_vio::HeldInitializer init({});
   const auto feed = [&](double from, double to, double norm) {
-    for (double t = from; t < to; t += 0.005) {
+    for (int i = 0; i < static_cast<int>((to - from) * kImuRate); ++i) {
       ImuData m;
-      m.timestamp = t;
+      m.timestamp = from + (i / kImuRate);
       m.accel = Eigen::Vector3d(0, 0, norm);
       m.gyro.setZero();
       init.addImu(m);
