@@ -145,6 +145,10 @@ void EurocRunner::createInitializers() {
     static_init_.emplace(params);
     log_->info("Initialisation: from a {:.1f} s window at rest", params.window);
   }
+  if (init.mode == Mode::kHeld) {
+    held_init_.emplace(init.held);
+    log_->info("Initialisation: from the IMU while the device is held still");
+  }
   if (init.mode == Mode::kDynamic || init.mode == Mode::kAuto || !options_.init_eval.empty()) {
     // It takes its scale from stereo points, so it uses the first unit that is a pair
     const auto pair = std::ranges::find_if(rig_.units, &StereoRig::has_right);
@@ -179,6 +183,7 @@ void EurocRunner::onImu(const ImuData& imu) {
   const ImuData previous = std::exchange(last_imu_, imu);
   motion_prior_.addImu(imu);
   if (!started_ && static_init_) static_init_->addImu(imu);
+  if (!started_ && held_init_) held_init_->addImu(imu);
   sequencer_.pushImu(imu);
   if (!started_ && dynamic_init_) startInMotion(*dynamic_init_, previous, imu);
 }
@@ -186,7 +191,7 @@ void EurocRunner::onImu(const ImuData& imu) {
 void EurocRunner::onFrame(const CameraFrame& images) {
   EASY_BLOCK("Frame", profiler::colors::Blue);
   if (std::ranges::any_of(images.images, &cv::Mat::empty)) return;
-  if (!started_ && !static_init_ && !dynamic_init_) {
+  if (!started_ && !static_init_ && !dynamic_init_ && !held_init_) {
     startFromGroundTruth(images.timestamp);
     return;
   }
@@ -205,6 +210,7 @@ void EurocRunner::onFrame(const CameraFrame& images) {
     dynamic_init_->addFrame(frame.stamp, of_pair);
   }
   if (static_init_ && !start_log_) startAtRest(*static_init_, frame);
+  if (held_init_ && !start_log_) startHeld(*held_init_, frame.stamp);
 }
 
 EurocRunner::PendingFrame EurocRunner::trackFrame(const CameraFrame& images) {
@@ -343,6 +349,17 @@ void EurocRunner::startAtRest(StaticInitializer& initializer, const PendingFrame
   startFilter(init->x0, init->P0, frame.stamp, last_imu_);
 }
 
+void EurocRunner::startHeld(const HeldInitializer& initializer, double stamp) {
+  const auto init = initializer.solve();
+  if (!init) return;
+  const Eigen::Vector3d z = init->x0.T_wb.so3().inverse() * Eigen::Vector3d::UnitZ();
+  log_->info(
+      "Held start at t={:.6f}s: gravity axis in body [{:.4f}, {:.4f}, {:.4f}], tilt sigma {:.2f} "
+      "deg",
+      stamp, z.x(), z.y(), z.z(), init->tilt_sigma * kRadToDeg);
+  startFilter(init->x0, init->P0, stamp, last_imu_);
+}
+
 // Every few frames the last window is solved for the velocity, the gravity direction and the
 // biases.  The filter starts at the stamp of the last frame of the first accepted window.
 void EurocRunner::startInMotion(DynamicStart& initializer, const ImuData& previous,
@@ -473,8 +490,11 @@ bool EurocRunner::report() const {
     return true;
   }
   if (!started_) {
-    if (!static_init_ && !dynamic_init_) {
+    if (!static_init_ && !dynamic_init_ && !held_init_) {
       log_->error("Never initialised: no ground-truth sample within 50 ms of any frame");
+    }
+    if (held_init_) {
+      log_->error("Never initialised: the device was not held still");
     }
     if (static_init_) {
       log_->error("Never initialised: no window at rest (last reason: {})",

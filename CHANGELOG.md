@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Start from a held device** (`initialization.mode: held`): gravity direction from the IMU readings before the first
+  image, for rigs without a stereo pair. Math doc §11.5.
 - **Rolling shutter** (`camera.cam<N>.readout`, single cameras only): each observation gets the body pose at the
   exposure of its image row. Math doc §8.2.
 - **Any number of cameras** (`camera.units`): the rig is a list of stereo pairs and single cameras, each with its own

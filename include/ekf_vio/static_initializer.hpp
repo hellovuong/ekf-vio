@@ -138,4 +138,47 @@ class StaticInitializer {
   Measured measured_;
 };
 
+// ===========================================================================
+//  HeldInitializer — first state of a device that is held nearly still before the first image.
+//
+//  It needs no features: only the IMU readings of the last T ≤ `window` seconds.  With R_i the
+//  attitude at reading i relative to the last one, from the gyro, the mean of the specific force is
+//
+//    f̄ = mean( R_i a_i ) = Rᵀ( g e_z + Δv/T ) + b_a
+//
+//  where Δv is the change of the velocity over the window.  A device that is held still has a Δv
+//  of the size of its velocity, σ_v, so f̄ gives the gravity axis as in StaticInitializer with
+//
+//    C_a = (σ_v/T)² I ,     tilt σ ≈ σ_v/(g T) and the part of the accel bias
+//
+//  The same model bounds the size of f̄: refused if |‖f̄‖ − g| > 3 √(σ_v²/T² + σ_ba²).
+//  (σ_v = 0.2 m/s, T = 0.75 s: 1.6°).  The hands turn the device, so the mean of the gyro is not
+//  its bias: b_g stays at the prior, with the prior σ.  The correlation of the velocity and the
+//  tilt through Δv is left out.
+// ===========================================================================
+class HeldInitializer {
+ public:
+  struct Params {
+    double window = 1.5;            // s, longest stretch of readings
+    double min_window = 0.3;        // s, wait for at least this much
+    double velocity_sigma = 0.2;    // m/s, σ_v
+    double gyro_bias_sigma = 0.01;  // rad/s
+    // Gravity and the variances of accel bias, gyro scale, position and yaw
+    StaticInitializer::Params common;
+  };
+  explicit HeldInitializer(const Params& params, ImuState prior = ImuState{})
+      : params_(params), solver_(params.common, prior), prior_(std::move(prior)) {}
+
+  void addImu(const ImuData& imu);
+  // State at the last reading, without a value until the readings span min_window and their mean
+  // has the size of gravity
+  [[nodiscard]] std::optional<StaticInitializer::Result> solve() const;
+
+ private:
+  Params params_;
+  StaticInitializer solver_;
+  ImuState prior_;
+  std::deque<ImuData> imu_;
+};
+
 }  // namespace ekf_vio
