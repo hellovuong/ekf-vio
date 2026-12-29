@@ -189,4 +189,39 @@ StaticInitializer::Result StaticInitializer::solve(const Eigen::Vector3d& accel_
   return r;
 }
 
+void HeldInitializer::addImu(const ImuData& imu) {
+  imu_.push_back(imu);
+  while (imu.timestamp - imu_.front().timestamp > params_.window)
+    imu_.pop_front();
+}
+
+std::optional<StaticInitializer::Result> HeldInitializer::solve() const {
+  if (imu_.size() < 2) return std::nullopt;
+  const double span = imu_.back().timestamp - imu_.front().timestamp;
+  if (span < params_.min_window) return std::nullopt;
+
+  // Backwards from the last reading, whose body frame is the reference
+  const Eigen::Matrix3d Tg =
+      Eigen::Matrix3d::Identity() + ImuPropagator::gyroMatrix(prior_.s_g, prior_.m_g);
+  Sophus::SO3d R;
+  Eigen::Vector3d sum = imu_.back().accel;
+  for (std::size_t i = imu_.size() - 1; i > 0; --i) {
+    const double dt = imu_[i].timestamp - imu_[i - 1].timestamp;
+    const Eigen::Vector3d w = Tg * (0.5 * (imu_[i].gyro + imu_[i - 1].gyro) - prior_.b_g);
+    R = R * Sophus::SO3d::exp(-dt * w);
+    sum += R * imu_[i - 1].accel;
+  }
+  const Eigen::Vector3d mean = sum / static_cast<double>(imu_.size());
+  const double sigma_a = params_.velocity_sigma / span;
+  const double sigma_norm = std::hypot(sigma_a, params_.common.accel_bias_sigma);
+  if (std::abs(mean.norm() - params_.common.gravity) > 3.0 * sigma_norm) return std::nullopt;
+
+  const double sigma_g = params_.gyro_bias_sigma;
+  auto result =
+      solver_.solve(mean, prior_.b_g, Eigen::Matrix3d::Identity() * (sigma_a * sigma_a),
+                    Eigen::Matrix3d::Identity() * (sigma_g * sigma_g), params_.velocity_sigma);
+  result.stamp = imu_.back().timestamp;
+  return result;
+}
+
 }  // namespace ekf_vio

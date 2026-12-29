@@ -667,7 +667,8 @@ constant velocity. Two parts of the system still assume a pair:
 
 - The parallax rule (section 9.1) needs a range. A track without a stereo range counts as 3 m away, so a camera
   far from the scene overestimates the parallax and makes keyframes too often.
-- The dynamic start (section 11.2) needs a pair: `mode: auto` then uses only the static start.
+- The dynamic start (section 11.2) needs a pair: `mode: auto` then uses only the static start. The held start
+  (section 11.5) needs no camera.
 
 ### 8.2 Rolling shutter
 
@@ -1759,6 +1760,32 @@ That ratio is a lower bound, since the σ along the velocity is at most the larg
 transient of the first 10 s comes from (tilt, gyro bias or accel bias at the start) is not
 separated. A start that is at rest for less than 1 s and then moves slowly is taken by the start
 in motion with a prior-limited tilt; no data here has that case.
+
+### 11.5 Start from a held device (`initialization.mode: held`)
+
+Hilti 2026 has no stereo pair, and none of the five recordings studied has a second of rest with images. The IMU
+starts 0.5 to 1.3 s before the first image, while the device is held nearly still. `HeldInitializer` uses those
+readings and no features. With `R_i` the attitude at reading `i` relative to the last reading (from the gyro), `R` that
+of the last reading in the world, and `Δv` the change of the velocity in the body frame over the window `T`,
+
+```
+f̄ = mean( R_i a_i ) = g Rᵀe_z + Δv/T + b_a
+```
+
+`f̄` takes the place of `ā` in section 11.1. A held device has a `Δv` of the size of its velocity `σ_v` (default
+0.2 m/s), so
+
+```
+C_a = (σ_v/T)² I,     tilt σ = √(σ_v²/T² + σ_ba²) / g,     v = 0 ± σ_v
+```
+
+With `T` = 0.75 s the tilt σ is 1.6°. Differences to the start from rest:
+
+- The mean gyro is not the bias, because the hands turn the device (22° in one recording). `b_g` stays at the prior.
+- The readings are refused only if `|‖f̄‖ − g|` exceeds 3 σ of the same model. A device that already moves at a
+  constant velocity passes, and then `v = 0` is wrong. Use this mode only for recordings that begin with the device
+  held still.
+- `Δv` makes the velocity and tilt errors correlated. P0 leaves this out.
 
 ---
 

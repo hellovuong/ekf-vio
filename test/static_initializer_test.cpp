@@ -343,3 +343,71 @@ TEST(StaticInitializerTest, NeedsEnoughFeaturesAndAFullWindow) {
 }
 
 }  // namespace
+
+// A device in the hands: it turns, and its velocity wanders with σ_v around zero.  The gravity axis
+// must be right within the covariance (tilt NEES, 2 degrees of freedom), and the bias stays at the
+// prior although the mean rate is not zero.
+TEST(HeldInitializerTest, TiltIsConsistentForADeviceThatTurns) {
+  const ekf_vio::HeldInitializer::Params params;
+  std::mt19937 rng(3U);
+  std::normal_distribution<double> n(0.0, 1.0);
+  const auto random = [&](double sigma) {
+    return Eigen::Vector3d(sigma * n(rng), sigma * n(rng), sigma * n(rng));
+  };
+  constexpr int runs = 200;
+  constexpr double span = 0.75;
+  double nees = 0.0;
+  int accepted = 0;
+  for (int run = 0; run < runs; ++run) {
+    ekf_vio::HeldInitializer init(params);
+    Sophus::SO3d R = Sophus::SO3d::exp(random(0.8));
+    const Eigen::Vector3d w = random(0.3);
+    const Eigen::Vector3d b_a = random(params.common.accel_bias_sigma);
+    const Eigen::Vector3d a_w = random(params.velocity_sigma) / span;  // Δv/T
+    const int count = static_cast<int>(span * kImuRate);
+    for (int i = 0; i <= count; ++i) {
+      if (i > 0) R = R * Sophus::SO3d::exp(w / kImuRate);
+      ImuData m;
+      m.timestamp = i / kImuRate;
+      m.accel = R.inverse() * (a_w + Eigen::Vector3d(0, 0, GRAVITY)) + b_a;
+      m.gyro = w;
+      init.addImu(m);
+    }
+    const auto result = init.solve();
+    if (!result) continue;  // beyond the 3σ gate
+    ++accepted;
+    EXPECT_TRUE(result->x0.b_g.isZero());
+    EXPECT_DOUBLE_EQ(result->stamp, count / kImuRate);
+    // Tilt error in the body frame, δθ = ẑ × z_true to first order; ẑ is the free yaw direction
+    const Eigen::Vector3d z_true = R.inverse() * Eigen::Vector3d::UnitZ();
+    const Eigen::Vector3d z = result->x0.T_wb.so3().inverse() * Eigen::Vector3d::UnitZ();
+    const Eigen::Vector3d e = z_true.cross(z);
+    Eigen::Matrix3d P = result->P0.block<3, 3>(6, 6);
+    P += z * z.transpose();  // makes the yaw direction, where e is zero, invertible
+    nees += e.dot(P.ldlt().solve(e));
+  }
+  EXPECT_GE(accepted, runs - 4);
+  // 99 % band of χ²(400)/200
+  EXPECT_GT(nees / accepted, 1.65);
+  EXPECT_LT(nees / accepted, 2.38);
+  RecordProperty("anees_tilt", std::to_string(nees / accepted));
+}
+
+TEST(HeldInitializerTest, WaitsForReadingsOfTheSizeOfGravity) {
+  ekf_vio::HeldInitializer init({});
+  const auto feed = [&](double from, double to, double norm) {
+    for (int i = 0; i < static_cast<int>((to - from) * kImuRate); ++i) {
+      ImuData m;
+      m.timestamp = from + (i / kImuRate);
+      m.accel = Eigen::Vector3d(0, 0, norm);
+      m.gyro.setZero();
+      init.addImu(m);
+    }
+  };
+  feed(0.0, 0.2, GRAVITY);
+  EXPECT_FALSE(init.solve().has_value());  // too short
+  feed(0.2, 2.0, GRAVITY + 1.0);
+  EXPECT_FALSE(init.solve().has_value());  // accelerates
+  feed(2.0, 4.0, GRAVITY);
+  EXPECT_TRUE(init.solve().has_value());
+}

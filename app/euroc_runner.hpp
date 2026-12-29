@@ -70,6 +70,7 @@ class EurocRunner {
   // Initialisation: each starts the filter when it can.
   void startFromGroundTruth(double stamp);
   void startAtRest(StaticInitializer& initializer, const PendingFrame& frame);
+  void startHeld(const HeldInitializer& initializer, double stamp);
   void startInMotion(DynamicStart& initializer, const ImuData& previous, const ImuData& imu);
   // The filter state is x0 at time `stamp`, where the IMU reads `reading`
   void startFilter(const ImuState& x0, const ImuMat& P0, double stamp, const ImuData& reading);
@@ -94,6 +95,7 @@ class EurocRunner {
 
   bool started_ = false;
   std::optional<StaticInitializer> static_init_;
+  std::optional<HeldInitializer> held_init_;
   std::optional<DynamicStart> dynamic_init_;
   int dynamic_unit_ = 0;  // the stereo pair it uses
   StaticInitializer::Status static_status_ = StaticInitializer::Status::kAccepted;  // last logged

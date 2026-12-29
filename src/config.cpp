@@ -261,6 +261,20 @@ StaticInitializer::Params loadStaticStart(const Block& n, const ImuPropagator::N
   return p;
 }
 
+HeldInitializer::Params loadHeldStart(const Block& n, const InitialCovarianceConfig& ic,
+                                      const StaticInitializer::Params& at_rest) {
+  HeldInitializer::Params p;
+  p.common = at_rest;
+  p.common.accel_bias_sigma = std::sqrt(ic.accel_bias);
+  p.gyro_bias_sigma = std::sqrt(ic.gyro_bias);
+  n.read("window", p.window);
+  n.read("min_window", p.min_window);
+  n.read("velocity_sigma", p.velocity_sigma);
+  n.read("gyro_bias_sigma", p.gyro_bias_sigma);
+  n.read("accel_bias_sigma", p.common.accel_bias_sigma);
+  return p;
+}
+
 DynamicStart::Params loadDynamicStart(const Block& n, const ImuPropagator::NoiseParams& imu,
                                       const InitialCovarianceConfig& ic) {
   DynamicStart::Params p;
@@ -345,10 +359,13 @@ Config loadConfig(const std::string& path) {
                         {{"ground_truth", Mode::kGroundTruth},
                          {"static", Mode::kStatic},
                          {"dynamic", Mode::kDynamic},
-                         {"auto", Mode::kAuto}},
+                         {"auto", Mode::kAuto},
+                         {"held", Mode::kHeld}},
                         cfg.initialization.mode);
   cfg.initialization.at_rest =
       loadStaticStart(init.block("static"), cfg.estimator.imu, cfg.initial_covariance);
+  cfg.initialization.held =
+      loadHeldStart(init.block("held"), cfg.initial_covariance, cfg.initialization.at_rest);
   cfg.initialization.in_motion =
       loadDynamicStart(init.block("dynamic"), cfg.estimator.imu, cfg.initial_covariance);
 

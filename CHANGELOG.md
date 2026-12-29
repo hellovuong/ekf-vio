@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Start from a held device** (`initialization.mode: held`): gravity direction from the IMU readings before the first
+  image, for rigs without a stereo pair. Math doc §11.5.
 - **Rolling shutter** (`camera.cam<N>.readout`, single cameras only): each observation gets the body pose at the
   exposure of its image row, from the IMU readings around the frame. The tracker's motion prior, gate and reference
   patches use the row times too. Math doc §8.2.

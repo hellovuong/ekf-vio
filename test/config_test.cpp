@@ -128,6 +128,16 @@ TEST(ConfigTest, InitializationMode) {
   EXPECT_DOUBLE_EQ(b.joint.accel_bias_sigma, 0.2);
   EXPECT_DOUBLE_EQ(b.solver.accel_bias_sigma, 0.2);
 
+  root["initialization"]["mode"] = "held";
+  root["initialization"]["held"]["velocity_sigma"] = 0.3;
+  std::ofstream(path) << root;
+  const ekf_vio::Config held = ekf_vio::loadConfig(path.string());
+  EXPECT_EQ(held.initialization.mode, Mode::kHeld);
+  EXPECT_DOUBLE_EQ(held.initialization.held.velocity_sigma, 0.3);
+  EXPECT_DOUBLE_EQ(held.initialization.held.common.gravity, held.estimator.imu.gravity);
+  EXPECT_DOUBLE_EQ(held.initialization.held.gyro_bias_sigma,
+                   std::sqrt(held.initial_covariance.gyro_bias));
+
   root["initialization"]["mode"] = "moving";
   std::ofstream(path) << root;
   EXPECT_THROW((void)ekf_vio::loadConfig(path.string()), std::invalid_argument);

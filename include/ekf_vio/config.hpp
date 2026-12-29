@@ -66,6 +66,7 @@ struct InitializationConfig {
     kStatic,       // state and P0 from a window at rest (StaticInitializer)
     kDynamic,      // state and P0 from a window in motion (DynamicStart)
     kAuto,         // both of the above side by side; the first window either accepts
+    kHeld,         // state and P0 from the IMU while the device is held still (HeldInitializer)
   };
   Mode mode = Mode::kGroundTruth;
   // Block `static:`.  The variances the rest window does not observe (position, yaw, gyro scale)
@@ -75,6 +76,8 @@ struct InitializationConfig {
   // initial_covariance unless gyro_bias_sigma and accel_bias_sigma are set: a config written for
   // a start from ground truth has variances far too tight for a real start.
   DynamicStart::Params in_motion;
+  // Block `held:`, completed in the same way
+  HeldInitializer::Params held;
 };
 
 struct Config {
