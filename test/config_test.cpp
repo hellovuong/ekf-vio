@@ -40,8 +40,9 @@ std::string logOfLoading(const std::string& path) {
 
 TEST(ConfigTest, ShippedConfigsLoadWithoutWarning) {
   // TUM-VI room uses 10 keyframes: the only window that kept the yaw of magistrale 2 in bounds
-  for (const auto& [name, keyframes] :
-       {std::pair<std::string, int>{"euroc.yaml", 5}, {"tumvi_room.yaml", 10}}) {
+  for (const auto& [name, keyframes] : {std::pair<std::string, int>{"euroc.yaml", 5},
+                                        {"tumvi_room.yaml", 10},
+                                        {"hilti_2026.yaml", 10}}) {
     const std::string path = (std::filesystem::path(kConfigDir) / name).string();
     EXPECT_EQ(logOfLoading(path), "") << name;
     const ekf_vio::SchmidtMsckf::Params est = ekf_vio::loadConfig(path).estimator;
@@ -63,6 +64,21 @@ TEST(ConfigTest, ShippedConfigsLoadWithoutWarning) {
       ekf_vio::loadConfig((std::filesystem::path(kConfigDir) / "tumvi_room.yaml").string());
   EXPECT_EQ(tumvi.camera.cameras.at(0).intrinsics.model, Model::kEquidistant);
   EXPECT_EQ(tumvi.camera.cameras.at(1).intrinsics.model, Model::kEquidistant);
+}
+
+// Two single rolling-shutter cameras, whose lens calibration is estimated (math doc 13.4)
+TEST(ConfigTest, Hilti2026) {
+  const auto cfg =
+      ekf_vio::loadConfig((std::filesystem::path(kConfigDir) / "hilti_2026.yaml").string());
+  EXPECT_EQ(cfg.initialization.mode, ekf_vio::InitializationConfig::Mode::kHeld);
+  EXPECT_EQ(cfg.camera.cameras.size(), 2U);
+  for (const auto& [number, camera] : cfg.camera.cameras) {
+    EXPECT_EQ(camera.intrinsics.model, ekf_vio::CameraModel::Type::kEquidistant) << number;
+    EXPECT_GT(camera.readout, 0.0) << number;
+  }
+  using Mode = ekf_vio::SchmidtMsckf::CalibMode;
+  EXPECT_EQ(cfg.estimator.calibration.intrinsics, Mode::kEstimate);
+  EXPECT_EQ(cfg.estimator.calibration.distortion, Mode::kEstimate);
 }
 
 // One front end for all cameras: the tracker block of every shipped config is the same

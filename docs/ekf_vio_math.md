@@ -1876,6 +1876,53 @@ unmodelled accelerometer scale looks like. Section 16 has the likely reason. Sec
 results on the fisheye images, where `config/tumvi_room.yaml` now estimates both extrinsics and the
 time offset.
 
+### 13.4 Lens calibration of the Hilti 2026 rig
+
+With `intrinsics` and `distortion` fixed at the dataset's calibration the heading drifts by 2–8° over a recording, in the
+same direction in all five unscored recordings, against a predicted σ of 0.4–0.5°. A regression of the yaw error per half
+second on the yaw turned gives a scale error of 0.14 ± 0.03 %.
+
+**Why a lens error turns into heading.** The extrinsic states absorb only the part of a lens error that looks like a
+rotation of the camera. For an equidistant lens a rotation by `α` across the image direction of a point at angle `θ` from
+the axis moves that point by `f α θ cot θ`, while an error `δc` of the image centre moves every point by `δc`. The best
+rotation, `α = δc / f`, leaves
+
+```
+δc (1 − θ cot θ)  =  0.04 δc at 20°,   0.40 δc at 60°,   0.75 δc at 80°
+```
+
+at the points far from the axis, where a fisheye has much of its image. For `δc` = 1.4 px that is 0.6 px at 60°, more than
+the usual residual of a track (0.25 px). An error of the focal length scales every image rotation, and the filter moves the
+gyro scale to agree: the estimate for the axis that points up falls from 0.38 % to 0.17 % on average when the lens is
+estimated, a change of the size of the yaw scale error above.
+
+**Estimates.** The five recordings are from three days, and each starts from the dataset's values (half-size images):
+
+| Offset, mean ± spread of 5 | `fx` [px] | `fy` [px] | `cx` [px] | `cy` [px] | `k1` [10⁻³] | `k2` [10⁻³] |
+|---|---|---|---|---|---|---|
+| cam0 | +0.97 ± 0.09 | +0.72 ± 0.09 | +1.42 ± 0.16 | −0.16 ± 0.19 | +1.0 ± 0.6 | −3.6 ± 0.5 |
+| cam1 | +0.85 ± 0.18 | +0.60 ± 0.17 | +0.37 ± 0.19 | +0.28 ± 0.42 | +2.4 ± 0.7 | −3.3 ± 0.5 |
+
+The σ of the filter is 0.05–0.18 px for the first four, so unlike the camera-IMU block of section 13.3 these estimates
+repeat from one recording to the next.
+
+**Results.** ATE in metres, both cameras, held start, one run each:
+
+| Recording | Lens fixed | Focal lengths and centres | and distortion |
+|---|---|---|---|
+| floor 2, 2025-10-28, run 2 | 0.164 | 0.078 | 0.069 |
+| floor 2, 2025-10-28, run 1 | 0.586 | 0.308 | 0.209 |
+| floor 1, 2025-05-05, run 1 | 0.239 | 0.205 | 0.093 |
+| floor 2, 2025-05-05, run 1 | 0.350 | 0.234 | 0.129 |
+| floor UG1, 2025-10-16, run 1 | 0.220 | 0.173 | 0.165 |
+| **Mean** | **0.312** | **0.200** | **0.133** |
+
+What did not help: a corrected prior for the gyro and extrinsics (0.31 m), `sigma_pixel` 0.5 (0.32 m), and a parallax
+rule for keyframes that uses the measured directions of a single camera (0.31 m). Starting from the mean lens offsets of
+the other four recordings gives 0.159 m, and 0.145 m with priors of a third to a half of the default, so
+`config/hilti_2026.yaml` keeps the dataset's calibration as the prior. A heading drift of 1–3° in the same direction
+remains, above the predicted σ.
+
 ---
 
 ## 14. IMU Intrinsics: Results

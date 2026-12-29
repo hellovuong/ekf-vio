@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Hilti-Trimble SLAM Challenge 2026**: `config/hilti_2026.yaml` and `scripts/prepare_hilti.py`. The config estimates
+  the lens intrinsics and distortion, because the dataset's calibration is off by about 1.4 px in one image centre. That
+  lowers the mean ATE on the five unscored recordings from 0.31 to 0.13 m. Math doc §13.4.
 - **Start from a held device** (`initialization.mode: held`): gravity direction from the IMU readings before the first
   image, for rigs without a stereo pair. Math doc §11.5.
 - **Rolling shutter** (`camera.cam<N>.readout`, single cameras only): each observation gets the body pose at the

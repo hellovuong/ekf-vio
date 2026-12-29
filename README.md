@@ -135,6 +135,19 @@ python3 scripts/prepare_tumvi.py --src /path/to/dataset-room1_512_16 \
 python3 scripts/tumvi_temperature.py --seq room1 --dst ~/.cache/ekf-vio-data/tumvi_room1
 ```
 
+### Hilti 2026
+
+The recordings of the [Hilti-Trimble SLAM Challenge 2026](https://huggingface.co/datasets/Hilti-Research/hilti-trimble-slam-challenge-2026)
+are ROS 2 bags. The converter reads them without ROS and halves the images:
+
+```bash
+python3 scripts/prepare_hilti.py --bag rosbag.db3 --calibration kalibr_imucam_chain.yaml \
+  --dst ~/.cache/ekf-vio-data/hilti_f2_1028_r2   # optional: --ground-truth <poses>.txt
+./build/Release/euroc_runner ~/.cache/ekf-vio-data/hilti_f2_1028_r2 config/hilti_2026.yaml
+```
+
+The run needs no ground truth. The lens calibration is estimated while it runs (§13.4).
+
 ### Comparing changes
 
 The error depends on the start frame, so one run says little about a change. Compare the mean and spread over
@@ -212,6 +225,7 @@ only the IMU, for a device that is held nearly still before the first image (§1
 |---|---|
 | `config/euroc.yaml` | EuRoC, raw radtan pinhole pair |
 | `config/tumvi_room.yaml` | TUM-VI, raw fisheye pair with the dataset calibration |
+| `config/hilti_2026.yaml` | Hilti-Trimble SLAM Challenge 2026, two rolling-shutter fisheyes back to back |
 
 The parameters that matter most:
 
@@ -241,7 +255,7 @@ A rolling shutter needs `readout` in `cam<N>`, the time from the first to the la
 **Online calibration.** Each block under `calibration:` is `fixed`, `consider` (its uncertainty is used, its
 value is kept) or `estimate`: `imu_intrinsics`, `imu_extrinsics`, `stereo_extrinsics`, `time_offset`,
 `intrinsics` and `distortion`. The EuRoC config estimates the two extrinsics and the time offset, the TUM-VI
-config also the IMU intrinsics.
+config also the IMU intrinsics, and the Hilti config all blocks of its single cameras.
 These states have no process noise and become overconfident on real data, so check an estimated block against
 ground truth (§13, §16).
 
@@ -281,7 +295,7 @@ After an intended change of accuracy, start `regression.yml` by hand with "Updat
 - **Landmarks are short-lived.** The tracker cannot recognise a feature it has lost, so Schmidt landmarks do
   not reduce long-term drift.
 - **Fisheye edges** seem to carry a systematic error. The outlier gate is strict there for now (§19).
-- **Global shutter only.** There is no rolling-shutter model.
+- **Rolling shutter only for single cameras.** A stereo pair must have a global shutter (§8.2).
 
 ## License
 
