@@ -2598,9 +2598,24 @@ priors):
 | An IMU that sends wrong readings or none from 10 s on | the error stays below 1.5 times that of the run without a failure |
 
 **Limits.** The estimated time offset is somewhat overconfident: over 12 runs its error had an RMS of 2.0 times the
-stated σ of about 0.09 ms. No recording with several real IMUs has been run yet. The chain from the files to the filter was checked on EuRoC
-V1_01 with a second IMU made from the first one (rotated, 3 ms late, with a bias and added noise): the filter
-recovered the time offset to 0.01 ms and the zero lever arm to 0.4 mm.
+stated σ of about 0.09 ms. The Ouster IMU below has 17 to 44 % of its measurements rejected, so its noise is not
+well described by 1.5 times the data sheet values.
+
+**Known second IMU.** EuRoC V1_01 with an IMU made from the first one (rotated, 3 ms late, with a bias and added
+noise): the filter recovers the time offset to 0.01 ms and the zero lever arm to 0.4 mm.
+
+**Real IMUs.** Hilti SLAM Challenge 2021, UZH Tracking Area Run 2 (90 s, motion capture), front stereo pair at
+half resolution. The base IMU is the BMI085, the auxiliary ones the ADIS16445 and the IMU of the Ouster lidar. With
+images throughout, the ATE hardly changes: 0.122 m without, 0.126 m with the ADIS16445, 0.114 m with both. The gain
+shows when the images are black for 4 s. Position error at the end of the blackout, one run each for nine starts:
+
+| Auxiliary IMUs | RMS | Median | Lower than without |
+|---|---|---|---|
+| none | 0.38 m | 0.23 m | |
+| ADIS16445 | 0.27 m | 0.18 m | 6 of 9 |
+| ADIS16445 and Ouster | 0.25 m | 0.18 m | 6 of 9 |
+
+The blackout with the largest error (0.96 m) dominates the RMS, and one recording is a small sample.
 
 ---
 

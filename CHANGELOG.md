@@ -3,8 +3,9 @@
 ## Unreleased
 
 - **Auxiliary IMUs** (`imu.auxiliary`): further IMUs on the same body, each preintegrated between frames into a
-  measurement of the relative motion, with its pose, time offset, biases and gyro scale estimated. In simulation two of
-  them lower the position error by 25 % in runs that end with 5 s without images. Without them the output is unchanged.
+  measurement of the relative motion, with its pose, time offset, biases and gyro scale estimated. On a Hilti 2021
+  recording, two of them lower the RMS position error after 4 s without images from 0.38 to 0.25 m. With images the
+  error hardly changes, and without auxiliary IMUs the output is unchanged.
   Math doc §23.
 - **Hilti-Trimble SLAM Challenge 2026**: `config/hilti_2026.yaml` and `scripts/prepare_hilti.py`. The config estimates
   the lens intrinsics and distortion, because the dataset's calibration is off by about 1.4 px in one image centre. That
