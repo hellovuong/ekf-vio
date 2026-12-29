@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "ekf_vio/auxiliary_imu.hpp"
 #include "ekf_vio/camera_model.hpp"
 #include "ekf_vio/imu_propagator.hpp"
 #include "ekf_vio/msckf_math.hpp"
@@ -15,6 +16,7 @@
 #include <deque>
 #include <functional>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -74,6 +76,9 @@ namespace ekf_vio {
 //    IMU θ                    [ 0 | R̄ᵀĝ ]                   at every predict step
 //    IMU b_g, b_a, s_g        0                           none (see (*))
 //    IMU intrinsics m_g, d_a  0                           none (see (*))
+//    auxiliary p, v, θ        as IMU p, v, θ              aux_reference_.first, the IMU first
+//                                                         estimate when the interval started
+//    auxiliary IMU states     0                           none: current estimates
 //    calibration (CalibLayout) 0                          none: current estimates
 //    clone (p_i, θ_i)         as IMU p, θ at T̄_i          Clone::pose.first, set at cloning
 //                                                         from imu_.first
@@ -114,13 +119,15 @@ class SchmidtMsckf {
   enum class StateBlock : std::uint8_t {
     kImu,            // p, v, θ, b_g, b_a, s_g (ERR_DIM)
     kImuIntrinsics,  // m_g, d_a, k_a (0 or IMU_INTRINSICS_DIM)
+    kAuxiliary,      // with auxiliary IMUs: p, v, θ at the start of the interval (9) and the
+                     // states of each IMU (AuxiliaryLayout::kDim)
     kCalibration,    // camera rig and time offset (0 or CalibLayout::dim)
     kClone,          // 6 per clone
     kLandmark,       // 3 per Schmidt landmark
   };
-  static constexpr std::array<StateBlock, 5> kStateLayout = {
-      StateBlock::kImu, StateBlock::kImuIntrinsics, StateBlock::kCalibration, StateBlock::kClone,
-      StateBlock::kLandmark};
+  static constexpr std::array<StateBlock, 6> kStateLayout = {
+      StateBlock::kImu,         StateBlock::kImuIntrinsics, StateBlock::kAuxiliary,
+      StateBlock::kCalibration, StateBlock::kClone,         StateBlock::kLandmark};
   // Online calibration of the camera rig and the camera-IMU time offset.  Each block has a mode:
   //   kFixed     the config value is a constant (no state; the default);
   //   kConsider  a state with its prior: its uncertainty enters every innovation covariance,
@@ -194,6 +201,7 @@ class SchmidtMsckf {
     // The tracks used up in a skipped update are lost: nothing is applied later.
     int min_update_tracks = 5;
     CalibrationParams calibration;
+    std::vector<AuxiliaryImuParams> auxiliary_imus;
     msckf::TriangulationParams triangulation;
   };
 
@@ -214,6 +222,27 @@ class SchmidtMsckf {
 
   // Propagate with one IMU reading over dt [s] (see ImuPropagator).
   void predict(const ImuData& imu, double dt);
+
+  // Use the auxiliary IMUs over the time since the last call (or initialize()), at most once per
+  // frame and before update().  One entry per IMU: its interval up to the current time,
+  // preintegrated at auxiliaryState(k); no value if the IMU has no readings for it.
+  void updateAuxiliary(std::span<const std::optional<AuxiliaryInterval>> intervals);
+  [[nodiscard]] int numAuxiliary() const { return static_cast<int>(auxiliary_.size()); }
+  [[nodiscard]] const AuxiliaryImuState& auxiliaryState(int k) const {
+    return auxiliary_.at(static_cast<std::size_t>(k));
+  }
+  // Covariance of its error states, in the order of AuxiliaryLayout
+  [[nodiscard]] Eigen::MatrixXd auxiliaryCovariance(int k) const;
+  struct AuxiliaryStats {
+    int accepted = 0;
+    int rejected = 0;      // failed the χ² gate
+    int missing = 0;       // no readings for the interval, or a gap in those of the base IMU
+    double nis_sum = 0.0;  // Σ γ of the accepted ones, 9 degrees of freedom each
+  };
+  // Totals of IMU k since initialize()
+  [[nodiscard]] const AuxiliaryStats& auxiliaryStats(int k) const {
+    return auxiliary_stats_.at(static_cast<std::size_t>(k));
+  }
 
   // Process the tracked features of all units in one frame (call after predicting to the image
   // time).  Feature ids must be unique over the units.  With a rolling shutter `rows` is the body
@@ -363,6 +392,8 @@ class SchmidtMsckf {
   struct LinearizationView {
     Estimate<ImuState> imu;
     Eigen::Index imu_intrinsics_dim = 0;
+    std::optional<Estimate<ImuState>> aux_reference;  // with auxiliary IMUs
+    Eigen::Index aux_imus_dim = 0;                    // their own states
     Eigen::Index calib_dim = 0;
     std::vector<Estimate<Sophus::SE3d>> clones;        // window order
     std::vector<Estimate<Eigen::Vector3d>> landmarks;  // landmark order
@@ -489,6 +520,17 @@ class SchmidtMsckf {
                         LandmarkResidual& res, LandmarkDiagnostic& diag);
   void applyUpdate(const std::vector<TrackResidual>& tracks,
                    const std::vector<LandmarkResidual>& landmarks);
+  // Gain, covariance and state correction for the innovation r with P Hᵀ and S = H P Hᵀ + R.
+  // False if S is not positive definite or the correction not finite; nothing changes then.
+  bool correct(const Eigen::MatrixXd& PHt, const Eigen::MatrixXd& S, const Eigen::VectorXd& r);
+
+  [[nodiscard]] Eigen::Index auxiliaryCol(int k) const {
+    return aux_start_ + kAuxReferenceDim + (AuxiliaryLayout::kDim * Eigen::Index{k});
+  }
+  void startAuxiliaryInterval();
+  // Mean corrected body rate of the last kOmegaWindow seconds without the two newest readings,
+  // whose noise is in the residual of the auxiliary IMUs
+  [[nodiscard]] Eigen::Vector3d pastRate() const;
   // Insert a block of `size` states at `pos` with cross-covariance rows C
   // (size × n_old) and diagonal block D.
   void insertBlock(Eigen::Index pos, const Eigen::MatrixXd& C, const Eigen::MatrixXd& D);
@@ -498,10 +540,13 @@ class SchmidtMsckf {
               LinearizationView before, bool keyframe = false) const;
 
   CameraRig rig_;
-  CameraRig rig0_;                      // prior mean
-  msckf::CalibLayout layout_;           // order of the calibration states
-  double td_ = 0.0;                     // camera-IMU time offset t_d [s]
-  Eigen::Index imu_intr_dim_ = 0;       // IMU intrinsics states in P: 0 or IMU_INTRINSICS_DIM
+  CameraRig rig0_;                 // prior mean
+  msckf::CalibLayout layout_;      // order of the calibration states
+  double td_ = 0.0;                // camera-IMU time offset t_d [s]
+  Eigen::Index imu_intr_dim_ = 0;  // IMU intrinsics states in P: 0 or IMU_INTRINSICS_DIM
+  static constexpr Eigen::Index kAuxReferenceDim = 9;
+  Eigen::Index aux_start_ = ERR_DIM;    // first column of the auxiliary block
+  Eigen::Index aux_dim_ = 0;            // 0 without auxiliary IMUs
   Eigen::Index calib_start_ = ERR_DIM;  // first column of the camera calibration block
   Eigen::Index calib_dim_ = 0;          // calibration states in P: 0 or layout_.dim
   Eigen::Index fixed_dim_ = ERR_DIM;    // IMU block + IMU intrinsics + calibration block
@@ -522,6 +567,17 @@ class SchmidtMsckf {
   Estimate<ImuState> imu_;
   // First estimates of the bias and intrinsics columns of Φ and Γ (see ImuPropagator::LinPoint)
   ImuPropagator::LinPoint imu_lin_;
+  // Auxiliary IMUs: the base IMU at the start of the current interval, and their own states
+  Estimate<ImuState> aux_reference_;
+  Eigen::Vector3d aux_reference_gyro_ = Eigen::Vector3d::Zero();  // base reading at that time
+  Eigen::Vector3d aux_reference_past_rate_ = Eigen::Vector3d::Zero();
+  double aux_reference_time_ = 0.0;
+  bool aux_reference_valid_ = false;  // the base rate at the start is known
+  std::vector<AuxiliaryImuState> auxiliary_;
+  std::vector<AuxiliaryStats> auxiliary_stats_;
+  Eigen::Vector3d last_gyro_ = Eigen::Vector3d::Zero();  // newest base reading
+  double sample_dt_ = 0.0;                               // longest of the last two steps [s]
+  double last_dt_ = 0.0;
   std::deque<Clone> clones_;
   Eigen::MatrixXd P_;
   std::unordered_map<int, Track> tracks_;

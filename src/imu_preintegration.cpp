@@ -62,6 +62,7 @@ void ImuPreintegrator::add(const ImuData& imu) {
   out_.dv = x_.v;
   out_.dp = x_.T_wb.translation();
   out_.J = Phi_.block<9, 6>(0, 9);
+  out_.J_s = Phi_.block<9, 3>(0, 15);
   out_.cov = Q_.topLeftCorner<9, 9>();
 }
 

@@ -125,6 +125,8 @@ EurocRunner::EurocRunner(RunOptions options, const Config& config, const EurocRe
     trackers_.emplace_back(rig_.unit(i), config.tracker, i, rig_.size());
   }
   trajectory_ << "# timestamp,px,py,pz,qw,qx,qy,qz\n";
+  for (const AuxiliaryImuParams& imu : config.estimator.auxiliary_imus)
+    auxiliary_.emplace_back(imu.noise);
   createInitializers();
   if (!options_.log_dir.empty()) {
     analysis_log_.emplace(options_.log_dir, estimator_);
@@ -171,7 +173,8 @@ void EurocRunner::createInitializers() {
 
 bool EurocRunner::run() {
   reader_.replay([this](const ImuData& imu) { onImu(imu); },
-                 [this](const CameraFrame& images) { onFrame(images); });
+                 [this](const CameraFrame& images) { onFrame(images); },
+                 [this](std::size_t k, const ImuData& imu) { auxiliary_[k].add(imu); });
   sequencer_.finish();
 #ifdef EKF_VIO_WITH_RERUN
   if (rerun_) rerun_->stop();
@@ -265,11 +268,26 @@ EurocRunner::PendingFrame EurocRunner::trackFrame(const CameraFrame& images) {
   return frame;
 }
 
+// The auxiliary IMUs over the time since the last frame.  Their readings are there, because the
+// sequencer holds the frames back.
+void EurocRunner::updateAuxiliary(double exposure_time) {
+  if (auxiliary_.empty()) return;
+  std::vector<std::optional<AuxiliaryInterval>> intervals;
+  for (std::size_t k = 0; k < auxiliary_.size(); ++k) {
+    const AuxiliaryImuState& state = estimator_.auxiliaryState(static_cast<int>(k));
+    intervals.push_back(auxiliary_[k].between(auxiliary_from_, exposure_time, state));
+    auxiliary_[k].dropBefore(exposure_time, state);
+  }
+  estimator_.updateAuxiliary(intervals);
+  auxiliary_from_ = exposure_time;
+}
+
 // The filter state, and so every pose written here, is at the exposure time (image stamp +
 // estimated time offset), not at the image stamp.
 void EurocRunner::updateFilter(PendingFrame&& frame, double exposure_time) {
   EASY_FUNCTION(profiler::colors::Green);
   const auto begin = Clock::now();
+  updateAuxiliary(exposure_time);
   const ImuState prior = estimator_.state();
   RowMotion rows;
   if (const double half = estimator_.halfReadout(); half > 0.0)
@@ -303,6 +321,7 @@ void EurocRunner::startFilter(const ImuState& x0, const ImuMat& P0, double stamp
   estimator_.initialize(x0, P0);
   sequencer_.start(stamp, reading);
   motion_prior_.onFilterTime(stamp);
+  auxiliary_from_ = stamp;
   started_ = true;
 }
 
@@ -479,6 +498,15 @@ void EurocRunner::logTiming() const {
   log_->info("  Total   : {:6.2f} ms/frame  →  {:.1f} Hz", total, 1e3 / total);
 }
 
+void EurocRunner::logAuxiliary() const {
+  for (int k = 0; k < estimator_.numAuxiliary(); ++k) {
+    const auto& s = estimator_.auxiliaryStats(k);
+    log_->info("Auxiliary IMU {}: {} updates, {} rejected, {} without readings, NIS/dof {:.2f}",
+               config_.auxiliary_imus[static_cast<std::size_t>(k)], s.accepted, s.rejected,
+               s.missing, s.accepted > 0 ? s.nis_sum / (9.0 * s.accepted) : 0.0);
+  }
+}
+
 bool EurocRunner::report() const {
   if (sequencer_.lateFrames() > 0) {
     log_->warn("{} frames were processed after their exposure time (time offset below -{} ms)",
@@ -523,11 +551,13 @@ bool EurocRunner::report() const {
         totals_.prior_views, totals_.views, totals_.ransac_fallbacks, totals_.lk_fallbacks,
         rig_.size() > 1 ? " (summed over the camera units)" : "");
   }
+  logAuxiliary();
   const auto& p = estimator_.state().T_wb.translation();
   log_->info("Processed {} frames, {} IMU samples", totals_.updates, reader_.numImu());
   log_->info("Final pos: ({:.3f}, {:.3f}, {:.3f})", p.x(), p.y(), p.z());
   log_->info("Trajectory saved to euroc_traj.csv");
-  if (estimator_.calibrationDim() > 0 || estimator_.imuIntrinsicsDim() > 0) {
+  if (estimator_.calibrationDim() > 0 || estimator_.imuIntrinsicsDim() > 0 ||
+      estimator_.numAuxiliary() > 0) {
     const std::string path =
         (options_.log_dir.empty() ? "" : options_.log_dir + "/") + "calibration.yaml";
     writeCalibration(path, estimator_);

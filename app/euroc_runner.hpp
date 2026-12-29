@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "ekf_vio/auxiliary_imu.hpp"
 #include "ekf_vio/config.hpp"
 #include "ekf_vio/dynamic_start.hpp"
 #include "ekf_vio/euroc_reader.hpp"
@@ -66,6 +67,7 @@ class EurocRunner {
   // Front end: the current rig and the motion prior, then track
   [[nodiscard]] PendingFrame trackFrame(const CameraFrame& images);
   void updateFilter(PendingFrame&& frame, double exposure_time);
+  void updateAuxiliary(double exposure_time);
 
   // Initialisation: each starts the filter when it can.
   void startFromGroundTruth(double stamp);
@@ -79,6 +81,7 @@ class EurocRunner {
   void showFrame(PendingFrame&& frame, double exposure_time, const ImuState& prior,
                  Milliseconds update);
   void logTiming() const;
+  void logAuxiliary() const;
   [[nodiscard]] bool report() const;
 
   RunOptions options_;
@@ -92,6 +95,8 @@ class EurocRunner {
   std::vector<StereoTracker> trackers_;  // one per unit of the rig
   MotionPriorSource motion_prior_;
   Sequencer<PendingFrame> sequencer_;
+  std::vector<AuxiliaryImuBuffer> auxiliary_;  // one per auxiliary IMU
+  double auxiliary_from_ = 0.0;                // the filter time of their last update
 
   bool started_ = false;
   std::optional<StaticInitializer> static_init_;

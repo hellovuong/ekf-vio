@@ -7,6 +7,7 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <initializer_list>
@@ -112,6 +113,11 @@ Eigen::Matrix4d loadMatrix4d(const Block& n, const std::string& key) {
   return Eigen::Map<const Eigen::Matrix<double, 4, 4, Eigen::RowMajor>>(v.data());
 }
 
+// The rotation may be off orthogonal by the digits printed in the file
+Sophus::SE3d toPose(const Eigen::Matrix4d& T) {
+  return {Eigen::Quaterniond(T.topLeftCorner<3, 3>()).normalized(), T.topRightCorner<3, 1>()};
+}
+
 CameraConfig loadCamera(const Block& n) {
   CameraConfig c{};
   n.require("image_width", c.image_width);
@@ -145,6 +151,39 @@ ImuPropagator::NoiseParams loadImu(const Block& n) {
   n.require("gyro_scale_walk", p.sigma_gyro_scale);
   n.read("gravity", p.gravity);
   return p;
+}
+
+// The noise and the priors are optional.  An IMU without noise values has those of the base IMU.
+AuxiliaryImuParams loadAuxiliaryImu(const Block& n, const ImuPropagator::NoiseParams& base) {
+  AuxiliaryImuParams p;
+  p.noise = base;
+  n.read("noise_gyro", p.noise.sigma_gyro);
+  n.read("noise_accel", p.noise.sigma_accel);
+  n.read("gyro_walk", p.noise.sigma_gyro_bias);
+  n.read("accel_walk", p.noise.sigma_accel_bias);
+  n.read("gyro_scale_walk", p.noise.sigma_gyro_scale);
+  p.T_base_aux = toPose(loadMatrix4d(n, "T_BS"));
+  n.read("time_offset", p.time_offset);
+  n.read("sigma_theta", p.sigma_theta);
+  n.read("sigma_p", p.sigma_p);
+  n.read("sigma_time_offset", p.sigma_time_offset);
+  n.read("sigma_gyro_bias", p.sigma_gyro_bias);
+  n.read("sigma_accel_bias", p.sigma_accel_bias);
+  n.read("sigma_gyro_scale", p.sigma_gyro_scale);
+  return p;
+}
+
+std::vector<int> loadAuxiliaryImus(const Block& n, SchmidtMsckf::Params& estimator) {
+  std::vector<int> numbers;
+  n.read("auxiliary", numbers);
+  for (std::size_t k = 0; k < numbers.size(); ++k) {
+    const std::string number = std::to_string(numbers[k]);
+    if (numbers[k] == 0) throw std::invalid_argument("imu.auxiliary: imu0 is the base IMU");
+    if (std::ranges::count(numbers, numbers[k]) > 1)
+      throw std::invalid_argument("imu.auxiliary: IMU " + number + " is listed twice");
+    estimator.auxiliary_imus.push_back(loadAuxiliaryImu(n.block("imu" + number), estimator.imu));
+  }
+  return numbers;
 }
 
 SchmidtMsckf::CalibrationParams loadCalibration(const Block& n) {
@@ -316,11 +355,7 @@ CameraRig CameraConfig::rig() const {
         c.distortion[3];
     return CameraModel(c.model, xi, image_width, image_height);
   };
-  const auto pose = [&](int i) {
-    const Eigen::Matrix4d& T = cameras.at(i).T_BS;
-    return Sophus::SE3d(Eigen::Quaterniond(T.topLeftCorner<3, 3>()).normalized(),
-                        T.topRightCorner<3, 1>());
-  };
+  const auto pose = [&](int i) { return toPose(cameras.at(i).T_BS); };
   CameraRig rig;
   for (const auto& unit : units) {
     StereoRig cams = StereoRig::single(model(unit.front()), pose(unit.front()).inverse());
@@ -350,6 +385,7 @@ Config loadConfig(const std::string& path) {
   Config cfg{};
   cfg.camera = loadCamera(root.block("camera"));
   cfg.estimator = loadEstimator(root);
+  cfg.auxiliary_imus = loadAuxiliaryImus(root.block("imu"), cfg.estimator);
   cfg.tracker = loadTracker(root.block("tracker"));
   cfg.initial_covariance = loadInitialCovariance(root.block("initial_covariance"));
 

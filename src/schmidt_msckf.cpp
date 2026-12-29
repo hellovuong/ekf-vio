@@ -20,6 +20,9 @@ namespace ekf_vio {
 namespace {
 constexpr Eigen::Index kImuDim = ERR_DIM;
 constexpr Eigen::Index kCloneDim = 6;
+// Readings left out of SchmidtMsckf::pastRate: one interpolated to the time of a frame has the
+// noise of the reading before it too
+constexpr int kNewestReadings = 2;
 constexpr Eigen::Index kLandmarkDim = 3;
 constexpr double kMinDepth = 0.1;  // [m] for the parallax of a point
 
@@ -96,7 +99,12 @@ SchmidtMsckf::SchmidtMsckf(CameraRig rig, const Params& params)
     imu_intr_active_ = params_.calibration.imu_intrinsics == CalibMode::kEstimate;
     calib_consider_ = !imu_intr_active_;
   }
-  calib_start_ = kImuDim + imu_intr_dim_;
+  aux_start_ = kImuDim + imu_intr_dim_;
+  if (!params_.auxiliary_imus.empty()) {
+    aux_dim_ = kAuxReferenceDim +
+               (AuxiliaryLayout::kDim * static_cast<Eigen::Index>(params_.auxiliary_imus.size()));
+  }
+  calib_start_ = aux_start_ + aux_dim_;
   fixed_dim_ = calib_start_;
   if (params_.calibration.any()) {
     calib_dim_ = layout_.dim;
@@ -178,6 +186,137 @@ void SchmidtMsckf::initialize(const ImuState& x0, const ImuMat& P0) {
   landmark_of_feature_.clear();
   propagator_.reset();
   time_ = 0.0;
+  last_gyro_.setZero();
+  sample_dt_ = last_dt_ = 0.0;
+  auxiliary_.clear();
+  auxiliary_stats_.assign(params_.auxiliary_imus.size(), {});
+  for (std::size_t k = 0; k < params_.auxiliary_imus.size(); ++k) {
+    using L = AuxiliaryLayout;
+    const AuxiliaryImuParams& a = params_.auxiliary_imus[k];
+    auxiliary_.push_back({.T_base_aux = a.T_base_aux, .time_offset = a.time_offset});
+    Eigen::Matrix<double, L::kDim, 1> sd;
+    sd.segment<3>(L::kGyroBias).setConstant(a.sigma_gyro_bias);
+    sd.segment<3>(L::kAccelBias).setConstant(a.sigma_accel_bias);
+    sd.segment<3>(L::kGyroScale).setConstant(a.sigma_gyro_scale);
+    sd.segment<3>(L::kTheta).setConstant(a.sigma_theta);
+    sd.segment<3>(L::kP).setConstant(a.sigma_p);
+    sd(L::kTimeOffset) = a.sigma_time_offset;
+    const Eigen::Index c = auxiliaryCol(static_cast<int>(k));
+    P_.block<L::kDim, L::kDim>(c, c) = sd.cwiseAbs2().asDiagonal();
+  }
+  if (aux_dim_ > 0) startAuxiliaryInterval();
+}
+
+Eigen::MatrixXd SchmidtMsckf::auxiliaryCovariance(int k) const {
+  if (k < 0 || k >= numAuxiliary())
+    throw std::out_of_range("auxiliaryCovariance: no auxiliary IMU " + std::to_string(k));
+  return P_.block<AuxiliaryLayout::kDim, AuxiliaryLayout::kDim>(auxiliaryCol(k), auxiliaryCol(k));
+}
+
+Eigen::Vector3d SchmidtMsckf::pastRate() const {
+  if (std::cmp_less_equal(omega_hist_.size(), kNewestReadings)) return omega_;
+  Eigen::Vector3d sum = Eigen::Vector3d::Zero();
+  double span = 0.0;
+  for (auto it = omega_hist_.begin(); it != omega_hist_.end() - kNewestReadings; ++it) {
+    sum += it->first * it->second;
+    span += it->first;
+  }
+  return sum / span;
+}
+
+// The start of the next interval is the current IMU state: its p, v, θ rows and columns replace
+// those of the old start, whose information is used up.
+void SchmidtMsckf::startAuxiliaryInterval() {
+  LinearizationView before;
+  if (recorder_) before = linearizationView();
+  P_.middleRows<kAuxReferenceDim>(aux_start_) = P_.topRows<kAuxReferenceDim>().eval();
+  P_.middleCols<kAuxReferenceDim>(aux_start_) = P_.leftCols<kAuxReferenceDim>().eval();
+  aux_reference_ = imu_;
+  aux_reference_gyro_ = last_gyro_;
+  aux_reference_past_rate_ = pastRate();
+  aux_reference_time_ = time_;
+  aux_reference_valid_ = std::cmp_greater(omega_hist_.size(), kNewestReadings);
+  if (recorder_) {
+    Eigen::MatrixXd A = Eigen::MatrixXd::Identity(dim(), dim());
+    A.middleRows<kAuxReferenceDim>(aux_start_).setZero();
+    A.block<kAuxReferenceDim, kAuxReferenceDim>(aux_start_, 0).setIdentity();
+    record(LinearizationStep::Kind::kAugment, StateBlock::kAuxiliary, std::move(A),
+           std::move(before));
+  }
+}
+
+void SchmidtMsckf::updateAuxiliary(std::span<const std::optional<AuxiliaryInterval>> intervals) {
+  if (std::cmp_not_equal(intervals.size(), numAuxiliary()))
+    throw std::invalid_argument("updateAuxiliary: one entry per auxiliary IMU needed");
+  if (aux_dim_ == 0) return;
+  using L = AuxiliaryLayout;
+  const double span = time_ - aux_reference_time_;
+  for (int k = 0; k < numAuxiliary(); ++k) {
+    auto& stats = auxiliary_stats_[static_cast<std::size_t>(k)];
+    const auto& interval = intervals[static_cast<std::size_t>(k)];
+    // The filter does not integrate a long gap of the base IMU: its interval is then shorter
+    if (!interval || !aux_reference_valid_ || std::abs(interval->delta.dt - span) > 1e-6) {
+      ++stats.missing;
+      continue;
+    }
+    // The base rates at both ends: the readings with the current bias and scale
+    const ImuState& x = imu_.value;
+    const Eigen::Matrix3d Tg =
+        Eigen::Matrix3d::Identity() + ImuPropagator::gyroMatrix(x.s_g, x.m_g);
+    const auto end = [&](const Estimate<ImuState>& e, const Eigen::Vector3d& gyro,
+                         const Eigen::Vector3d& past_rate) {
+      return AuxiliaryEnd{.value = e.value,
+                          .first = e.first,
+                          .omega = Tg * (gyro - x.b_g),
+                          .omega_past = past_rate};
+    };
+    const AuxiliaryResidual res =
+        auxiliaryResidual(end(aux_reference_, aux_reference_gyro_, aux_reference_past_rate_),
+                          end(imu_, last_gyro_, pastRate()),
+                          auxiliary_[static_cast<std::size_t>(k)], *interval, propagator_.g());
+
+    Eigen::MatrixXd H = Eigen::MatrixXd::Zero(9, calib_start_);
+    H.leftCols<9>() = res.H_j;
+    H.middleCols<9>(aux_start_) = res.H_i;
+    H.middleCols<3>(9) = -(res.H_wi + res.H_wj) * Tg;  // δω = −(I + D_g) δb_g + diag(u) δs_g
+    H.middleCols<3>(15) = (res.H_wi * Eigen::Matrix3d((aux_reference_gyro_ - x.b_g).asDiagonal())) +
+                          (res.H_wj * Eigen::Matrix3d((last_gyro_ - x.b_g).asDiagonal()));
+    H.middleCols<L::kDim>(auxiliaryCol(k)) = res.H_aux;
+
+    // Noise of the readings of this IMU, and of the two base readings in ω_i and ω_j
+    Eigen::Matrix<double, 9, 9> R = interval->delta.cov;
+    const double var_rate =
+        params_.imu.sigma_gyro * params_.imu.sigma_gyro / std::max(sample_dt_, 1e-4);
+    R += var_rate * (res.H_wi * res.H_wi.transpose() + res.H_wj * res.H_wj.transpose());
+    const Eigen::MatrixXd PHt = P_.leftCols(calib_start_) * H.transpose();
+    Eigen::MatrixXd S = (H * PHt.topRows(calib_start_)) + R;
+    S = 0.5 * (S + S.transpose()).eval();
+    const double gamma = res.r.dot(S.ldlt().solve(res.r));
+    if (!(gamma < msckf::chi2Quantile95(9))) {
+      ++stats.rejected;
+      continue;
+    }
+    if (recorder_) {
+      Eigen::MatrixXd H_full = Eigen::MatrixXd::Zero(9, dim());
+      H_full.leftCols(calib_start_) = H;
+      record(LinearizationStep::Kind::kUpdate, StateBlock::kAuxiliary, std::move(H_full),
+             linearizationView());
+    }
+    if (!correct(PHt, S, res.r)) continue;
+    ++stats.accepted;
+    stats.nis_sum += gamma;
+  }
+  // Random walks of the auxiliary IMUs over the interval
+  for (int k = 0; k < numAuxiliary(); ++k) {
+    const auto& n = params_.auxiliary_imus[static_cast<std::size_t>(k)].noise;
+    const auto grow = [&](int state, double sigma) {
+      P_.diagonal().segment<3>(auxiliaryCol(k) + state).array() += sigma * sigma * span;
+    };
+    grow(L::kGyroBias, n.sigma_gyro_bias);
+    grow(L::kAccelBias, n.sigma_accel_bias);
+    grow(L::kGyroScale, n.sigma_gyro_scale);
+  }
+  startAuxiliaryInterval();
 }
 
 int SchmidtMsckf::numKeyframes() const {
@@ -269,6 +408,9 @@ void SchmidtMsckf::predict(const ImuData& imu, double dt) {
     omega_ = omega_sum_ / omega_span_;
   }
   time_ += dt;
+  last_gyro_ = imu.gyro;
+  sample_dt_ = std::max(dt, last_dt_);
+  last_dt_ = dt;
   const Eigen::Index n = dim();
   if (imu_intr_dim_ > 0) {
     // The intrinsics K are constant: the transition of [x_I; K] is [[Φ, Γ], [0, I]], so
@@ -1087,7 +1229,16 @@ void SchmidtMsckf::applyUpdate(const std::vector<TrackResidual>& tracks,
   for (std::size_t l = 0; l < landmarks.size(); ++l)
     r.segment(lrow[l], landmarks[l].r.size()) = landmarks[l].r;
 
-  EASY_BLOCK("Schmidt update", profiler::colors::Green);
+  if (!correct(PHt, S, r)) {
+    get_logger()->warn("[MSCKF] update skipped (S not positive definite or non-finite correction)");
+  }
+}
+
+bool SchmidtMsckf::correct(const Eigen::MatrixXd& PHt, const Eigen::MatrixXd& S,
+                           const Eigen::VectorXd& r) {
+  EASY_FUNCTION(profiler::colors::Green);
+  const Eigen::Index n = dim();
+  const Eigen::Index cd = calib_dim_;
   std::optional<Eigen::VectorXd> correction;
   if (calib_consider_) {
     // Consider-mode calibration states sit between active states
@@ -1104,11 +1255,7 @@ void SchmidtMsckf::applyUpdate(const std::vector<TrackResidual>& tracks,
   } else {
     correction = msckf::schmidtUpdate(P_, numActive(), PHt, S, r);
   }
-  EASY_END_BLOCK;
-  if (!correction) {
-    get_logger()->warn("[MSCKF] update skipped (S not positive definite or non-finite correction)");
-    return;
-  }
+  if (!correction) return false;
   const Eigen::VectorXd& dx = *correction;
 
   ImuState& x = imu_.value;
@@ -1123,6 +1270,23 @@ void SchmidtMsckf::applyUpdate(const std::vector<TrackResidual>& tracks,
     x.d_a += dx.segment<6>(kImuIntrinsicsStart + 6);
     x.k_a += dx.segment<3>(kImuIntrinsicsStart + 12);
   }
+  if (aux_dim_ > 0) {
+    ImuState& x_i = aux_reference_.value;
+    x_i.T_wb.translation() += dx.segment<3>(aux_start_);
+    x_i.v += dx.segment<3>(aux_start_ + 3);
+    x_i.T_wb.so3() = x_i.T_wb.so3() * Sophus::SO3d::exp(dx.segment<3>(aux_start_ + 6));
+    for (int k = 0; k < numAuxiliary(); ++k) {
+      using L = AuxiliaryLayout;
+      AuxiliaryImuState& a = auxiliary_[static_cast<std::size_t>(k)];
+      const auto d = dx.segment<L::kDim>(auxiliaryCol(k));
+      a.b_g += d.segment<3>(L::kGyroBias);
+      a.b_a += d.segment<3>(L::kAccelBias);
+      a.s_g += d.segment<3>(L::kGyroScale);
+      a.T_base_aux.so3() = a.T_base_aux.so3() * Sophus::SO3d::exp(d.segment<3>(L::kTheta));
+      a.T_base_aux.translation() += d.segment<3>(L::kP);
+      a.time_offset += d(L::kTimeOffset);
+    }
+  }
   if (cd > 0) applyCalibrationCorrection(dx.segment(calib_start_, cd));
   for (int i = 0; i < numClones(); ++i) {
     const Eigen::Index c = cloneCol(i);
@@ -1131,6 +1295,7 @@ void SchmidtMsckf::applyUpdate(const std::vector<TrackResidual>& tracks,
     T.so3() = T.so3() * Sophus::SO3d::exp(dx.segment<3>(c + 3));
   }
   // Landmarks: K_L = 0, their means stay where they were initialised.
+  return true;
 }
 
 void SchmidtMsckf::marginalizeClone(int clone_id) {
@@ -1159,17 +1324,22 @@ void SchmidtMsckf::marginalizeClone(int clone_id) {
 
 // Test view of the first-estimate contract (see the table in the header)
 Eigen::Index SchmidtMsckf::LinearizationView::dim() const {
-  return kImuDim + imu_intrinsics_dim + calib_dim +
-         (kCloneDim * static_cast<Eigen::Index>(clones.size())) +
+  return kImuDim + imu_intrinsics_dim + (aux_reference ? kAuxReferenceDim : 0) + aux_imus_dim +
+         calib_dim + (kCloneDim * static_cast<Eigen::Index>(clones.size())) +
          (kLandmarkDim * static_cast<Eigen::Index>(landmarks.size()));
 }
 
 SchmidtMsckf::LinearizationView SchmidtMsckf::linearizationView() const {
   LinearizationView v{.imu = imu_,
                       .imu_intrinsics_dim = imu_intr_dim_,
+                      .aux_reference = std::nullopt,
                       .calib_dim = calib_dim_,
                       .clones = {},
                       .landmarks = {}};
+  if (aux_dim_ > 0) {
+    v.aux_reference = aux_reference_;
+    v.aux_imus_dim = aux_dim_ - kAuxReferenceDim;
+  }
   v.clones.reserve(clones_.size());
   for (const auto& c : clones_)
     v.clones.push_back(c.pose);
@@ -1187,17 +1357,25 @@ Eigen::MatrixXd SchmidtMsckf::unobservableDirections(const LinearizationView& vi
     N.block<3, 3>(row, 0).setIdentity();
     N.block<3, 1>(row, 3) = g.cross(p);
   };
+  // p, v, θ of the IMU state
+  const auto navigation = [&](Eigen::Index row, const ImuState& x) {
+    point(row, x.T_wb.translation());
+    N.block<3, 1>(row + 3, 3) = g.cross(x.v);
+    N.block<3, 1>(row + 6, 3) = x.T_wb.rotationMatrix().transpose() * g;
+  };
   Eigen::Index row = 0;
   for (const StateBlock block : kStateLayout) {
     switch (block) {
-      case StateBlock::kImu: {
-        const ImuState& x = view.imu.first;
-        point(row, x.T_wb.translation());
-        N.block<3, 1>(row + 3, 3) = g.cross(x.v);
-        N.block<3, 1>(row + 6, 3) = x.T_wb.rotationMatrix().transpose() * g;
+      case StateBlock::kImu:
+        navigation(row, view.imu.first);
         row += kImuDim;  // b_g, b_a, s_g: zero rows
         break;
-      }
+      case StateBlock::kAuxiliary:
+        if (view.aux_reference) {
+          navigation(row, view.aux_reference->first);
+          row += kAuxReferenceDim + view.aux_imus_dim;  // the states of the IMUs: zero rows
+        }
+        break;
       case StateBlock::kImuIntrinsics:
         row += view.imu_intrinsics_dim;  // zero rows
         break;

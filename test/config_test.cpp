@@ -215,3 +215,34 @@ TEST(ConfigTest, CameraUnits) {
   EXPECT_THROW((void)load("[[0, 1]]"), std::invalid_argument);
   std::filesystem::remove(path);
 }
+
+// `imu.auxiliary` lists further IMUs by the number of their folder
+TEST(ConfigTest, AuxiliaryImus) {
+  YAML::Node root = YAML::LoadFile(std::string(kConfigDir) + "/tumvi_room.yaml");
+  const std::filesystem::path path =
+      std::filesystem::temp_directory_path() / "ekf_vio_config_test_auxiliary.yaml";
+  const auto load = [&](const std::string& numbers) {
+    root["imu"]["auxiliary"] = YAML::Load(numbers);
+    std::ofstream(path) << root;
+    return ekf_vio::loadConfig(path.string());
+  };
+  EXPECT_TRUE(load("[]").estimator.auxiliary_imus.empty());
+  EXPECT_THROW((void)load("[2]"), YAML::Exception);  // no block imu2
+
+  root["imu"]["imu2"] = YAML::Load(
+      "{noise_gyro: 1.0e-3, time_offset: 0.002, sigma_p: 0.01, "
+      "T_BS: [0, -1, 0, 0.1, 1, 0, 0, 0.2, 0, 0, 1, 0.3, 0, 0, 0, 1]}");
+  const ekf_vio::Config cfg = load("[2]");
+  EXPECT_EQ(cfg.auxiliary_imus, std::vector<int>{2});
+  ASSERT_EQ(cfg.estimator.auxiliary_imus.size(), 1U);
+  const auto& imu = cfg.estimator.auxiliary_imus[0];
+  EXPECT_DOUBLE_EQ(imu.noise.sigma_gyro, 1.0e-3);
+  EXPECT_DOUBLE_EQ(imu.noise.sigma_accel, cfg.estimator.imu.sigma_accel);  // the base IMU's
+  EXPECT_DOUBLE_EQ(imu.time_offset, 0.002);
+  EXPECT_DOUBLE_EQ(imu.sigma_p, 0.01);
+  EXPECT_LT((imu.T_base_aux * Eigen::Vector3d::UnitX() - Eigen::Vector3d(0.1, 1.2, 0.3)).norm(),
+            1e-12);
+  EXPECT_THROW((void)load("[0]"), std::invalid_argument);
+  EXPECT_THROW((void)load("[2, 2]"), std::invalid_argument);
+  std::filesystem::remove(path);
+}

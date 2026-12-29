@@ -44,6 +44,7 @@ struct ImuPreintegration {
   Eigen::Vector3d dv = Eigen::Vector3d::Zero();
   Eigen::Vector3d dp = Eigen::Vector3d::Zero();
   Jacobian J = Jacobian::Zero();
+  Eigen::Matrix<double, 9, 3> J_s = Eigen::Matrix<double, 9, 3>::Zero();  // on the gyro scale s_g
   Covariance cov = Covariance::Zero();
   Eigen::Vector3d b_g = Eigen::Vector3d::Zero();  // linearisation biases b̄
   Eigen::Vector3d b_a = Eigen::Vector3d::Zero();

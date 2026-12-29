@@ -27,6 +27,7 @@ the current accuracy is in [benchmarks.md](benchmarks.md).
 - [20. ECC Patch Alignment](#20-ecc-patch-alignment)
 - [21. Reference Patches](#21-reference-patches)
 - [22. Selection by Information](#22-selection-by-information)
+- [23. Auxiliary IMUs](#23-auxiliary-imus)
 
 ---
 
@@ -103,10 +104,11 @@ where `Exp(·) : ℝ³ → SO(3)` is the matrix exponential on SO(3) (`Sophus::S
 The estimator's covariance stacks, in this order,
 
 ```
-[ δx (18) | δm_g, δd_a, δk_a (15) | δθ_CI, δp_CI, δθ_S, δp_S, δt_d, δξ₀, δξ₁ (29) | clones (6N) | landmarks (3M) ]
+[ δx (18) | δm_g, δd_a, δk_a (15) | auxiliary IMUs (9 + 16 each) | δθ_CI, δp_CI, δθ_S, δp_S, δt_d, δξ₀, δξ₁ (29) | clones (6N) | landmarks (3M) ]
 ```
 
-The intrinsics block is present only when `imu_intrinsics` is not `fixed`, and the calibration
+The auxiliary block is present only with auxiliary IMUs (section 23), the intrinsics block only when
+`imu_intrinsics` is not `fixed`, and the calibration
 block (all 29 states) only when at least one camera block is not `fixed`. A `fixed` block inside a
 present calibration block keeps a zero prior variance, so it receives no correction. Calibration
 rotations are perturbed on the right like the body rotation (`R_CI = R̂_CI Exp(δθ_CI)`,
@@ -2542,10 +2544,83 @@ sequences falls to 0.70 of the previous front end's (95 % interval 0.60–0.83),
 get about 50 % worse. On magistrale 2,
 150 features chosen by grid give 1.45 m and 150 chosen by information 0.79 m, both without reference patches.
 
+## 23. Auxiliary IMUs
+
+Further IMUs on the same rigid body (`imu.auxiliary`). The base IMU alone propagates the filter. The readings
+of an auxiliary IMU between two frames `i` and `j` are preintegrated (section 11.2) into `(ΔR, Δv, Δp)` and used
+as one measurement of the relative motion. The filter thus needs no common sampling times, and an IMU that
+fails only stops giving measurements.
+
+**Prediction.** With the pose `X = (R_x, l)` of the auxiliary IMU in the base IMU, the bias- and
+scale-corrected base rate `ω` and `T = t_j − t_i`:
+
+```
+ΔR̂ = R_xᵀ R_iᵀ R_j R_x
+Δv̂ = R_xᵀ [ R_iᵀ (v_j + R_j (ω_j × l) − v_i − g T) − ω_i × l ]
+Δp̂ = R_xᵀ [ R_iᵀ (p_j + R_j l − p_i − v_i T − ½ g T²) − l − (ω_i × l) T ]
+```
+
+`ω × l` is the velocity of the lever arm. A shift of the position and a turn about gravity leave all three
+unchanged, so `H N = 0` for the unobservable directions of section 10.7 when the Jacobians on `p`, `v`, `θ` use
+the first estimates. The test holds this to 1e-9.
+
+**States.** The covariance gets a copy of `(p, v, θ)` at the start of the interval (9), and for each IMU
+
+| States | Size | Default prior |
+|---|---|---|
+| Gyro and accelerometer bias | 3 + 3 | 0.1 rad/s, 0.5 m/s² |
+| Gyro scale | 3 | 5e-3 |
+| Rotation and lever arm to the base IMU | 3 + 3 | 0.01 rad, 5 mm |
+| Time offset `t_a`: stamp + `t_a` = time of the base IMU | 1 | 1 ms |
+
+The copy is not one of the camera clones, because it needs the velocity and must not depend on which frames
+stay in the window. The biases start at zero. Their priors have to cover the true bias: with 0.01 rad/s, the
+gate rejected every measurement of an IMU whose gyro bias was 0.08 rad/s, and it never recovered.
+
+**Noise.** `R` is the preintegration covariance plus that of the two base readings in `ω_i` and `ω_j`
+(`σ_g²/dt` each). Those two readings are also part of the propagation, and this small correlation is neglected. A χ²
+gate at 95 % with 9 degrees of freedom decides on each measurement.
+
+**Lever arm Jacobian.** The column of `Δv` on `l` is `R_xᵀ (R_ij [ω_j]× − [ω_i]×)`. If it uses the same noisy
+rates as the residual, their product has a mean that is not zero, and the lever arm is pulled towards zero, by
+up to 12 mm in simulation. The Jacobian therefore takes the change `ω_j − ω_i` from older readings, which are independent of
+those in the residual. The column of `Δp`, `R_ij − I − T [ω_i]×`, is a small difference of large terms, so
+the rate also has to agree with the rotation of the interval: `T ω_i = Log(R_ij) − ½ T (ω_j − ω_i)`.
+
+**Simulation** (`auxiliary_imu_test`; every IMU has the noise of the base IMU, the mounting errors are drawn from the
+priors):
+
+| Check | Result |
+|---|---|
+| Position and attitude NEES, two auxiliary IMUs, 4 runs of 30 s | 3.6 and 3.5 (ideal 3) |
+| Normalised innovation per degree of freedom, after the gate | 0.88 |
+| RMSE with two auxiliary IMUs against none, 6 runs that end with 5 s without images | position 0.75, attitude 0.84 |
+| An IMU that sends wrong readings or none from 10 s on | the error stays below 1.5 times that of the run without a failure |
+
+**Limits.** The estimated time offset is somewhat overconfident: over 12 runs its error had an RMS of 2.0 times the
+stated σ of about 0.09 ms. The Ouster IMU below has 17 to 44 % of its measurements rejected, so its noise is not
+well described by 1.5 times the data sheet values.
+
+**Known second IMU.** EuRoC V1_01 with an IMU made from the first one (rotated, 3 ms late, with a bias and added
+noise): the filter recovers the time offset to 0.01 ms and the zero lever arm to 0.4 mm.
+
+**Real IMUs.** Hilti SLAM Challenge 2021, UZH Tracking Area Run 2 (90 s, motion capture), front stereo pair at
+half resolution. The base IMU is the BMI085, the auxiliary ones the ADIS16445 and the IMU of the Ouster lidar. With
+images throughout, the ATE hardly changes: 0.122 m without, 0.126 m with the ADIS16445, 0.114 m with both. The gain
+shows when the images are black for 4 s. Position error at the end of the blackout, one run each for nine starts:
+
+| Auxiliary IMUs | RMS | Median | Lower than without |
+|---|---|---|---|
+| none | 0.38 m | 0.23 m | |
+| ADIS16445 | 0.27 m | 0.18 m | 6 of 9 |
+| ADIS16445 and Ouster | 0.25 m | 0.18 m | 6 of 9 |
+
+The blackout with the largest error (0.96 m) dominates the RMS, and one recording is a small sample.
+
 ---
 
 *Source references: `src/imu_propagator.cpp`, `src/msckf_math.cpp`, `src/schmidt_msckf.cpp`,
 `src/camera_model.cpp`, `src/guided_matcher.cpp`, `src/stereo_tracker.cpp`, `src/motion_prior.cpp`,
 `src/patch_aligner.cpp`, `src/feature_selector.cpp`,
 `src/static_initializer.cpp`, `src/imu_preintegration.cpp`, `src/dynamic_initializer.cpp`,
-`src/stereo_window.cpp`, `src/vi_window.cpp`, `src/dynamic_start.cpp`, `include/ekf_vio/sequencer.hpp`, `include/ekf_vio/types.hpp`*
+`src/stereo_window.cpp`, `src/vi_window.cpp`, `src/dynamic_start.cpp`, `src/auxiliary_imu.cpp`, `include/ekf_vio/sequencer.hpp`, `include/ekf_vio/types.hpp`*

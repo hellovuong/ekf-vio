@@ -26,6 +26,7 @@ namespace ekf_vio {
 //    <sequence_path>/mav0/imu0/data.csv
 //    <sequence_path>/mav0/imu0/temperature.csv  (optional: timestamp [ns], temperature [°C];
 //                                                interpolated onto the IMU samples)
+//    <sequence_path>/mav0/imu<N>/data.csv                for each auxiliary IMU asked for
 //    <sequence_path>/mav0/state_groundtruth_estimate0/data.csv  (optional)
 // ============================================================================
 
@@ -47,8 +48,9 @@ struct GroundTruth {
 class EurocReader {
  public:
   // Path of a sequence, e.g. ".../MH_01_easy", or of its mav0 directory, and the numbers N of the
-  // cameras to read (at least one)
-  explicit EurocReader(const std::string& sequence_path, std::vector<int> cameras = {0, 1});
+  // cameras (at least one) and of the auxiliary IMUs to read
+  explicit EurocReader(const std::string& sequence_path, std::vector<int> cameras = {0, 1},
+                       std::vector<int> auxiliary_imus = {});
 
   // Load all CSV files (ground truth and temperature are optional), or say what is missing.
   // Images are read later, one frame at a time.
@@ -66,10 +68,13 @@ class EurocReader {
   // The ground truth closest to time t, if one lies within max_dt [s]
   [[nodiscard]] std::optional<GroundTruth> closestGroundTruth(double t, double max_dt) const;
 
-  // Call back for every IMU sample and frame, in time order
+  // Call back for every IMU sample and frame, in the order of their stamps
   using ImuCallback = std::function<void(const ImuData&)>;
   using FrameCallback = std::function<void(const CameraFrame&)>;
-  void replay(const ImuCallback& on_imu, const FrameCallback& on_frame) const;
+  // With the position of the IMU in the list given to the reader
+  using AuxiliaryCallback = std::function<void(std::size_t, const ImuData&)>;
+  void replay(const ImuCallback& on_imu, const FrameCallback& on_frame,
+              const AuxiliaryCallback& on_auxiliary = {}) const;
 
  private:
   using CameraEntries = std::vector<std::pair<double, std::string>>;  // timestamp, image path
@@ -79,12 +84,13 @@ class EurocReader {
   };
   // An IMU sample or a frame, by its index in the respective array
   struct Event {
-    enum class Type : std::uint8_t { kImu, kFrame };
+    enum class Type : std::uint8_t { kImu, kFrame, kAuxiliary };
     Type type;
     std::size_t index;
+    std::size_t imu = 0;  // which auxiliary IMU
   };
 
-  void loadImu();
+  [[nodiscard]] std::vector<ImuData> loadImu(const std::string& name) const;
   void loadTemperature();
   [[nodiscard]] CameraEntries loadCamera(const std::string& name) const;
   void matchCameras(const std::vector<CameraEntries>& cameras);
@@ -93,7 +99,9 @@ class EurocReader {
 
   std::string base_path_;  // .../MH_01_easy/mav0
   std::vector<int> cameras_;
+  std::vector<int> auxiliary_imus_;
   std::vector<ImuData> imu_data_;
+  std::vector<std::vector<ImuData>> auxiliary_data_;  // per auxiliary IMU
   std::vector<FrameEntry> frames_;
   std::vector<GroundTruth> ground_truth_;
   std::vector<Event> events_;  // in time order

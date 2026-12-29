@@ -252,6 +252,11 @@ the pair cam0 and cam1; `[[0], [1]]` uses the same two as single cameras, for a 
 A rolling shutter needs `readout` in `cam<N>`, the time from the first to the last row in seconds (§8.2).
 `tracker.max_features` counts per unit. Without a pair the filter cannot start in motion (§8.1, §11.5).
 
+**Auxiliary IMUs.** `imu.auxiliary: [1, 2]` adds the IMUs in `mav0/imu1` and `mav0/imu2` to the base IMU `imu0`.
+IMU N needs a block `imu<N>` inside `imu:` with its pose `T_BS` (IMU N to base IMU). The noise values default to
+those of the base IMU, and `time_offset` and the priors `sigma_*` are optional. The filter estimates the pose,
+the time offset, the biases and the gyro scale of each. They help mainly while the cameras see nothing (§23).
+
 **Online calibration.** Each block under `calibration:` is `fixed`, `consider` (its uncertainty is used, its
 value is kept) or `estimate`: `imu_intrinsics`, `imu_extrinsics`, `stereo_extrinsics`, `time_offset`,
 `intrinsics` and `distortion`. The EuRoC config estimates the two extrinsics and the time offset, the TUM-VI
