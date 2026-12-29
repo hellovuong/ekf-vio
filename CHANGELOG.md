@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Auxiliary IMUs** (`imu.auxiliary`): further IMUs on the same body, each preintegrated between frames into a
+  measurement of the relative motion, with its pose, time offset, biases and gyro scale estimated. In simulation two of
+  them lower the position error by 25 % in runs that end with 5 s without images. Without them the output is unchanged.
+  Math doc §23.
 - **Hilti-Trimble SLAM Challenge 2026**: `config/hilti_2026.yaml` and `scripts/prepare_hilti.py`. The config estimates
   the lens intrinsics and distortion, because the dataset's calibration is off by about 1.4 px in one image centre. That
   lowers the mean ATE on the five unscored recordings from 0.31 to 0.13 m. Math doc §13.4.

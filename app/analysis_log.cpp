@@ -25,6 +25,7 @@ std::string unitPrefix(std::size_t unit) {
 // Names of the calibration states in the order of the filter
 std::vector<std::string> calibrationNames(const msckf::CalibLayout& layout) {
   std::vector<std::string> names(static_cast<std::size_t>(layout.dim));
+  if (names.empty()) return names;
   names[static_cast<std::size_t>(layout.td)] = "t_d";
   for (std::size_t i = 0; i < layout.units.size(); ++i) {
     const auto set = [&](int start, const std::vector<std::string>& block) {
@@ -211,6 +212,21 @@ void writeCalibration(const std::string& path, const SchmidtMsckf& est) {
     f << "imu_intrinsics: " << vec(k) << "\n";
     f << "imu_intrinsics_sigma: " << vec(est.imuIntrinsicsCovariance().diagonal().cwiseSqrt())
       << "\n";
+  }
+  for (int k = 0; k < est.numAuxiliary(); ++k) {
+    using L = AuxiliaryLayout;
+    const AuxiliaryImuState& aux = est.auxiliaryState(k);
+    const Eigen::VectorXd sigma = est.auxiliaryCovariance(k).diagonal().cwiseSqrt();
+    const std::string prefix = fmt::format("aux{}_", k);
+    if (k == 0) f << "# Auxiliary IMUs in the order of the config, aux IMU → base IMU\n";
+    f << prefix << "T_BS: " << mat(aux.T_base_aux) << "\n";
+    f << prefix << "time_offset: " << aux.time_offset << "\n";
+    f << prefix << "gyro_bias: " << vec(aux.b_g) << "\n";
+    f << prefix << "accel_bias: " << vec(aux.b_a) << "\n";
+    f << prefix << "gyro_scale: " << vec(aux.s_g) << "\n";
+    f << prefix << "sigma_theta: " << vec(sigma.segment<3>(L::kTheta)) << "\n";
+    f << prefix << "sigma_p: " << vec(sigma.segment<3>(L::kP)) << "\n";
+    f << prefix << "sigma_time_offset: " << sigma(L::kTimeOffset) << "\n";
   }
 }
 

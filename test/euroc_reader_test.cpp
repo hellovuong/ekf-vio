@@ -3,6 +3,8 @@
 
 #include "ekf_vio/euroc_reader.hpp"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -41,6 +43,14 @@ class EurocFixture {
       const int64_t t_ns = 1'000'000'000LL + (i * 1'000'000LL);
       f << t_ns << ",0,0,0,0,0,9.81\n";
     }
+  }
+
+  // 2 ms samples, 0.5 ms after those of imu0
+  void writeAuxiliaryImu(const std::string& name) {
+    fs::create_directories(root_ / "mav0" / name);
+    std::ofstream f(root_ / "mav0" / name / "data.csv");
+    for (int i = 0; i < 3; ++i)
+      f << 1'000'500'000LL + (i * 2'000'000LL) << ",0,0,0,0,0," << i << "\n";
   }
 
   void writeCamCsv(const std::string& cam, const std::vector<int64_t>& t_ns) {
@@ -144,4 +154,29 @@ TEST(EurocReaderTest, ReadsTheCamerasAskedFor) {
   ekf_vio::EurocReader reader(fx.root().string(), {0});
   ASSERT_TRUE(reader.load().has_value());
   EXPECT_EQ(reader.loadFrame(0).images.size(), 1u);
+}
+
+// Auxiliary IMUs are replayed between the samples of imu0, in time order
+TEST(EurocReaderTest, ReplaysAuxiliaryImus) {
+  EurocFixture fx;
+  fx.writeImu();
+  fx.writeAuxiliaryImu("imu2");
+  fx.writeCamCsv("cam0", {1'002'000'000LL});
+  std::vector<double> stamps;
+  int auxiliary = 0;
+  const auto on_imu = [&](const ekf_vio::ImuData& d) { stamps.push_back(d.timestamp); };
+  const auto on_auxiliary = [&](std::size_t k, const ekf_vio::ImuData& d) {
+    EXPECT_EQ(k, 0U);
+    EXPECT_DOUBLE_EQ(d.accel.z(), auxiliary++);
+    stamps.push_back(d.timestamp);
+  };
+  ekf_vio::EurocReader reader(fx.root().string(), {0}, {2});
+  ASSERT_TRUE(reader.load().has_value());
+  reader.replay(on_imu, [](const ekf_vio::CameraFrame&) {}, on_auxiliary);
+  EXPECT_EQ(auxiliary, 3);
+  EXPECT_EQ(stamps.size(), 8U);
+  EXPECT_TRUE(std::ranges::is_sorted(stamps));
+
+  ekf_vio::EurocReader missing(fx.root().string(), {0}, {1});
+  EXPECT_FALSE(missing.load().has_value());
 }

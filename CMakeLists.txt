@@ -68,6 +68,7 @@ find_package(yaml-cpp REQUIRED)
 
 # ── Library: ekf_vio_core  (Schmidt-MSCKF + StereoTracker) ──────────────────────
 add_library(ekf_vio_core
+    src/auxiliary_imu.cpp
     src/camera_model.cpp
     src/config.cpp
     src/feature_selector.cpp
@@ -170,6 +171,7 @@ if(BUILD_TESTING)
 
   # One ctest entry per binary, so a TIMEOUT applies to the whole suite
   set(EKF_VIO_TESTS
+      auxiliary_imu_test
       calibration_test
       camera_model_test
       config_test

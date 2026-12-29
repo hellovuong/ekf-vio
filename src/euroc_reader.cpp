@@ -64,16 +64,23 @@ std::vector<CsvRow> readCsv(const std::string& path, std::size_t min_fields) {
 
 }  // namespace
 
-EurocReader::EurocReader(const std::string& sequence_path, std::vector<int> cameras)
-    : cameras_(std::move(cameras)) {
+EurocReader::EurocReader(const std::string& sequence_path, std::vector<int> cameras,
+                         std::vector<int> auxiliary_imus)
+    : cameras_(std::move(cameras)), auxiliary_imus_(std::move(auxiliary_imus)) {
   const fs::path p(sequence_path);
   base_path_ = (fs::exists(p / "mav0") ? p / "mav0" : p).string();
 }
 
 std::expected<void, std::string> EurocReader::load() {
-  loadImu();
+  imu_data_ = loadImu("imu0");
   if (imu_data_.empty()) return std::unexpected("no IMU data in " + base_path_);
   loadTemperature();
+  for (const int i : auxiliary_imus_) {
+    const std::string name = "imu" + std::to_string(i);
+    auxiliary_data_.push_back(loadImu(name));
+    if (auxiliary_data_.back().empty()) return std::unexpected("no readings of " + name);
+    get_logger()->info("Auxiliary IMU {}: {} readings", name, auxiliary_data_.back().size());
+  }
 
   std::vector<CameraEntries> cameras;
   for (const int i : cameras_) {
@@ -93,14 +100,16 @@ std::expected<void, std::string> EurocReader::load() {
   return {};
 }
 
-void EurocReader::loadImu() {
-  for (const CsvRow& row : readCsv(base_path_ + "/imu0/data.csv", 6)) {
+std::vector<ImuData> EurocReader::loadImu(const std::string& name) const {
+  std::vector<ImuData> readings;
+  for (const CsvRow& row : readCsv(base_path_ + "/" + name + "/data.csv", 6)) {
     ImuData d;
     d.timestamp = row.timestamp;
     d.gyro = row.vector(0);
     d.accel = row.vector(3);
-    imu_data_.push_back(d);
+    readings.push_back(d);
   }
+  return readings;
 }
 
 // Optional IMU temperature (TUM-VI raw bags carry it, ~5 Hz).  Linear interpolation onto the
@@ -180,8 +189,20 @@ void EurocReader::buildTimeline() {
     events_.push_back({.type = Event::Type::kImu, .index = i});
   for (std::size_t i = 0; i < frames_.size(); ++i)
     events_.push_back({.type = Event::Type::kFrame, .index = i});
+  for (std::size_t k = 0; k < auxiliary_data_.size(); ++k) {
+    for (std::size_t i = 0; i < auxiliary_data_[k].size(); ++i)
+      events_.push_back({.type = Event::Type::kAuxiliary, .index = i, .imu = k});
+  }
   std::ranges::sort(events_, {}, [this](const Event& e) {
-    return e.type == Event::Type::kImu ? imu_data_[e.index].timestamp : frames_[e.index].timestamp;
+    switch (e.type) {
+      case Event::Type::kImu:
+        return imu_data_[e.index].timestamp;
+      case Event::Type::kFrame:
+        return frames_[e.index].timestamp;
+      case Event::Type::kAuxiliary:
+        return auxiliary_data_[e.imu][e.index].timestamp;
+    }
+    std::unreachable();
   });
 }
 
@@ -211,12 +232,19 @@ std::optional<GroundTruth> EurocReader::closestGroundTruth(double t, double max_
   return *it;
 }
 
-void EurocReader::replay(const ImuCallback& on_imu, const FrameCallback& on_frame) const {
-  for (const auto& [type, index] : events_) {
-    if (type == Event::Type::kImu) {
-      on_imu(imu_data_[index]);
-    } else {
-      on_frame(loadFrame(index));
+void EurocReader::replay(const ImuCallback& on_imu, const FrameCallback& on_frame,
+                         const AuxiliaryCallback& on_auxiliary) const {
+  for (const auto& [type, index, imu] : events_) {
+    switch (type) {
+      case Event::Type::kImu:
+        on_imu(imu_data_[index]);
+        break;
+      case Event::Type::kFrame:
+        on_frame(loadFrame(index));
+        break;
+      case Event::Type::kAuxiliary:
+        if (on_auxiliary) on_auxiliary(imu, auxiliary_data_[imu][index]);
+        break;
     }
   }
 }

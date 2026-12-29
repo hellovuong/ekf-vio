@@ -83,6 +83,9 @@ struct InitializationConfig {
 struct Config {
   CameraConfig camera;
   SchmidtMsckf::Params estimator;  // blocks `estimator:`, `imu:` and `calibration:`
+  // Key `imu.auxiliary`: the auxiliary IMUs to use, each by the number N of its folder mav0/imu<N>
+  // and with a block `imu.imu<N>`.  In the order of estimator.auxiliary_imus.
+  std::vector<int> auxiliary_imus;
   StereoTracker::Params tracker;
   InitialCovarianceConfig initial_covariance;
   InitializationConfig initialization;
