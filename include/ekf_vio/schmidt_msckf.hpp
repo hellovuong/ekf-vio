@@ -6,6 +6,7 @@
 #include "ekf_vio/camera_model.hpp"
 #include "ekf_vio/imu_propagator.hpp"
 #include "ekf_vio/msckf_math.hpp"
+#include "ekf_vio/row_motion.hpp"
 #include "ekf_vio/types.hpp"
 
 #include <array>
@@ -215,8 +216,12 @@ class SchmidtMsckf {
   void predict(const ImuData& imu, double dt);
 
   // Process the tracked features of all units in one frame (call after predicting to the image
-  // time).  Feature ids must be unique over the units.
-  void update(const std::vector<Feature>& features);
+  // time).  Feature ids must be unique over the units.  With a rolling shutter `rows` is the body
+  // motion within the exposure (MotionPriorSource::rowMotion); without it the filter takes its
+  // newest rate and velocity as constant.
+  void update(const std::vector<Feature>& features, RowMotion rows = {});
+  // Half of the longest readout of the cameras [s], 0 without a rolling shutter
+  [[nodiscard]] double halfReadout() const { return half_readout_; }
 
   [[nodiscard]] const ImuState& state() const { return imu_.value; }
   [[nodiscard]] const Eigen::MatrixXd& covariance() const { return P_; }
@@ -396,6 +401,7 @@ class SchmidtMsckf {
     Estimate<Sophus::SE3d> pose;  // T_wb; first: the predicted pose at cloning
     double time = 0.0;            // [s] since initialize()
     bool keyframe = false;
+    RowMotion rows;  // body motion within the exposure (rolling shutter)
     struct Point {
       Eigen::Vector3d p_c;  // in the left camera of its unit
       int unit = 0;
@@ -409,6 +415,14 @@ class SchmidtMsckf {
     Eigen::Vector3d p_c;  // stereo-triangulated point (triangulation seed)
     int unit = 0;
   };
+  // Pose T_row of the body when row v of a unit was exposed
+  struct RowPose {
+    Sophus::SE3d value;
+    Sophus::SE3d first;
+    bool shifted = false;  // false: the pose of the clone itself
+    Sophus::SE3d motion;   // T_clone⁻¹ T_row
+  };
+  [[nodiscard]] RowPose rowPose(const Clone& clone, int unit, double v) const;
   using Track = std::vector<TrackObs>;
   struct Landmark {
     int feature_id = 0;
@@ -448,7 +462,9 @@ class SchmidtMsckf {
   void applyCalibrationCorrection(const Eigen::VectorXd& dc);
   [[nodiscard]] Eigen::Index landmarkCol(int j) const;  // first column of landmark j
 
-  void augmentClone();
+  void augmentClone(RowMotion rows);
+  // Motion within ± half_readout_ at the newest rate and velocity
+  [[nodiscard]] RowMotion constantMotion() const;
 
   // Keyframe selection and window management (clones_.back() is the current frame)
   [[nodiscard]] KeyframeReason judgeKeyframe(const Clone& frame, const Clone& last_keyframe) const;
@@ -494,6 +510,8 @@ class SchmidtMsckf {
   bool calib_consider_ = false;         // any calibration state in consider mode
   Eigen::Vector3d omega_ = Eigen::Vector3d::Zero();  // mean corrected body rate, last kOmegaWindow
   static constexpr double kOmegaWindow = 0.04;       // s
+  double half_readout_ = 0.0;
+  static constexpr double kRowRateWindow = 0.005;  // s, mean rate for the poses of image rows
   std::deque<std::pair<double, Eigen::Vector3d>> omega_hist_;  // (dt, rate)
   Eigen::Vector3d omega_sum_ = Eigen::Vector3d::Zero();
   double omega_span_ = 0.0;

@@ -110,11 +110,13 @@ inline StereoCamera defaultCamera() {
 inline CameraRig multiCameraRig(bool stereo_front = true) {
   const StereoCamera cam = defaultCamera();
   const StereoRig front = cam;
+  const SimConfig image;
+  const CameraModel camera(front.cam0.type(), front.cam0.intrinsics(), image.width, image.height);
   CameraRig rig;
   for (int k = 0; k < 4; ++k) {
     // Camera k is camera 0 turned by k · 90° about the body z axis
     const Sophus::SE3d turn(Sophus::SO3d::rotZ(0.5 * M_PI * k), Eigen::Vector3d::Zero());
-    rig.units.push_back(StereoRig::single(front.cam0, front.T_c0_i * turn.inverse()));
+    rig.units.push_back(StereoRig::single(camera, front.T_c0_i * turn.inverse()));
   }
   if (stereo_front) rig.units.front() = front;
   return rig;
@@ -245,6 +247,14 @@ class VioSimulator {
         if (p_c.z() < cfg_.min_depth || p_c.z() > cfg_.max_depth) continue;
         Eigen::Vector4d z;
         if (!msckf::projectRig(cameras, T_wb, landmarks_[i], cameras.has_right, z)) continue;
+        // Rolling shutter: the row of the point and its exposure time depend on each other
+        bool visible = true;
+        for (int it = 0; visible && cameras.readout != 0.0 && it < 5; ++it) {
+          const double t_row = t + cameras.rowTime(z(1));
+          visible = msckf::projectRig(cameras, {rotation(t_row), position(t_row)}, landmarks_[i],
+                                      cameras.has_right, z);
+        }
+        if (!visible) continue;
         if (!inside(z(0), z(1)) || (cameras.has_right && !inside(z(2), z(3)))) continue;
         Feature f{};
         f.id = (static_cast<int>(i) * truth.size()) + unit;

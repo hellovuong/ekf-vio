@@ -227,9 +227,10 @@ EurocRunner::PendingFrame EurocRunner::trackFrame(const CameraFrame& images) {
       if (s >= 0) P_S = P_calib.block<6, 6>(s, s);
       tracker.setRig(estimator_.rig(i), &P_S);
     }
-    if (const auto prior = motion_prior_.prior(frame.stamp, estimator_.state(),
-                                               estimator_.timeOffset(), estimator_.rig(i).T_c0_i))
-      tracker.setMotionPrior(prior->T_c1_c0, prior->dt);
+    if (const auto prior =
+            motion_prior_.prior(frame.stamp, estimator_.state(), estimator_.timeOffset(),
+                                estimator_.rig(i).T_c0_i, 0.5 * std::abs(rig_.unit(i).readout)))
+      tracker.setMotionPrior(prior->T_c1_c0, prior->dt, prior->rows0, prior->rows1);
     const cv::Mat left = *image++;
     const cv::Mat right = rig_.unit(i).has_right ? *image++ : cv::Mat();
     const auto features = tracker.track(left, right);
@@ -264,7 +265,10 @@ void EurocRunner::updateFilter(PendingFrame&& frame, double exposure_time) {
   EASY_FUNCTION(profiler::colors::Green);
   const auto begin = Clock::now();
   const ImuState prior = estimator_.state();
-  estimator_.update(frame.features);
+  RowMotion rows;
+  if (const double half = estimator_.halfReadout(); half > 0.0)
+    rows = motion_prior_.rowMotion(prior, exposure_time, half).value_or(RowMotion());
+  estimator_.update(frame.features, std::move(rows));
   const ImuState& state = estimator_.state();
   motion_prior_.onUpdate(frame.stamp, exposure_time, state.T_wb);
   const Milliseconds elapsed = Clock::now() - begin;

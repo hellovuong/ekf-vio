@@ -76,7 +76,8 @@ std::vector<Feature> StereoTracker::track(const cv::Mat& img_left, const cv::Mat
   }
 
   // Left image: the points of the previous frame, then new corners where they are missing
-  const std::optional<Sophus::SE3d> prior = std::exchange(prior_, std::nullopt);
+  const std::optional<CameraPrior> prior = std::exchange(prior_, std::nullopt);
+  rows_ = prior ? prior->rows1 : RowMotion();
   TemporalTracks tracks;
   if (!prev_pyramid_.empty() && !prev_pts_.empty()) tracks = trackTemporal(prior);
   LeftPoints points = keepTracked(tracks);
@@ -164,7 +165,7 @@ StereoTracker::Flow StereoTracker::opticalFlow(const CameraModel& cam,
 }
 
 StereoTracker::TemporalTracks StereoTracker::trackTemporal(
-    const std::optional<Sophus::SE3d>& prior) {
+    const std::optional<CameraPrior>& prior) {
   EASY_FUNCTION(profiler::colors::Blue);
   const CameraModel& cam = rig_.cam0;
   on_reference_.clear();
@@ -263,7 +264,7 @@ bool StereoTracker::matchReference(const CameraModel& cam, const ReferencePatch&
   return true;
 }
 
-std::vector<uchar> StereoTracker::matchReferences(const CameraModel& cam, const Sophus::SE3d& prior,
+std::vector<uchar> StereoTracker::matchReferences(const CameraModel& cam, const CameraPrior& prior,
                                                   std::vector<cv::Point2f>& px) {
   EASY_FUNCTION(profiler::colors::Blue);
   std::vector<uchar> found(px.size(), 0);
@@ -271,7 +272,7 @@ std::vector<uchar> StereoTracker::matchReferences(const CameraModel& cam, const 
     const auto it = references_.find(prev_ids_[i]);
     if (it == references_.end()) continue;
     ReferencePatch ref = it->second;  // shares the image
-    ref.T_cur_ref = prior * ref.T_cur_ref;
+    ref.T_cur_ref = referenceAt(prior, ref, px[i].y);
     Eigen::Vector2d q(px[i].x, px[i].y);
     if (!matchReference(cam, ref, cur_pyramid_[0], params_.reference.min_zncc,
                         params_.reference.max_shift, q)) {
@@ -287,7 +288,7 @@ std::vector<uchar> StereoTracker::matchReferences(const CameraModel& cam, const 
 // Optical flow leaves a point where the patch of the previous frame went, with that frame's error:
 // move it onto its reference patch.  A point that does not come back to it keeps the flow's pixel.
 // This runs before the outlier test, so the test sees the pixels that the filter gets.
-void StereoTracker::refineOnReferences(const CameraModel& cam, const Sophus::SE3d& prior,
+void StereoTracker::refineOnReferences(const CameraModel& cam, const CameraPrior& prior,
                                        const std::vector<uchar>& found,
                                        const std::vector<uchar>& ok, std::vector<cv::Point2f>& px) {
   EASY_FUNCTION(profiler::colors::Blue);
@@ -297,7 +298,7 @@ void StereoTracker::refineOnReferences(const CameraModel& cam, const Sophus::SE3
     const auto it = references_.find(prev_ids_[i]);
     if (ok[i] == 0 || found[i] != 0 || it == references_.end()) continue;
     ReferencePatch ref = it->second;  // shares the image
-    ref.T_cur_ref = prior * ref.T_cur_ref;
+    ref.T_cur_ref = referenceAt(prior, ref, px[i].y);
     Eigen::Vector2d q(px[i].x, px[i].y);
     if (!matchReference(cam, ref, cur_pyramid_[0], kMinZncc, kMaxShift, q)) continue;
     px[i] = cv::Point2f(static_cast<float>(q.x()), static_cast<float>(q.y()));
@@ -308,14 +309,14 @@ void StereoTracker::refineOnReferences(const CameraModel& cam, const Sophus::SE3
 // Move the references to this frame.  Points that are not on their reference get a new one here.
 // Without a prior, or if the tracks contradict it, the motion since the references is unknown and
 // all start again.
-void StereoTracker::carryReferences(const std::optional<Sophus::SE3d>& prior,
+void StereoTracker::carryReferences(const std::optional<CameraPrior>& prior,
                                     const LeftPoints& points) {
   std::unordered_map<int, ReferencePatch> kept;
   if (prior && stats_.lk_fallback == 0 && !stats_.gate_fallback) {
     for (const int id : points.ids) {
       const auto it = references_.find(id);
       if (it == references_.end() || !on_reference_.contains(id)) continue;
-      it->second.T_cur_ref = *prior * it->second.T_cur_ref;
+      it->second.T_cur_ref = prior->T_c1_c0 * it->second.T_cur_ref;
       kept.emplace(id, std::move(it->second));
     }
   }
@@ -331,12 +332,12 @@ void StereoTracker::addReferences(const cv::Mat& img, const std::vector<Feature>
         cv::Rect(0, 0, img.cols, img.rows);
     const auto range = inv_range_.find(f.id);
     references_.emplace(
-        f.id,
-        ReferencePatch{.image = img(box).clone(),
-                       .center = Eigen::Vector2d(f.u_l - box.x, f.v_l - box.y),
-                       .px = Eigen::Vector2d(f.u_l, f.v_l),
-                       .inv_range = range != inv_range_.end() ? std::max(range->second, 0.0) : 0.0,
-                       .T_cur_ref = Sophus::SE3d()});
+        f.id, ReferencePatch{
+                  .image = img(box).clone(),
+                  .center = Eigen::Vector2d(f.u_l - box.x, f.v_l - box.y),
+                  .px = Eigen::Vector2d(f.u_l, f.v_l),
+                  .inv_range = range != inv_range_.end() ? std::max(range->second, 0.0) : 0.0,
+                  .T_cur_ref = rows_.empty() ? Sophus::SE3d() : rows_.at(rig_.rowTime(f.v_l))});
   }
 }
 
@@ -482,12 +483,26 @@ std::vector<cv::Point2f> StereoTracker::detectGrid(const cv::Mat& img,
 
 // Motion prior
 
+// T_{row1 row0} = M₁(τ₁)⁻¹ T_{c1 c0} M₀(τ₀), M(τ) the camera at the row's time in that of the
+// middle row
+Sophus::SE3d StereoTracker::betweenRows(const CameraPrior& prior, double v0, double v1) const {
+  if (prior.rows0.empty() || prior.rows1.empty()) return prior.T_c1_c0;
+  return prior.rows1.at(rig_.rowTime(v1)).inverse() * prior.T_c1_c0 *
+         prior.rows0.at(rig_.rowTime(v0));
+}
+
+Sophus::SE3d StereoTracker::referenceAt(const CameraPrior& prior, const ReferencePatch& ref,
+                                        double v) const {
+  const Sophus::SE3d T = prior.T_c1_c0 * ref.T_cur_ref;
+  return prior.rows1.empty() ? T : prior.rows1.at(rig_.rowTime(v)).inverse() * T;
+}
+
 // û = π(R b + λ t) for a point at inverse range λ on the unit ray b of the previous pixel.
 // A track without a range uses the median of the others (all ranges unknown: λ = 0, rotation
 // only); a prediction that leaves the image falls back to rotation only, then to the
 // previous pixel.
 StereoTracker::Prediction StereoTracker::predictWithPrior(const CameraModel& cam,
-                                                          const Sophus::SE3d& T) const {
+                                                          const CameraPrior& prior) const {
   const std::size_t n = prev_pts_.size();
   Prediction out{.px = prev_pts_,
                  .inv_range = std::vector<double>(n, -1.0),
@@ -513,12 +528,21 @@ StereoTracker::Prediction StereoTracker::predictWithPrior(const CameraModel& cam
     Eigen::Vector3d b;
     if (!cam.unproject(Eigen::Vector2d(prev_pts_[i].x, prev_pts_[i].y), b)) continue;
     b.normalize();
-    const Eigen::Vector3d rb = T.so3() * b;
-    if (own_range) moved[i] = movedInverseRange(T, b, lambdas[i]);
-    Eigen::Vector2d uv;
-    if ((cam.project(rb + (lambdas[i] * T.translation()), uv) && cam.inImage(uv, 1.0)) ||
-        (cam.project(rb, uv) && cam.inImage(uv, 1.0)))
-      predicted[i] = cv::Point2f(static_cast<float>(uv.x()), static_cast<float>(uv.y()));
+    // The row of the prediction gives its exposure time, which moves the prediction by about
+    // ω f readout / height < 0.1 of the step before: two passes are enough
+    const int passes = prior.rows1.empty() ? 1 : 2;
+    double row = prev_pts_[i].y;
+    for (int pass = 0; pass < passes; ++pass) {
+      const Sophus::SE3d T = betweenRows(prior, prev_pts_[i].y, row);
+      const Eigen::Vector3d rb = T.so3() * b;
+      if (own_range) moved[i] = movedInverseRange(T, b, lambdas[i]);
+      Eigen::Vector2d uv;
+      if ((cam.project(rb + (lambdas[i] * T.translation()), uv) && cam.inImage(uv, 1.0)) ||
+          (cam.project(rb, uv) && cam.inImage(uv, 1.0))) {
+        predicted[i] = cv::Point2f(static_cast<float>(uv.x()), static_cast<float>(uv.y()));
+        row = uv.y();
+      }
+    }
   }
   return out;
 }
@@ -528,7 +552,7 @@ StereoTracker::Prediction StereoTracker::predictWithPrior(const CameraModel& cam
 // down-weights fisheye edge tracks, tighter than RANSAC there, math doc §19): the gate in pixels at
 // the image centre, widened by the image motion that a translation error σ_t causes at inverse
 // range λ and a time-offset error σ_td at rate |ω|.
-int StereoTracker::gateWithPrior(const CameraModel& cam, const Sophus::SE3d& T,
+int StereoTracker::gateWithPrior(const CameraModel& cam, const CameraPrior& prior,
                                  const std::vector<cv::Point2f>& curr,
                                  const std::vector<double>& lambdas,
                                  std::vector<uchar>& status) const {
@@ -545,6 +569,7 @@ int StereoTracker::gateWithPrior(const CameraModel& cam, const Sophus::SE3d& T,
       status[i] = 0;
       continue;
     }
+    const Sophus::SE3d T = betweenRows(prior, prev_pts_[i].y, curr[i].y);
     const double d = angleToEpipolarArc(b0, b1, T, lambda_max);
     const double k = edgeScale(b0, b1);
     // Translation error × inverse range, and the rotation error of a time-offset error

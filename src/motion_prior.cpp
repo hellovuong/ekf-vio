@@ -8,6 +8,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
+#include <utility>
+#include <vector>
 
 namespace ekf_vio {
 
@@ -59,6 +62,85 @@ bool ImuMeanPredictor::predict(ImuState& x, double t0, double t1) const {
   return true;
 }
 
+std::optional<RowMotion> ImuMeanPredictor::rowMotion(const ImuState& x, double t_x, double t,
+                                                     double half_span) const {
+  if (buf_.empty()) return std::nullopt;
+  const double begin = std::min(t_x, t - half_span);
+  const double end = std::max(t_x, t + half_span);
+  if (buf_.front().timestamp > begin || end - buf_.back().timestamp > kMaxHold + half_span)
+    return std::nullopt;
+  const auto first = std::prev(std::ranges::upper_bound(buf_, begin, {}, &ImuData::timestamp));
+  for (auto it = std::next(first); it != buf_.end() && std::prev(it)->timestamp < end; ++it) {
+    if (it->timestamp - std::prev(it)->timestamp > kMaxGap) return std::nullopt;
+  }
+
+  // Rate and acceleration at time s, from the corrected reading interpolated to s
+  const Eigen::Matrix3d Tg = Eigen::Matrix3d::Identity() + ImuPropagator::gyroMatrix(x.s_g, x.m_g);
+  const Eigen::Matrix3d Ta = Eigen::Matrix3d::Identity() + ImuPropagator::accelMatrix(x.d_a);
+  const Eigen::Vector3d g(0.0, 0.0, -gravity_);
+  struct Reading {
+    Eigen::Vector3d omega;
+    Eigen::Vector3d accel;
+  };
+  const auto reading = [&](double s) -> Reading {
+    const auto next = std::ranges::upper_bound(buf_, s, {}, &ImuData::timestamp);
+    const ImuData m = next == buf_.end() ? buf_.back() : lerp(*std::prev(next), *next, s);
+    const double dT = m.temperature - temp_ref_;
+    const Eigen::Vector3d drift =
+        std::isfinite(dT) ? Eigen::Vector3d(dT * x.k_a) : Eigen::Vector3d::Zero();
+    return {.omega = Tg * (m.gyro - x.b_g), .accel = Ta * (m.accel - x.b_a - drift)};
+  };
+  // One step of any sign between two times without a reading in between
+  struct State {
+    double t;
+    Sophus::SE3d T_wb;
+    Eigen::Vector3d v;
+  };
+  const auto step = [&](State& s, double to) {
+    const double dt = to - s.t;
+    if (dt == 0.0) return;
+    const Reading r0 = reading(s.t);
+    const Reading r1 = reading(to);
+    const Sophus::SO3d R1 = s.T_wb.so3() * Sophus::SO3d::exp(0.5 * dt * (r0.omega + r1.omega));
+    const Eigen::Vector3d a0 = (s.T_wb.so3() * r0.accel) + g;
+    const Eigen::Vector3d a1 = (R1 * r1.accel) + g;
+    s.T_wb =
+        Sophus::SE3d(R1, s.T_wb.translation() + (dt * s.v) + ((dt * dt / 6.0) * ((2.0 * a0) + a1)));
+    s.v += 0.5 * dt * (a0 + a1);
+    s.t = to;
+  };
+  // From s.t to `to` over the readings in between, with a sample at each
+  const auto run = [&](State s, double to, const auto& sample) {
+    if (to >= s.t) {
+      for (auto it = std::ranges::upper_bound(buf_, s.t, {}, &ImuData::timestamp);
+           it != buf_.end() && it->timestamp < to; ++it) {
+        step(s, it->timestamp);
+        sample(s);
+      }
+    } else {
+      const auto end = std::ranges::lower_bound(buf_, s.t, {}, &ImuData::timestamp);
+      for (auto it = std::make_reverse_iterator(end); it != buf_.rend() && it->timestamp > to;
+           ++it) {
+        step(s, it->timestamp);
+        sample(s);
+      }
+    }
+    step(s, to);
+    sample(s);
+    return s;
+  };
+
+  const State middle = run({.t = t_x, .T_wb = x.T_wb, .v = x.v}, t, [](const State&) {});
+  const Sophus::SE3d T_bw = middle.T_wb.inverse();
+  std::vector<RowMotion::Sample> samples = {{.tau = 0.0, .pose = Sophus::SE3d()}};
+  const auto add = [&](const State& s) {
+    samples.push_back({.tau = s.t - t, .pose = T_bw * s.T_wb});
+  };
+  run(middle, t - half_span, add);
+  run(middle, t + half_span, add);
+  return RowMotion(std::move(samples));
+}
+
 void MotionPriorSource::onUpdate(double stamp, double exposure_time, const Sophus::SE3d& T_wb) {
   filter_time_ = exposure_time;
   updated_stamp_ = stamp;
@@ -67,7 +149,8 @@ void MotionPriorSource::onUpdate(double stamp, double exposure_time, const Sophu
 
 std::optional<MotionPriorSource::Prior> MotionPriorSource::prior(double stamp, const ImuState& x,
                                                                  double td,
-                                                                 const Sophus::SE3d& T_ci) const {
+                                                                 const Sophus::SE3d& T_ci,
+                                                                 double half_span) const {
   EASY_BLOCK("Predict camera motion", profiler::colors::Amber);
   if (tracked_stamp_ < 0.0 || filter_time_ < 0.0 || stamp <= tracked_stamp_) return std::nullopt;
   const double te0 = tracked_stamp_ + td;
@@ -86,7 +169,17 @@ std::optional<MotionPriorSource::Prior> MotionPriorSource::prior(double stamp, c
     return std::nullopt;  // e.g. the previous frame was dropped after the filter passed it
   }
   if (!predictor_.predict(y, t, te1)) return std::nullopt;
-  return Prior{.T_c1_c0 = cameraMotion(T_wb0, y.T_wb, T_ci), .dt = te1 - te0};
+  Prior out{
+      .T_c1_c0 = cameraMotion(T_wb0, y.T_wb, T_ci), .dt = te1 - te0, .rows0 = {}, .rows1 = {}};
+  if (half_span > 0.0) {
+    const auto rows0 = predictor_.rowMotion(x, filter_time_, te0, half_span);
+    const auto rows1 = predictor_.rowMotion(y, te1, te1, half_span);
+    if (rows0 && rows1) {
+      out.rows0 = rows0->of(T_ci);
+      out.rows1 = rows1->of(T_ci);
+    }
+  }
+  return out;
 }
 
 double angleToEpipolarArc(const Eigen::Vector3d& b0, const Eigen::Vector3d& b1,

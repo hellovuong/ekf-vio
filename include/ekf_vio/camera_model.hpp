@@ -100,6 +100,14 @@ struct StereoRig {
   Sophus::SE3d T_c0_i;    // left camera ← IMU
   Sophus::SE3d T_c1_c0;   // right camera ← left camera
   bool has_right = true;  // false: a single camera, cam1 and T_c1_c0 unused
+  // Rolling shutter of a single camera: time from the first to the last row [s], negative if the
+  // bottom row comes first.  0 = global shutter, the only choice for a pair.
+  double readout = 0.0;
+
+  // Exposure time of image row v relative to the middle row, which is at the time of the clone
+  [[nodiscard]] double rowTime(double v) const {
+    return readout == 0.0 ? 0.0 : readout * ((v / cam0.height()) - 0.5);
+  }
 
   static StereoRig single(const CameraModel& camera, const Sophus::SE3d& T_cam_imu) {
     StereoRig rig;

@@ -4,6 +4,7 @@
 #pragma once
 #include "ekf_vio/camera_model.hpp"
 #include "ekf_vio/guided_matcher.hpp"
+#include "ekf_vio/row_motion.hpp"
 #include "ekf_vio/types.hpp"
 
 #include <opencv2/core.hpp>
@@ -127,8 +128,10 @@ class StereoTracker {
   // Motion of the left camera from the previous frame to the next one, T_{c1 c0}, over dt
   // seconds (dt > 0 adds the time-offset term |ω| σ_td to the gate, |ω| = ‖log R‖ / dt).  Used
   // by the next track() call only; set it before every call that has one.
-  void setMotionPrior(const Sophus::SE3d& T_c1_c0, double dt = 0.0) {
-    prior_ = T_c1_c0;
+  // rows0 and rows1: the camera motion within the exposure of the two frames (rolling shutter).
+  void setMotionPrior(const Sophus::SE3d& T_c1_c0, double dt = 0.0, RowMotion rows0 = {},
+                      RowMotion rows1 = {}) {
+    prior_ = CameraPrior{.T_c1_c0 = T_c1_c0, .rows0 = std::move(rows0), .rows1 = std::move(rows1)};
     prior_rate_ = dt > 0.0 ? T_c1_c0.so3().log().norm() / dt : 0.0;
   }
 
@@ -151,6 +154,26 @@ class StereoTracker {
   [[nodiscard]] const std::vector<PointDiagnostic>& lastDiagnostics() const { return diagnostics_; }
 
  private:
+  // The patch around a feature in the frame where it was first seen
+  struct ReferencePatch {
+    cv::Mat image;           // cut out of that frame
+    Eigen::Vector2d center;  // of the feature, in `image`
+    Eigen::Vector2d px;      // and in the frame
+    double inv_range = 0.0;  // 1/m along its ray there, 0: unknown
+    // Left camera: the newest frame (its middle row) ← that frame (the row of the feature)
+    Sophus::SE3d T_cur_ref;
+  };
+
+  struct CameraPrior {
+    Sophus::SE3d T_c1_c0;  // between the middle rows
+    RowMotion rows0;       // empty: all rows at once
+    RowMotion rows1;
+  };
+  // T_c1_c0 from the exposure of row v0 in the previous frame to that of row v1 in the new one
+  [[nodiscard]] Sophus::SE3d betweenRows(const CameraPrior& prior, double v0, double v1) const;
+  // Move a reference patch to the new frame, for a match near row v
+  [[nodiscard]] Sophus::SE3d referenceAt(const CameraPrior& prior, const ReferencePatch& ref,
+                                         double v) const;
   // Result of one optical-flow pass over prev_pts_
   struct Flow {
     std::vector<cv::Point2f> px;
@@ -175,15 +198,6 @@ class StereoTracker {
     std::vector<double> moved_inv_range;  // its own moved to the new frame; −1 if it has none
   };
 
-  // The patch around a feature in the frame where it was first seen
-  struct ReferencePatch {
-    cv::Mat image;           // cut out of that frame
-    Eigen::Vector2d center;  // of the feature, in `image`
-    Eigen::Vector2d px;      // and in the frame
-    double inv_range = 0.0;  // 1/m along its ray there, 0: unknown
-    Sophus::SE3d T_cur_ref;  // left camera, newest frame ← that frame
-  };
-
   // The steps of track()
   // `found`: 1 where `start` is already the match, so no flow is needed
   [[nodiscard]] Flow opticalFlow(const CameraModel& cam, std::vector<cv::Point2f> start, int window,
@@ -192,16 +206,16 @@ class StereoTracker {
   static bool matchReference(const CameraModel& cam, const ReferencePatch& ref, const cv::Mat& img,
                              double min_zncc, double max_shift, Eigen::Vector2d& px);
   // Match the features with a reference patch from their predicted pixels; returns 1 for each match
-  std::vector<uchar> matchReferences(const CameraModel& cam, const Sophus::SE3d& prior,
+  std::vector<uchar> matchReferences(const CameraModel& cam, const CameraPrior& prior,
                                      std::vector<cv::Point2f>& px);
   // Move the points that optical flow tracked (ok, not found) onto their reference patches
-  void refineOnReferences(const CameraModel& cam, const Sophus::SE3d& prior,
+  void refineOnReferences(const CameraModel& cam, const CameraPrior& prior,
                           const std::vector<uchar>& found, const std::vector<uchar>& ok,
                           std::vector<cv::Point2f>& px);
   // Move the patches of the points still on them to this frame; forget the others
-  void carryReferences(const std::optional<Sophus::SE3d>& prior, const LeftPoints& points);
+  void carryReferences(const std::optional<CameraPrior>& prior, const LeftPoints& points);
   void addReferences(const cv::Mat& img, const std::vector<Feature>& features);
-  TemporalTracks trackTemporal(const std::optional<Sophus::SE3d>& prior);
+  TemporalTracks trackTemporal(const std::optional<CameraPrior>& prior);
   LeftPoints keepTracked(const TemporalTracks& tracks);
   [[nodiscard]] std::vector<cv::Point2f> detectGrid(const cv::Mat& img,
                                                     const LeftPoints& points) const;
@@ -209,9 +223,9 @@ class StereoTracker {
   std::vector<Feature> matchRight(const cv::Mat& left, const cv::Mat& right,
                                   const LeftPoints& points);
 
-  [[nodiscard]] Prediction predictWithPrior(const CameraModel& cam, const Sophus::SE3d& T) const;
+  [[nodiscard]] Prediction predictWithPrior(const CameraModel& cam, const CameraPrior& prior) const;
   // Reject tracks whose ray is off the prior's epipolar arc.  Returns the number that passed.
-  int gateWithPrior(const CameraModel& cam, const Sophus::SE3d& T,
+  int gateWithPrior(const CameraModel& cam, const CameraPrior& prior,
                     const std::vector<cv::Point2f>& curr, const std::vector<double>& lambdas,
                     std::vector<uchar>& status) const;
 
@@ -230,7 +244,8 @@ class StereoTracker {
   // Previous frame.  Its pyramid is kept, so the next temporal flow does not build it again.
   std::vector<cv::Mat> prev_pyramid_;
   std::vector<cv::Mat> cur_pyramid_;
-  std::optional<Sophus::SE3d> prior_;
+  std::optional<CameraPrior> prior_;
+  RowMotion rows_;           // camera motion within the exposure of the frame in track()
   double prior_rate_ = 0.0;  // |ω| of the prior [rad/s], 0 if unknown
   std::vector<cv::Point2f> prev_pts_;
   std::vector<int> prev_ids_;  // persistent feature IDs (parallel to prev_pts_)

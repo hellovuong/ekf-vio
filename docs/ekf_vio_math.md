@@ -669,6 +669,58 @@ constant velocity. Two parts of the system still assume a pair:
   far from the scene overestimates the parallax and makes keyframes too often.
 - The dynamic start (section 11.2) needs a pair: `mode: auto` then uses only the static start.
 
+### 8.2 Rolling shutter
+
+A rolling shutter exposes the rows one after the other. With `readout` `t_r` (config `camera.cam<N>.readout`, single
+cameras only) and image height `H`, row `v` is exposed at
+
+```
+τ(v) = t_r (v/H − ½)
+```
+
+from the middle row. The clone is the pose at the middle row, so the time offset `t_d` is that of the middle row and
+`|τ|` is at most `t_r/2`. The measured row `v` stands for the row of the prediction: 1 px of noise is 0.04 ms at
+`t_r` = 31 ms and 720 rows.
+
+**Row pose.** The clone keeps the motion of the body within the exposure, relative to the middle row:
+
+```
+T_row = T_clone Δ(τ),     Δ(τ) = (ΔR, Δp) = T_wb(0)⁻¹ T_wb(τ)
+```
+
+`Δ` comes from the corrected IMU readings between the first and the last row, integrated forward and backward from the
+state at the middle row, and is interpolated between the readings. The `Sequencer` holds events back by 30 ms, so the
+readings of the rows after the middle one are there when the filter gets the frame. The interpolation error is
+`a dt²/8` and `ω̇ dt²/8` for a reading interval `dt`: 16 µm at 5 m/s² and 0.03 mrad at 10 rad/s² for 5 ms. A constant
+rate and velocity would leave 0.6 mm and 1.2 mrad at the first and last row; the filter falls back to that only if
+the readings have a gap. The error of the velocity estimate is not modelled in `Δ`; 0.05 m/s is 0.8 mm.
+
+**Jacobian.** The measurement is linearised at `T_row`. With right perturbations and `Δ` constant,
+
+```
+δp_row = δp_c − R̄ [Δp]× δθ_c,     δθ_row = ΔRᵀ δθ_c
+```
+
+where `R̄` is the first estimate of the clone. `Δ` lives in the body frame, so a global translation or yaw moves
+`T_row` and the clone together and `H N = 0` still holds (test `HoldsWithARollingShutter`).
+
+In simulation (`RollingShutterModelIsConsistent`: front and back camera, 31 ms, fast motion, 4 runs) the position
+NEES is 3.2 with the model and 358 without it, where 3 is ideal. The position RMSE is 13 and 122 mm. The motion of the
+simulator is smooth, so the constant rate and velocity do as well there as the readings.
+
+**Tracker.** The motion prior (section 17) is the camera motion between the middle rows of two frames. A feature that
+moves from row `v₀` to `v₁` is exposed at `τ(v₀)` and `τ(v₁)`, so the prediction, the epipolar gate and the reference
+patches use
+
+```
+T_row1,row0 = M₁(τ(v₁))⁻¹ T_c1c0 M₀(τ(v₀)),     M(τ) = T_CI Δ(τ) T_CI⁻¹
+```
+
+`v₁` of a prediction depends on the prediction. Each pass reduces the error by the factor `ω f t_r/H`, 0.03 at 3 rad/s
+on the Hilti 2026 images, so two passes are enough. The gate uses the measured row. The newest image is tracked before
+the readings of its lower half have arrived; for these rows the newest reading is held, with an error of up to
+`ω̇τ²/2`, 0.3 px at 10 rad/s². This moves only the start of the search and the gate, not the filter's row poses.
+
 ---
 
 ## 9. Keyframe Window — Stochastic Cloning

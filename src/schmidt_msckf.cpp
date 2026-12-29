@@ -44,6 +44,13 @@ double overlap(const PointMap& a, const PointMap& b) {
 SchmidtMsckf::SchmidtMsckf(CameraRig rig, const Params& params)
     : rig_(std::move(rig)), layout_(rig_), params_(params), propagator_(params.imu) {
   if (rig_.units.empty()) throw std::invalid_argument("SchmidtMsckf: the rig has no camera");
+  for (const StereoRig& unit : rig_.units) {
+    if (unit.readout != 0.0 && (unit.has_right || unit.cam0.height() <= 0)) {
+      throw std::invalid_argument(
+          "SchmidtMsckf: a rolling shutter needs a single camera and the image height");
+    }
+    half_readout_ = std::max(half_readout_, 0.5 * std::abs(unit.readout));
+  }
   // A track of k observations gives 4k − 3 rows (stereo) after the nullspace projection;
   // k = 1 of a left-only feature gives none, so a track needs two observations.
   if (params_.min_track_length < 2) {
@@ -341,11 +348,54 @@ void SchmidtMsckf::removeLandmark(int j) {
   }
 }
 
+namespace {
+
+// Pose columns of a measurement: from the error of the row pose T_row = T Δ to that of the clone.
+// With Δ = (ΔR, Δp) constant and right perturbations,
+//   δp_row = δp − R [Δp]× δθ,   δθ_row = ΔRᵀ δθ.
+// The global translation and yaw of the clone move T_row the same way, so H N = 0 holds as before.
+void rowToClone(const Sophus::SE3d& T_first, const Sophus::SE3d& motion, Eigen::MatrixXd& H_pose) {
+  H_pose.rightCols<3>() =
+      (H_pose.rightCols<3>() * motion.rotationMatrix().transpose() -
+       H_pose.leftCols<3>() * T_first.rotationMatrix() * Sophus::SO3d::hat(motion.translation()))
+          .eval();
+}
+
+}  // namespace
+
+SchmidtMsckf::RowPose SchmidtMsckf::rowPose(const Clone& clone, int unit, double v) const {
+  const double tau = rig_.unit(unit).rowTime(v);
+  if (tau == 0.0) return {.value = clone.pose.value, .first = clone.pose.first, .motion = {}};
+  const Sophus::SE3d motion = clone.rows.at(tau);
+  return {.value = clone.pose.value * motion,
+          .first = clone.pose.first * motion,
+          .shifted = true,
+          .motion = motion};
+}
+
+RowMotion SchmidtMsckf::constantMotion() const {
+  // Rate at the clone: the newest samples only, as a lag of kOmegaWindow / 2 would be a larger
+  // error here than the gyro noise
+  Eigen::Vector3d omega = Eigen::Vector3d::Zero();
+  double span = 0.0;
+  for (auto it = omega_hist_.rbegin(); it != omega_hist_.rend() && span < kRowRateWindow; ++it) {
+    omega += it->first * it->second;
+    span += it->first;
+  }
+  if (span > 0.0) omega /= span;
+  const Eigen::Vector3d velocity = imu_.value.T_wb.so3().inverse() * imu_.value.v;
+  std::vector<RowMotion::Sample> samples;
+  for (const double tau : {-half_readout_, half_readout_}) {
+    samples.push_back({.tau = tau, .pose = {Sophus::SO3d::exp(tau * omega), tau * velocity}});
+  }
+  return RowMotion(std::move(samples));
+}
+
 // Stochastic cloning.  The clone equals the current pose, so with the
 // selector J (6×n) picking [δp, δθ] out of the IMU block:
 //   P ← [[P, P Jᵀ], [J P, J P Jᵀ]]
 // The new clone goes after the existing clones, before the landmarks.
-void SchmidtMsckf::augmentClone() {
+void SchmidtMsckf::augmentClone(RowMotion rows) {
   EASY_FUNCTION(profiler::colors::Green);
   const Eigen::Index n = dim();
   const Eigen::Index pos = numActive();  // the new clone's first column
@@ -370,10 +420,12 @@ void SchmidtMsckf::augmentClone() {
     JPJt.rightCols<3>() = JP.middleCols<3>(6);
   }
   insertBlock(pos, JP, JPJt);
+  if (half_readout_ > 0.0 && rows.empty()) rows = constantMotion();
   clones_.push_back({.id = next_clone_id_++,
                      .pose = {.value = imu_.value.T_wb, .first = imu_.first.T_wb},
                      .time = time_,
                      .keyframe = clones_.empty(),  // the first frame anchors the window
+                     .rows = std::move(rows),
                      .points = {}});
   if (recorder_) {
     // δx' = A δx: the identity on the old states, the selector J in the new rows
@@ -567,12 +619,12 @@ std::vector<std::pair<int, SchmidtMsckf::Track>> SchmidtMsckf::pairTracks(
 }
 
 // Update
-void SchmidtMsckf::update(const std::vector<Feature>& features) {
+void SchmidtMsckf::update(const std::vector<Feature>& features, RowMotion rows) {
   EASY_FUNCTION(profiler::colors::Green);
   stats_ = UpdateStats{};
   diagnostics_.clear();
   landmark_diagnostics_.clear();
-  augmentClone();
+  augmentClone(std::move(rows));
   const int current_id = clones_.back().id;
 
   // 1. Sort observations into landmark observations and track observations
@@ -714,12 +766,15 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
   // Observations whose clone is still in the window
   std::vector<msckf::RigObservation> obs;
   std::vector<int> idx;
+  std::vector<RowPose> poses;
   obs.reserve(track.size());
+  poses.reserve(track.size());
   idx.reserve(track.size());
   for (const auto& o : track) {
     const int k = cloneIndex(o.clone_id);
     if (k < 0) continue;
-    obs.push_back({.T_wb = clones_[k].pose.value, .z = o.z, .stereo = o.stereo, .unit = o.unit});
+    poses.push_back(rowPose(clones_[k], o.unit, o.z(1)));
+    obs.push_back({.T_wb = poses.back().value, .z = o.z, .stereo = o.stereo, .unit = o.unit});
     idx.push_back(k);
   }
   if (std::cmp_less(obs.size(), min_observations)) return false;
@@ -759,11 +814,12 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
     Eigen::MatrixXd Hp;
     Eigen::MatrixXd Hf;
     Eigen::MatrixXd Hc;
-    const Clone& c = clones_[idx[ui]];
-    if (!msckf::linearizeRig(rig_.unit(obs[ui].unit), c.pose.value, p_f, c.pose.first, p_f,
-                             obs[ui].z, obs[ui].stereo, ri, Hp, Hf, cd > 0 ? &Hc : nullptr)) {
+    const RowPose& pose = poses[ui];
+    if (!msckf::linearizeRig(rig_.unit(obs[ui].unit), pose.value, p_f, pose.first, p_f, obs[ui].z,
+                             obs[ui].stereo, ri, Hp, Hf, cd > 0 ? &Hc : nullptr)) {
       return false;
     }
+    if (pose.shifted) rowToClone(clones_[idx[ui]].pose.first, pose.motion, Hp);
     const Eigen::Index n_i = ri.size();
     H_loc.block(row, cd + (kCloneDim * i), n_i, kCloneDim) = Hp;
     if (cd > 0) layout_.scatter(obs[ui].unit, Hc, H_loc.block(row, 0, n_i, cd));
@@ -897,10 +953,12 @@ bool SchmidtMsckf::landmarkResidual(int j, const Eigen::Vector4d& z, bool stereo
   Eigen::MatrixXd Hf;
   Eigen::MatrixXd Hc;
   const Eigen::Index cd = calib_dim_;
-  if (!msckf::linearizeRig(rig_.unit(unit), clone.pose.value, lm.point.value, clone.pose.first,
-                           lm.point.first, z, stereo, r, Hp, Hf, cd > 0 ? &Hc : nullptr)) {
+  const RowPose pose = rowPose(clone, unit, z(1));
+  if (!msckf::linearizeRig(rig_.unit(unit), pose.value, lm.point.value, pose.first, lm.point.first,
+                           z, stereo, r, Hp, Hf, cd > 0 ? &Hc : nullptr)) {
     return false;
   }
+  if (pose.shifted) rowToClone(clone.pose.first, pose.motion, Hp);
 
   diag.residual = r.head<2>();
 
