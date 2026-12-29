@@ -41,10 +41,13 @@ double patchZncc(const cv::Mat& a, const cv::Point2f& p, const cv::Mat& b, const
 }
 }  // namespace
 
-StereoTracker::StereoTracker(StereoRig rig, const Params& p)
+StereoTracker::StereoTracker(StereoRig rig, const Params& p, int unit, int units)
     : rig_(std::move(rig)),
       params_(p),
-      fast_detector_(cv::FastFeatureDetector::create(p.grid.fast_threshold)) {
+      fast_detector_(cv::FastFeatureDetector::create(p.grid.fast_threshold)),
+      unit_(unit),
+      next_id_(unit),
+      id_step_(units) {
   // Detect only where the ray is within max_detect_theta of the optical axis
   const CameraModel& cam = rig_.cam0;
   detection_mask_ = cv::Mat::zeros(cam.height(), cam.width(), CV_8U);
@@ -600,7 +603,7 @@ void StereoTracker::rejectOutliers(const std::vector<cv::Point2f>& prev,
     status[idx[k]] = inl[k];
 }
 
-// Left to right, along the epipolar curve
+// Left to right, along the epipolar curve.  Without a right camera all points stay left only.
 std::vector<Feature> StereoTracker::matchRight(const cv::Mat& left, const cv::Mat& right,
                                                const LeftPoints& points) {
   EASY_FUNCTION(profiler::colors::Blue);
@@ -616,6 +619,7 @@ std::vector<Feature> StereoTracker::matchRight(const cv::Mat& left, const cv::Ma
   std::vector<uchar> searched(left_pts.size(), 0);
   for (std::size_t i = 0; i < left_pts.size(); ++i) {
     px[i] = Eigen::Vector2d(left_pts[i].x, left_pts[i].y);
+    if (!rig_.has_right) continue;
     if (ids[i] >= 0) {
       const auto it = inv_range_.find(ids[i]);
       if (it != inv_range_.end()) seeds[i] = it->second;
@@ -633,20 +637,22 @@ std::vector<Feature> StereoTracker::matchRight(const cv::Mat& left, const cv::Ma
     todo_px.push_back(px[i]);
     todo_seeds.push_back(seeds[i]);
   }
-  EASY_BLOCK("Right pyramid", profiler::colors::Blue);
-  cv::buildOpticalFlowPyramid(right, right_pyramid_,
-                              cv::Size(params_.guided.lk_win, params_.guided.lk_win),
-                              params_.guided.lk_levels);
-  EASY_END_BLOCK;
-  const bool left_pyramid_ok =
-      static_cast<int>(cur_pyramid_.size()) / 2 > params_.guided.lk_levels &&
-      params_.lk_win_size >= params_.guided.lk_win;
-  const auto todo_matches = matchLeftToRight(
-      left, right, rig_, todo_px, todo_seeds, P_S_ ? &*P_S_ : nullptr, params_.guided,
-      left_pyramid_ok ? &cur_pyramid_ : nullptr, left_pyramid_ok ? &right_pyramid_ : nullptr);
   std::vector<GuidedMatch> matches(left_pts.size());
-  for (std::size_t k = 0; k < todo.size(); ++k)
-    matches[todo[k]] = todo_matches[k];
+  if (rig_.has_right) {
+    EASY_BLOCK("Right pyramid", profiler::colors::Blue);
+    cv::buildOpticalFlowPyramid(right, right_pyramid_,
+                                cv::Size(params_.guided.lk_win, params_.guided.lk_win),
+                                params_.guided.lk_levels);
+    EASY_END_BLOCK;
+    const bool left_pyramid_ok =
+        static_cast<int>(cur_pyramid_.size()) / 2 > params_.guided.lk_levels &&
+        params_.lk_win_size >= params_.guided.lk_win;
+    const auto todo_matches = matchLeftToRight(
+        left, right, rig_, todo_px, todo_seeds, P_S_ ? &*P_S_ : nullptr, params_.guided,
+        left_pyramid_ok ? &cur_pyramid_ : nullptr, left_pyramid_ok ? &right_pyramid_ : nullptr);
+    for (std::size_t k = 0; k < todo.size(); ++k)
+      matches[todo[k]] = todo_matches[k];
+  }
   std::unordered_map<int, int> next_search;
   std::vector<Feature> out;
   std::unordered_map<int, double> next_range;
@@ -659,7 +665,8 @@ std::vector<Feature> StereoTracker::matchRight(const cv::Mat& left, const cv::Ma
       continue;
     }
     Feature f;
-    f.id = ids[i] >= 0 ? ids[i] : next_id_++;
+    f.id = ids[i] >= 0 ? ids[i] : std::exchange(next_id_, next_id_ + id_step_);
+    f.unit = unit_;
     f.u_l = px[i].x();
     f.v_l = px[i].y();
     const GuidedMatch& m = matches[i];

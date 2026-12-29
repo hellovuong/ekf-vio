@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Any number of cameras** (`camera.units`): the rig is a list of stereo pairs and single cameras, each with its own
+  tracker, extrinsics and intrinsics. The default is the pair cam0 and cam1, with byte-identical trajectories on
+  EuRoC V1_01 and TUM-VI room 1. Math doc §8.1.
+  - `SchmidtMsckf` takes a `CameraRig`; a `StereoRig` still works. `EurocReader` takes the camera numbers and returns
+    a `CameraFrame` with one image per camera.
+  - `calibration.yaml` lists `time_offset` first, and the names of further units start with `u1_`, `u2_`, ...
 - **Cleanup, output unchanged** (byte-identical trajectories on EuRoC and TUM-VI):
   - The tracker switches that every shipped config had on are gone and the features are always on:
     `tracker.motion_prior.enabled`, `tracker.motion_prior.gate`, `tracker.grid.by_information` and

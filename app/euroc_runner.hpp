@@ -31,7 +31,7 @@ namespace ekf_vio {
 // Runs the filter over one sequence and writes the trajectory (euroc_traj.csv) and the logs asked
 // for in the options.
 //
-// Frames are tracked as they arrive (onStereo) and handed to the sequencer, which runs the filter
+// Frames are tracked as they arrive (onFrame) and handed to the sequencer, which runs the filter
 // update at the exposure time, image stamp + estimated time offset, between IMU samples
 // (updateFilter).  Until the filter has started, the frames and readings go to the initialisers
 // instead.
@@ -55,16 +55,16 @@ class EurocRunner {
     cv::Mat left;   // empty unless shown in Rerun
     cv::Mat right;  // empty unless shown in Rerun with --debug
     Milliseconds track{};
-    StereoTracker::TrackStats track_stats;
+    StereoTracker::TrackStats track_stats;  // of the first unit, like the images
     std::vector<StereoTracker::PointDiagnostic> point_diagnostics;
   };
 
   void createInitializers();
 
   void onImu(const ImuData& imu);
-  void onStereo(const StereoImages& images);
+  void onFrame(const CameraFrame& images);
   // Front end: the current rig and the motion prior, then track
-  [[nodiscard]] PendingFrame trackFrame(const StereoImages& images);
+  [[nodiscard]] PendingFrame trackFrame(const CameraFrame& images);
   void updateFilter(PendingFrame&& frame, double exposure_time);
 
   // Initialisation: each starts the filter when it can.
@@ -85,16 +85,17 @@ class EurocRunner {
   const EurocReader& reader_;
   std::shared_ptr<spdlog::logger> log_;
 
-  StereoRig rig_;  // calibrated pair of the config; the estimator refines its own copy
+  CameraRig rig_;  // calibrated cameras of the config; the estimator refines its own copy
 
   SchmidtMsckf estimator_;
-  StereoTracker tracker_;
+  std::vector<StereoTracker> trackers_;  // one per unit of the rig
   MotionPriorSource motion_prior_;
   Sequencer<PendingFrame> sequencer_;
 
   bool started_ = false;
   std::optional<StaticInitializer> static_init_;
   std::optional<DynamicStart> dynamic_init_;
+  int dynamic_unit_ = 0;  // the stereo pair it uses
   StaticInitializer::Status static_status_ = StaticInitializer::Status::kAccepted;  // last logged
   int dynamic_attempts_ = 0;
   ImuData last_imu_{};
@@ -114,8 +115,10 @@ class EurocRunner {
     long tracked_frames = 0;
     long features = 0;
     long stereo_features = 0;
-    long prior_frames = 0;      // tracked with a motion prior
-    long ransac_fallbacks = 0;  // frames whose tracks did not pass the prior's gate
+    // Summed over the units, so `views` is the number of frames times the number of units
+    long views = 0;
+    long prior_views = 0;       // tracked with a motion prior
+    long ransac_fallbacks = 0;  // views whose tracks did not pass the prior's gate
     long lk_fallbacks = 0;      // points tracked again without the prior
   } totals_;
 };

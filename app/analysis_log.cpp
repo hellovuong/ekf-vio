@@ -11,17 +11,37 @@
 #include <iomanip>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace ekf_vio {
 
 namespace {
 
-// Names of the calibration states in the order of msckf::kCalib*
-constexpr std::array<const char*, msckf::kCalibDim> kCalibNames = {
-    "th_ci_x", "th_ci_y", "th_ci_z", "p_ci_x", "p_ci_y", "p_ci_z", "th_s_x", "th_s_y",
-    "th_s_z",  "p_s_x",   "p_s_y",   "p_s_z",  "t_d",    "fx0",    "fy0",    "cx0",
-    "cy0",     "k10",     "k20",     "k30",    "k40",    "fx1",    "fy1",    "cx1",
-    "cy1",     "k11",     "k21",     "k31",    "k41"};
+// Prefix of the names of a camera unit: none for the first, "u1_" for the second, ...
+std::string unitPrefix(std::size_t unit) {
+  return unit == 0 ? "" : fmt::format("u{}_", unit);
+}
+
+// Names of the calibration states in the order of the filter
+std::vector<std::string> calibrationNames(const msckf::CalibLayout& layout) {
+  std::vector<std::string> names(static_cast<std::size_t>(layout.dim));
+  names[static_cast<std::size_t>(layout.td)] = "t_d";
+  for (std::size_t i = 0; i < layout.units.size(); ++i) {
+    const auto set = [&](int start, const std::vector<std::string>& block) {
+      if (start < 0) return;  // no right camera
+      for (std::size_t k = 0; k < block.size(); ++k)
+        names[static_cast<std::size_t>(start) + k] = unitPrefix(i) + block[k];
+    };
+    const auto& u = layout.units[i];
+    set(u.theta_ci, {"th_ci_x", "th_ci_y", "th_ci_z"});
+    set(u.p_ci, {"p_ci_x", "p_ci_y", "p_ci_z"});
+    set(u.theta_s, {"th_s_x", "th_s_y", "th_s_z"});
+    set(u.p_s, {"p_s_x", "p_s_y", "p_s_z"});
+    set(u.xi0, {"fx0", "fy0", "cx0", "cy0", "k10", "k20", "k30", "k40"});
+    set(u.xi1, {"fx1", "fy1", "cx1", "cy1", "k11", "k21", "k31", "k41"});
+  }
+  return names;
+}
 // IMU intrinsics: off-diagonal gyro (row, column), lower-triangular accelerometer, then the
 // accelerometer bias temperature slope [m/s²/K]
 constexpr std::array<const char*, IMU_INTRINSICS_DIM> kImuIntrinsicsNames = {
@@ -51,11 +71,11 @@ AnalysisLog::AnalysisLog(const std::string& dir, const SchmidtMsckf& est) {
   // Calibration states: estimate minus prior mean, then the standard deviation
   const auto columns = [this](const auto& names) {
     for (const char* prefix : {",c_", ",sd_"}) {
-      for (const char* name : names)
+      for (const auto& name : names)
         state_ << prefix << name;
     }
   };
-  if (est.calibrationDim() > 0) columns(kCalibNames);
+  if (est.calibrationDim() > 0) columns(calibrationNames(est.calibrationLayout()));
   if (est.imuIntrinsicsDim() > 0) columns(kImuIntrinsicsNames);
   state_ << "\n";
   tracks_ << "# t,id,observations,outcome,rms_rejected,u,v,depth,rms,gamma,dof,promoted,"
@@ -143,7 +163,6 @@ void StartEvaluationLog::write(const DynamicStart::Attempt& attempt, double solv
 
 void writeCalibration(const std::string& path, const SchmidtMsckf& est) {
   std::ofstream f(path);
-  const StereoRig& rig = est.rig();
   const Eigen::VectorXd sd = est.calibrationCovariance().diagonal().cwiseSqrt();
   const Eigen::VectorXd off = est.calibrationOffset();
   const auto vec = [&](const Eigen::VectorXd& v) {
@@ -162,15 +181,20 @@ void writeCalibration(const std::string& path, const SchmidtMsckf& est) {
     return vec(v);
   };
   f << "# Online calibration at the end of the run (ekf_vio euroc_runner)\n";
-  f << "T_c0_imu: " << mat(rig.T_c0_i) << "\n";
-  f << "T_c1_c0: " << mat(rig.T_c1_c0) << "\n";
   f << "time_offset: " << std::setprecision(10) << est.timeOffset() << "\n";
-  f << "intrinsics0: " << vec(rig.cam0.intrinsics()) << "\n";
-  f << "intrinsics1: " << vec(rig.cam1.intrinsics()) << "\n";
+  for (int i = 0; i < est.cameras().size(); ++i) {
+    const StereoRig& rig = est.rig(i);
+    const std::string prefix = unitPrefix(static_cast<std::size_t>(i));
+    f << prefix << "T_c0_imu: " << mat(rig.T_c0_i) << "\n";
+    if (rig.has_right) f << prefix << "T_c1_c0: " << mat(rig.T_c1_c0) << "\n";
+    f << prefix << "intrinsics0: " << vec(rig.cam0.intrinsics()) << "\n";
+    if (rig.has_right) f << prefix << "intrinsics1: " << vec(rig.cam1.intrinsics()) << "\n";
+  }
   f << "# Estimate minus prior mean and standard deviation, in the filter's error-state order\n";
   f << "names: [";
-  for (std::size_t i = 0; i < kCalibNames.size(); ++i)
-    f << (i > 0 ? ", " : "") << kCalibNames[i];
+  const auto names = calibrationNames(est.calibrationLayout());
+  for (std::size_t i = 0; i < names.size(); ++i)
+    f << (i > 0 ? ", " : "") << names[i];
   f << "]\n";
   f << "offset: " << vec(off) << "\n";
   f << "sigma: " << vec(sd) << "\n";

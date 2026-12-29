@@ -26,6 +26,7 @@ namespace ekf_vio {
 //    (b) Stereo pairs   : left ↔ right  along the epipolar curve of the rig (guided_matcher.hpp)
 //  and adds new corners in every frame, spread over the image by a grid.
 //
+//  Tracks one unit of the rig (CameraRig).  A unit without a right camera gives left-only features.
 //  Works on the raw images; the camera models of the rig hold the distortion.
 //
 //  Output: vector<Feature> with stereo pixel coords + triangulated 3-D point
@@ -89,11 +90,13 @@ class StereoTracker {
     } reference;
   };
 
-  // `rig` is the calibrated pair; its left camera sets where corners are detected
-  StereoTracker(StereoRig rig, const Params& p);
+  // `rig` is the calibrated unit; its left camera sets where corners are detected.  It is unit
+  // number `unit` of `units`: its features carry that number and the ids unit, unit + units,
+  // unit + 2 units, ..., so that ids are unique over the rig.
+  StereoTracker(StereoRig rig, const Params& p, int unit = 0, int units = 1);
 
-  // Feed a new stereo pair.  Returns tracked + triangulated features.
-  // Call this at camera rate.
+  // Feed a new frame (img_right is not used without a right camera).  Returns tracked +
+  // triangulated features. Call this at camera rate.
   std::vector<Feature> track(const cv::Mat& img_left, const cv::Mat& img_right);
 
   // Counters of the last track() call.  Every point ends in exactly one bin:
@@ -231,7 +234,9 @@ class StereoTracker {
   double prior_rate_ = 0.0;  // |ω| of the prior [rad/s], 0 if unknown
   std::vector<cv::Point2f> prev_pts_;
   std::vector<int> prev_ids_;  // persistent feature IDs (parallel to prev_pts_)
+  int unit_ = 0;
   int next_id_ = 0;
+  int id_step_ = 1;
   TrackStats stats_;
   bool diagnostics_enabled_ = false;
   std::vector<PointDiagnostic> diagnostics_;

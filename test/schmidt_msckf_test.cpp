@@ -679,6 +679,71 @@ TEST(SchmidtMsckfTest, SimulatorConsistency) {
   EXPECT_LT(rmse_pos, 0.1);
 }
 
+// Two single cameras back to back, as on the Hilti 2026 rig: no stereo, the scale comes from the
+// IMU.  From 4 s to 8 s the front camera is blind.  The error of the filter with both cameras must
+// stay consistent through it, and be smaller than with the front camera alone.
+TEST(SchmidtMsckfTest, BackCameraCarriesTheFilterWhileTheFrontIsBlind) {
+  constexpr int runs = 4;
+  const ekf_vio::CameraRig all = sim::multiCameraRig(false);
+  const ekf_vio::CameraRig both({all.unit(0), all.unit(2)});
+  const ImuMat P0 = ImuMat::Identity() * 1e-6;
+  const Eigen::LLT<ImuMat> L0(P0);
+  double nees_pos = 0.0;
+  double nees_ori = 0.0;
+  int samples = 0;
+  std::array<double, 2> se{};  // front only, both
+  for (unsigned run = 0; run < runs; ++run) {
+    for (const bool use_back : {false, true}) {
+      sim::SimConfig cfg;
+      cfg.motion = sim::Motion::kRich;
+      sim::VioSimulator simu(cfg, sim::defaultCamera(), 4000U + run);
+      ekf_vio::SchmidtMsckf::Params params;
+      params.sigma_pixel = cfg.sigma_pixel;
+      ekf_vio::SchmidtMsckf filter(both, params);
+      std::mt19937 rng(700U + run);
+      std::normal_distribution<double> nd(0.0, 1.0);
+      const ImuVec e0 = L0.matrixL() * ImuVec::NullaryExpr([&] { return nd(rng); });
+      const ekf_vio::ImuState truth0 = simu.truth(0.0);
+      ekf_vio::ImuState x0 = truth0;
+      x0.T_wb = Sophus::SE3d(truth0.T_wb.so3() * Sophus::SO3d::exp(-e0.segment<3>(6)),
+                             truth0.T_wb.translation() - e0.segment<3>(0));
+      x0.v -= e0.segment<3>(3);
+      x0.b_g -= e0.segment<3>(9);
+      x0.b_a -= e0.segment<3>(12);
+      x0.s_g -= e0.segment<3>(15);
+      filter.initialize(x0, P0);
+      const double dt = simu.imuDt();
+      (void)simu.imu(0.0);
+      for (int k = 1; k <= 1600; ++k) {
+        const double t = k * dt;
+        filter.predict(simu.imu(t), dt);
+        if (k % 10 != 0) continue;
+        auto features = simu.rigFeatures(t, both, 0.0);
+        std::erase_if(features,
+                      [&](const ekf_vio::Feature& f) { return f.unit == 0 ? t > 4.0 : !use_back; });
+        filter.update(features);
+        const auto e = sim::errorState(filter.state(), simu.truth(t));
+        if (k == 1600) se[use_back ? 1 : 0] += e.segment<3>(0).squaredNorm();
+        if (!use_back) continue;
+        nees_pos += sim::nees(e, filter.imuCovariance(), 0, 3);
+        nees_ori += sim::nees(e, filter.imuCovariance(), 6, 3);
+        ++samples;
+      }
+    }
+  }
+  RecordProperty("anees_pos", std::to_string(nees_pos / samples));
+  RecordProperty("anees_ori", std::to_string(nees_ori / samples));
+  RecordProperty("rmse_front", std::to_string(std::sqrt(se[0] / runs)));
+  RecordProperty("rmse_both", std::to_string(std::sqrt(se[1] / runs)));
+  // 95 % band of χ²(4·3)/4, as above
+  EXPECT_GT(nees_pos / samples, 1.10);
+  EXPECT_LT(nees_pos / samples, 5.84);
+  EXPECT_GT(nees_ori / samples, 1.10);
+  EXPECT_LT(nees_ori / samples, 5.84);
+  EXPECT_LT(std::sqrt(se[1] / runs), 0.1);
+  EXPECT_LT(se[1], 0.25 * se[0]);
+}
+
 // A constant gyro scale error must end up in s_g, from a zero initial guess.
 TEST(SchmidtMsckfTest, EstimatesGyroScale) {
   sim::SimConfig cfg;
@@ -1382,13 +1447,14 @@ struct ContractRun {
 
 // A simulated run with the recorder on.  Every step is checked as it happens,
 // so the run needs no memory for the matrices.
-ContractRun runContract(const ekf_vio::SchmidtMsckf::Params& params, unsigned seed,
-                        double duration) {
+// With `cameras` the filter has that rig instead of the default pair.
+ContractRun runContract(const ekf_vio::SchmidtMsckf::Params& params, unsigned seed, double duration,
+                        const std::optional<ekf_vio::CameraRig>& cameras = std::nullopt) {
   ContractRun out;
   sim::SimConfig cfg;
   cfg.duration = duration;
   sim::VioSimulator simu(cfg, sim::defaultCamera(), seed);
-  ekf_vio::SchmidtMsckf filter(simu.camera(), params);
+  ekf_vio::SchmidtMsckf filter(cameras.value_or(rigOf(simu.camera())), params);
   filter.setDiagnostics(true);
   filter.setLinearizationRecorder([&](const Step& s) {
     ++out.steps;
@@ -1420,7 +1486,7 @@ ContractRun runContract(const ekf_vio::SchmidtMsckf::Params& params, unsigned se
     filter.predict(simu.imu(k * dt), dt);
     if (filter.linearizationView().dim() != filter.covariance().rows()) ++out.layout_mismatches;
     if (k % 10 != 0) continue;
-    filter.update(simu.stereoFeatures(k * dt));
+    filter.update(cameras ? simu.rigFeatures(k * dt, *cameras, 0.0) : simu.stereoFeatures(k * dt));
     if (filter.linearizationView().dim() != filter.covariance().rows()) ++out.layout_mismatches;
     out.pair_tracks += filter.lastStats().pair_tracks_accepted;
     for (const auto& d : filter.lastLandmarkDiagnostics()) {
@@ -1478,6 +1544,18 @@ TEST(FirstEstimateContractTest, HoldsWithCalibrationAndImuIntrinsics) {
     EXPECT_GT(run.max_dim, ERR_DIM + ekf_vio::IMU_INTRINSICS_DIM + msckf::kCalibDim);
     expectContract(run);
   }
+}
+
+// A stereo pair and three single cameras, with the calibration of all five cameras in P: each unit
+// has its own extrinsics, which multiply N from the left only.
+TEST(FirstEstimateContractTest, HoldsWithSeveralCameraUnits) {
+  ekf_vio::SchmidtMsckf::Params params;
+  auto& c = params.calibration;
+  c.imu_extrinsics = c.stereo_extrinsics = c.time_offset =
+      ekf_vio::SchmidtMsckf::CalibMode::kEstimate;
+  const ContractRun run = runContract(params, 9U, 10.0, sim::multiCameraRig());
+  EXPECT_GT(run.max_dim, ERR_DIM + 1 + (14 * 5));
+  expectContract(run);
 }
 
 // The view itself: N has the documented rows, and zero rows where the contract says so

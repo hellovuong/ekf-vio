@@ -31,6 +31,10 @@ namespace ekf_vio {
 //    x_I = [p, v, R, b_g, b_a, s_g]      error state 18 (see types.hpp)
 //    π_i = (p_i, R_i) cloned IMU poses,  error state [δp_i; δθ_i] (6 each)
 //    f_j = world point of a long-lived feature, error state δp_f (3 each)
+//  The cameras form a CameraRig: units of one camera or a stereo pair, exposed together.  Each
+//  observation carries its unit, which gives the camera models and extrinsics of its rows; the
+//  window, the gates and the update are common to all units.
+//
 //  Active states A = [x_I; π] are corrected; landmarks L are consider states
 //  with Kalman gain 0.  Covariance P is (18 + 6N + 3M)².
 //
@@ -69,7 +73,7 @@ namespace ekf_vio {
 //    IMU θ                    [ 0 | R̄ᵀĝ ]                   at every predict step
 //    IMU b_g, b_a, s_g        0                           none (see (*))
 //    IMU intrinsics m_g, d_a  0                           none (see (*))
-//    calibration (29)         0                           none: current estimates
+//    calibration (CalibLayout) 0                          none: current estimates
 //    clone (p_i, θ_i)         as IMU p, θ at T̄_i          Clone::pose.first, set at cloning
 //                                                         from imu_.first
 //    landmark p_f             [ I | ĝ×p̄_f ]               Landmark::point.first, the triangulated
@@ -109,7 +113,7 @@ class SchmidtMsckf {
   enum class StateBlock : std::uint8_t {
     kImu,            // p, v, θ, b_g, b_a, s_g (ERR_DIM)
     kImuIntrinsics,  // m_g, d_a, k_a (0 or IMU_INTRINSICS_DIM)
-    kCalibration,    // camera rig and time offset (0 or msckf::kCalibDim)
+    kCalibration,    // camera rig and time offset (0 or CalibLayout::dim)
     kClone,          // 6 per clone
     kLandmark,       // 3 per Schmidt landmark
   };
@@ -122,8 +126,9 @@ class SchmidtMsckf {
   //              but the update never changes it (Schmidt, like the landmarks);
   //   kEstimate  a state corrected by the updates.
   // Calibration states have no process noise, so a direction the motion does not excite keeps
-  // its prior.  If any block is not fixed, P holds all 29 calibration states after the IMU
-  // block (fixed blocks then have zero variance); otherwise P keeps the layout without them.
+  // its prior.  If any block is not fixed, P holds the calibration states of all cameras after
+  // the IMU block (msckf::CalibLayout; fixed blocks then have zero variance); otherwise P keeps the
+  // layout without them.  The modes and the priors are the same for every unit.
   enum class CalibMode : std::uint8_t { kFixed, kConsider, kEstimate };
   struct CalibrationParams {
     CalibMode imu_extrinsics = CalibMode::kFixed;     // left camera ← IMU: θ_CI, p_CI
@@ -197,8 +202,11 @@ class SchmidtMsckf {
   // Throws std::invalid_argument if min_track_length < 2, max_keyframes < 1,
   // max_landmarks < 0, sigma_pixel <= 0, gate_rms_px < 0, shift_gate_min_range < 0,
   // shift_gate_sigmas <= 0, shift_gate_noise_px <= 0, min_update_tracks < 0,
-  // keyframe_min_overlap outside [0, 1], keyframe_min_parallax <= 0 or keyframe_max_interval <= 0.
-  SchmidtMsckf(StereoRig rig, const Params& params);
+  // keyframe_min_overlap outside [0, 1], keyframe_min_parallax <= 0, keyframe_max_interval <= 0 or
+  // a rig without a camera.
+  SchmidtMsckf(CameraRig rig, const Params& params);
+  SchmidtMsckf(StereoRig rig, const Params& params)
+      : SchmidtMsckf(CameraRig(std::move(rig)), params) {}
 
   // Set the initial IMU state and its 18×18 covariance; clears the window.
   void initialize(const ImuState& x0, const ImuMat& P0);
@@ -206,8 +214,8 @@ class SchmidtMsckf {
   // Propagate with one IMU reading over dt [s] (see ImuPropagator).
   void predict(const ImuData& imu, double dt);
 
-  // Process one stereo frame of tracked features (call after predicting to
-  // the image time).
+  // Process the tracked features of all units in one frame (call after predicting to the image
+  // time).  Feature ids must be unique over the units.
   void update(const std::vector<Feature>& features);
 
   [[nodiscard]] const ImuState& state() const { return imu_.value; }
@@ -240,11 +248,15 @@ class SchmidtMsckf {
   }
 
   // Current calibration: the rig and the time offset (the config values while fixed)
-  [[nodiscard]] const StereoRig& rig() const { return rig_; }
+  [[nodiscard]] const CameraRig& cameras() const { return rig_; }
+  // One unit of it
+  [[nodiscard]] const StereoRig& rig(int unit = 0) const { return rig_.unit(unit); }
   [[nodiscard]] double timeOffset() const { return td_; }
   // The rig the filter started from (prior mean)
-  [[nodiscard]] const StereoRig& priorRig() const { return rig0_; }
-  // Number of calibration states in P (0 or msckf::kCalibDim)
+  [[nodiscard]] const StereoRig& priorRig(int unit = 0) const { return rig0_.unit(unit); }
+  // Order of the calibration states
+  [[nodiscard]] const msckf::CalibLayout& calibrationLayout() const { return layout_; }
+  // Number of calibration states in P (0 or calibrationLayout().dim)
   [[nodiscard]] int calibrationDim() const { return static_cast<int>(calib_dim_); }
   // IMU temperature that k_a is defined against [°C] (NaN before the first one)
   [[nodiscard]] double temperatureReference() const { return propagator_.temperatureReference(); }
@@ -255,8 +267,8 @@ class SchmidtMsckf {
     if (imu_intr_dim_ == 0) return Eigen::MatrixXd::Zero(IMU_INTRINSICS_DIM, IMU_INTRINSICS_DIM);
     return P_.block(kImuIntrinsicsStart, kImuIntrinsicsStart, imu_intr_dim_, imu_intr_dim_);
   }
-  // Covariance of the calibration states (kCalibDim², zero if none are in P), in the order
-  // [θ_CI, p_CI, θ_S, p_S, t_d, ξ₀, ξ₁]
+  // Covariance of the calibration states (dim², zero if none are in P), in the order of
+  // calibrationLayout()
   [[nodiscard]] Eigen::MatrixXd calibrationCovariance() const;
   // Calibration error state of the current estimate against the prior mean, same order
   [[nodiscard]] Eigen::VectorXd calibrationOffset() const;
@@ -304,6 +316,7 @@ class SchmidtMsckf {
   };
   struct TrackDiagnostic {
     int feature_id = 0;
+    int unit = 0;  // of the last observation
     int observations = 0;
     TrackOutcome outcome = TrackOutcome::kTooShort;
     double gamma = 0.0;  // normalised innovation², 0 if the gate was not reached
@@ -326,6 +339,7 @@ class SchmidtMsckf {
   };
   struct LandmarkDiagnostic {
     int feature_id = 0;
+    int unit = 0;
     LandmarkOutcome outcome = LandmarkOutcome::kBehindCamera;
     double gamma = 0.0;                                  // normalised innovation² (4 or 2 dof)
     Eigen::Vector2d pixel = Eigen::Vector2d::Zero();     // observation (left image)
@@ -382,13 +396,18 @@ class SchmidtMsckf {
     Estimate<Sophus::SE3d> pose;  // T_wb; first: the predicted pose at cloning
     double time = 0.0;            // [s] since initialize()
     bool keyframe = false;
-    std::unordered_map<int, Eigen::Vector3d> points;  // feature id → stereo point p_c
+    struct Point {
+      Eigen::Vector3d p_c;  // in the left camera of its unit
+      int unit = 0;
+    };
+    std::unordered_map<int, Point> points;  // by feature id
   };
   struct TrackObs {
     int clone_id = 0;
     Eigen::Vector4d z;    // [u_l, v_l, u_r, v_r]
     bool stereo = true;   // false: left only, z.tail<2>() unused
     Eigen::Vector3d p_c;  // stereo-triangulated point (triangulation seed)
+    int unit = 0;
   };
   using Track = std::vector<TrackObs>;
   struct Landmark {
@@ -450,8 +469,8 @@ class SchmidtMsckf {
                      TrackDiagnostic& diag);
   // Residual of landmark j seen from the newest clone; false if rejected.
   // diag receives the outcome.
-  bool landmarkResidual(int j, const Eigen::Vector4d& z, bool stereo, LandmarkResidual& res,
-                        LandmarkDiagnostic& diag);
+  bool landmarkResidual(int j, const Eigen::Vector4d& z, bool stereo, int unit,
+                        LandmarkResidual& res, LandmarkDiagnostic& diag);
   void applyUpdate(const std::vector<TrackResidual>& tracks,
                    const std::vector<LandmarkResidual>& landmarks);
   // Insert a block of `size` states at `pos` with cross-covariance rows C
@@ -462,12 +481,13 @@ class SchmidtMsckf {
   void record(LinearizationStep::Kind kind, StateBlock block, Eigen::MatrixXd M,
               LinearizationView before, bool keyframe = false) const;
 
-  StereoRig rig_;
-  StereoRig rig0_;                      // prior mean
+  CameraRig rig_;
+  CameraRig rig0_;                      // prior mean
+  msckf::CalibLayout layout_;           // order of the calibration states
   double td_ = 0.0;                     // camera-IMU time offset t_d [s]
   Eigen::Index imu_intr_dim_ = 0;       // IMU intrinsics states in P: 0 or IMU_INTRINSICS_DIM
   Eigen::Index calib_start_ = ERR_DIM;  // first column of the camera calibration block
-  Eigen::Index calib_dim_ = 0;          // calibration states in P: 0 or kCalibDim
+  Eigen::Index calib_dim_ = 0;          // calibration states in P: 0 or layout_.dim
   Eigen::Index fixed_dim_ = ERR_DIM;    // IMU block + IMU intrinsics + calibration block
   bool imu_intr_active_ = false;        // IMU intrinsics corrected by updates (estimate mode)
   std::vector<bool> calib_active_;      // per calibration state: corrected by updates

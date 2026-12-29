@@ -265,6 +265,34 @@ TEST(StereoTrackerTest, KeepsFeatureIdsAcrossFrames) {
   EXPECT_GT(overlap, static_cast<int>(0.8 * denom));
 }
 
+// A unit without a right camera: left-only features, no right image needed, the same corners as the
+// left camera of the pair.  The ids of unit 1 of 3 are 1, 4, 7, ...
+TEST(StereoTrackerTest, SingleCameraUnit) {
+  const ekf_vio::StereoRig pair = makeCamera();
+  cv::Mat left;
+  cv::Mat right;
+  makeShiftedStereoPair(640, 480, 12, left, right);
+  ekf_vio::StereoTracker::Params params;
+  params.max_features = 80;
+  ekf_vio::StereoTracker stereo(pair, params);
+  ekf_vio::StereoTracker single(ekf_vio::StereoRig::single(pair.cam0, pair.T_c0_i), params, 1, 3);
+  const auto of_pair = stereo.track(left, right);
+  ASSERT_GT(of_pair.size(), 30u);
+  for (int frame = 0; frame < 2; ++frame) {
+    const auto features = single.track(left, cv::Mat());
+    ASSERT_EQ(features.size(), of_pair.size());
+    EXPECT_EQ(single.lastStats().mono, single.lastStats().output);
+    for (std::size_t i = 0; i < features.size(); ++i) {
+      EXPECT_FALSE(features[i].stereo);
+      EXPECT_EQ(features[i].unit, 1);
+      EXPECT_EQ(features[i].id, 1 + (3 * static_cast<int>(i)));
+      if (frame == 0) {
+        EXPECT_EQ(features[i].u_l, of_pair[i].u_l);
+      }
+    }
+  }
+}
+
 // Every point ends in exactly one bin, the per-point diagnostics agree with
 // the counters, and enabling them does not change the output.
 TEST(StereoTrackerTest, DiagnosticsAccountForEveryPoint) {

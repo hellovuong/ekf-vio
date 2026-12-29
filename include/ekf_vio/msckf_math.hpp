@@ -103,7 +103,8 @@ double chi2Quantile95(int dof);
 //  and R_CI, R_S multiply from the left, and the calibration states have zero rows in N.
 // ===========================================================================
 
-// Calibration columns of the measurement Jacobian, in the order of the filter state:
+// Calibration columns of the measurement Jacobian of one unit.  They are also the order in the
+// filter state when the rig is one stereo pair (CalibLayout):
 //   [δθ_CI (3), δp_CI (3), δθ_S (3), δp_S (3), δt_d (1), δξ₀ (8), δξ₁ (8)]
 // The time offset has no measurement column (it enters at cloning) and is kept for the layout.
 constexpr int kCalibDim = 29;
@@ -114,6 +115,30 @@ constexpr int kCalibPS = 9;
 constexpr int kCalibTd = 12;
 constexpr int kCalibXi0 = 13;
 constexpr int kCalibXi1 = 21;
+
+// Where the calibration states of each unit sit in the calibration block of the filter.  The first
+// unit has the columns above, the time offset that all cameras share included; the others follow
+// without a time offset.  A single camera leaves out the blocks of the right camera, so a unit
+// takes 14 states per camera:
+//   dim = 1 + 14 · (number of cameras)
+struct CalibLayout {
+  struct Unit {
+    int theta_ci = 0;
+    int p_ci = 0;
+    int theta_s = -1;  // −1: no right camera
+    int p_s = -1;
+    int xi0 = 0;
+    int xi1 = -1;
+  };
+  std::vector<Unit> units;
+  int td = 0;
+  int dim = 0;
+
+  CalibLayout() = default;
+  explicit CalibLayout(const CameraRig& rig);
+  // Copy the columns H_unit (rows × kCalibDim, from linearizeRig) of unit u into H (rows × dim)
+  void scatter(int u, const Eigen::MatrixXd& H_unit, Eigen::Ref<Eigen::MatrixXd> H) const;
+};
 
 // Rows of an observation: 4 for stereo, 2 for left only.
 constexpr int observationRows(bool stereo) {
@@ -135,15 +160,16 @@ struct RigObservation {
   Sophus::SE3d T_wb;  // pose of the clone that observed the feature
   Eigen::Vector4d z;  // [u_l, v_l, u_r, v_r]; the last two unused if !stereo
   bool stereo = true;
+  int unit = 0;  // the unit of the rig that observed it
 };
 
 // Gauss-Newton triangulation in inverse-depth form anchored at the left camera of the first
-// observation, p_A = (1/ρ) [α, β, 1], over all rows of all observations.  The projection of
+// observation's unit, p_A = (1/ρ) [α, β, 1], over all rows of all observations.  The projection of
 // either model is invariant to the scale 1/ρ, so each row is π(R [α, β, 1] + ρ t).
 //   p_c_init: point in the anchor camera used as initial guess.
 // Returns the world point, or nothing if it is badly conditioned, outside the depth limits in an
 // observing camera, or does not fit the observations.
-[[nodiscard]] std::optional<Eigen::Vector3d> triangulateRig(const StereoRig& rig,
+[[nodiscard]] std::optional<Eigen::Vector3d> triangulateRig(const CameraRig& rig,
                                                             const std::vector<RigObservation>& obs,
                                                             const Eigen::Vector3d& p_c_init,
                                                             const TriangulationParams& params);

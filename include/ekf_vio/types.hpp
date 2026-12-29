@@ -57,13 +57,14 @@ struct ImuData {
   double temperature = std::numeric_limits<double>::quiet_NaN();
 };
 
-// A triangulated stereo feature (left-camera frame)
+// A tracked feature of one camera unit (CameraRig) in one frame
 struct Feature {
-  int id;
+  int id;               // unique over all units
   double u_l, v_l;      // left  pixel
   double u_r, v_r;      // right pixel
   Eigen::Vector3d p_c;  // 3-D point in left-camera frame (after triangulation)
   bool stereo = true;   // false: seen by the left camera only, u_r and v_r unused
+  int unit = 0;         // the unit whose cameras see it
 };
 
 // Default gravity magnitude; a config can set its own (imu.gravity, TUM-VI 9.8077)

@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <utility>
 
 namespace ekf_vio {
 
@@ -63,7 +64,8 @@ std::vector<CsvRow> readCsv(const std::string& path, std::size_t min_fields) {
 
 }  // namespace
 
-EurocReader::EurocReader(const std::string& sequence_path) {
+EurocReader::EurocReader(const std::string& sequence_path, std::vector<int> cameras)
+    : cameras_(std::move(cameras)) {
   const fs::path p(sequence_path);
   base_path_ = (fs::exists(p / "mav0") ? p / "mav0" : p).string();
 }
@@ -73,18 +75,21 @@ std::expected<void, std::string> EurocReader::load() {
   if (imu_data_.empty()) return std::unexpected("no IMU data in " + base_path_);
   loadTemperature();
 
-  const CameraEntries cam0 = loadCamera("cam0");
-  const CameraEntries cam1 = loadCamera("cam1");
-  if (cam0.empty() || cam1.empty()) {
-    return std::unexpected(std::string("no images listed for ") + (cam0.empty() ? "cam0" : "cam1"));
+  std::vector<CameraEntries> cameras;
+  for (const int i : cameras_) {
+    const std::string name = "cam" + std::to_string(i);
+    cameras.push_back(loadCamera(name));
+    if (cameras.back().empty()) return std::unexpected("no images listed for " + name);
   }
-  pairCameras(cam0, cam1);
-  if (stereo_.empty()) return std::unexpected("no cam0 and cam1 images with the same timestamp");
+  if (cameras.empty()) return std::unexpected("no camera to read");
+  matchCameras(cameras);
+  if (frames_.empty()) return std::unexpected("no images of all cameras with the same timestamp");
 
   loadGroundTruth();
   buildTimeline();
-  get_logger()->info("Loaded: {} IMU, {} stereo, {} GT, {} total events", imu_data_.size(),
-                     stereo_.size(), ground_truth_.size(), events_.size());
+  get_logger()->info("Loaded: {} IMU, {} frames of {} cameras, {} GT, {} total events",
+                     imu_data_.size(), frames_.size(), cameras_.size(), ground_truth_.size(),
+                     events_.size());
   return {};
 }
 
@@ -132,22 +137,26 @@ EurocReader::CameraEntries EurocReader::loadCamera(const std::string& name) cons
   return entries;
 }
 
-// Pair cam0 and cam1 by timestamp, not by row: rows shift when one stream is truncated or has a
-// dropped frame.
-void EurocReader::pairCameras(const CameraEntries& cam0, const CameraEntries& cam1) {
+// Match the images by timestamp, not by row: rows shift when one stream is truncated or has a
+// dropped frame.  A frame needs an image of every camera.
+void EurocReader::matchCameras(const std::vector<CameraEntries>& cameras) {
   constexpr double kSyncTolerance = 1e-4;  // s
-  auto right = cam1.begin();
-  for (const auto& [t, path] : cam0) {
-    while (right != cam1.end() && right->first < t - kSyncTolerance)
-      ++right;
-    if (right != cam1.end() && std::abs(right->first - t) <= kSyncTolerance) {
-      stereo_.push_back({.timestamp = t, .left = path, .right = right->second});
-      ++right;
+  std::vector<std::size_t> next(cameras.size(), 0);
+  for (const auto& [t, path] : cameras.front()) {
+    FrameEntry frame{.timestamp = t, .paths = {path}};
+    for (std::size_t c = 1; c < cameras.size(); ++c) {
+      const CameraEntries& entries = cameras[c];
+      std::size_t& i = next[c];
+      while (i < entries.size() && entries[i].first < t - kSyncTolerance)
+        ++i;
+      if (i < entries.size() && std::abs(entries[i].first - t) <= kSyncTolerance)
+        frame.paths.push_back(entries[i].second);
     }
+    if (frame.paths.size() == cameras.size()) frames_.push_back(std::move(frame));
   }
-  if (stereo_.size() < cam0.size()) {
-    get_logger()->warn("Dropped {} cam0 frames with no matching cam1 timestamp",
-                       cam0.size() - stereo_.size());
+  if (frames_.size() < cameras.front().size()) {
+    get_logger()->warn("Dropped {} cam{} frames without an image of every other camera",
+                       cameras.front().size() - frames_.size(), cameras_.front());
   }
 }
 
@@ -166,25 +175,28 @@ void EurocReader::loadGroundTruth() {
 }
 
 void EurocReader::buildTimeline() {
-  events_.reserve(imu_data_.size() + stereo_.size());
+  events_.reserve(imu_data_.size() + frames_.size());
   for (std::size_t i = 0; i < imu_data_.size(); ++i)
     events_.push_back({.type = Event::Type::kImu, .index = i});
-  for (std::size_t i = 0; i < stereo_.size(); ++i)
-    events_.push_back({.type = Event::Type::kStereo, .index = i});
+  for (std::size_t i = 0; i < frames_.size(); ++i)
+    events_.push_back({.type = Event::Type::kFrame, .index = i});
   std::ranges::sort(events_, {}, [this](const Event& e) {
-    return e.type == Event::Type::kImu ? imu_data_[e.index].timestamp : stereo_[e.index].timestamp;
+    return e.type == Event::Type::kImu ? imu_data_[e.index].timestamp : frames_[e.index].timestamp;
   });
 }
 
-StereoImages EurocReader::loadStereo(std::size_t index) const {
+CameraFrame EurocReader::loadFrame(std::size_t index) const {
   EASY_FUNCTION(profiler::colors::Grey);
-  const StereoEntry& entry = stereo_.at(index);
+  const FrameEntry& entry = frames_.at(index);
   const auto read = [](const std::string& path) {
     cv::Mat image = cv::imread(path, cv::IMREAD_GRAYSCALE);
     if (image.empty()) get_logger()->warn("Failed to load image: {}", path);
     return image;
   };
-  return {.timestamp = entry.timestamp, .left = read(entry.left), .right = read(entry.right)};
+  CameraFrame frame{.timestamp = entry.timestamp, .images = {}};
+  for (const auto& path : entry.paths)
+    frame.images.push_back(read(path));
+  return frame;
 }
 
 std::optional<GroundTruth> EurocReader::closestGroundTruth(double t, double max_dt) const {
@@ -199,12 +211,12 @@ std::optional<GroundTruth> EurocReader::closestGroundTruth(double t, double max_
   return *it;
 }
 
-void EurocReader::replay(const ImuCallback& on_imu, const StereoCallback& on_stereo) const {
+void EurocReader::replay(const ImuCallback& on_imu, const FrameCallback& on_frame) const {
   for (const auto& [type, index] : events_) {
     if (type == Event::Type::kImu) {
       on_imu(imu_data_[index]);
     } else {
-      on_stereo(loadStereo(index));
+      on_frame(loadFrame(index));
     }
   }
 }

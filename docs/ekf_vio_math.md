@@ -112,6 +112,9 @@ present calibration block keeps a zero prior variance, so it receives no correct
 rotations are perturbed on the right like the body rotation (`R_CI = R̂_CI Exp(δθ_CI)`,
 `R_S = R̂_S Exp(δθ_S)`), translations, `t_d` and `ξ` additively.
 
+The 29 states are those of one stereo pair. With other cameras the block has `1 + 14·cameras` states
+(section 8.1).
+
 ---
 
 ## 2. IMU Measurement Model
@@ -628,6 +631,43 @@ errors are correlated, while the model treats the 4 rows as independent.
 **Stereo triangulation**, used as the initial guess: the guided matcher (section 15) returns the inverse
 range `λ` of the curve point nearest the match, and the initial point is `b/λ` on the left ray `b` (3 m for a
 left-only feature). The filter re-triangulates over the whole track (section 10.2).
+
+### 8.1 Several cameras
+
+The rig is a list of **units** (`camera.units` in the config). A unit is a single camera or a stereo pair; the
+default is one pair, cam0 and cam1. All images of a frame have one stamp and one exposure time, so one clone of
+the body pose serves all units, and each unit `u` has its own chain:
+
+```
+p_C0ᵘ = R_CIᵘ R_wbᵀ (p_w − p_wb) + p_CIᵘ,     p_C1ᵘ = R_Sᵘ p_C0ᵘ + p_Sᵘ   (pairs only)
+```
+
+An observation carries its unit, and a single camera gives only the 2 rows `z_l`. Tracks stay within a unit:
+each has its own tracker with up to `tracker.max_features` tracks, and the ids `u, u + U, u + 2U, …` of `U`
+units never collide. A point seen by two units is two tracks. That loses the information that they are the same
+point, but uses no measurement twice.
+
+**Calibration states.** Each unit has the states of section 1 for its own cameras, and all share `t_d`:
+
+```
+c = [ δθ_CI⁰, δp_CI⁰, (δθ_S⁰, δp_S⁰), δt_d, δξ₀⁰, (δξ₁⁰) | δθ_CI¹, δp_CI¹, (…), δξ₀¹, (…) | … ]
+```
+
+A camera has 6 extrinsic and 8 intrinsic states, so the dimension is `1 + 14·cameras`: 29 for one pair and also
+for two single cameras. The Jacobian of an observation is zero in the columns of the other units. One pair has
+the order of section 1.
+
+**Observability is unchanged.** With `N` the global translation and yaw, a camera sees the states only through
+`p_I = R_wbᵀ(p_w − p_wb)`, and `(∂p_I/∂x) N = 0` with the first estimates of section 10.7. The chain of the unit
+multiplies this from the left: `H N = Jᵘ (∂p_I/∂x) N = 0` for every `u`. The test
+`HoldsWithSeveralCameraUnits` checks it for a pair and three single cameras with all extrinsics estimated.
+
+**What single cameras lack.** Without a pair the scale comes from the IMU alone and is weakly observed at
+constant velocity. Two parts of the system still assume a pair:
+
+- The parallax rule (section 9.1) needs a range. A track without a stereo range counts as 3 m away, so a camera
+  far from the scene overestimates the parallax and makes keyframes too often.
+- The dynamic start (section 11.2) needs a pair: `mode: auto` then uses only the static start.
 
 ---
 
@@ -1690,6 +1730,8 @@ Each camera block of section 1 has a mode (`calibration:` in the config):
 | `fixed` (default) | zero variance | never changes; the block is not in P unless another block needs it |
 | `consider` | σ of section 11 | gain 0 (Schmidt): its uncertainty enters `S` and the cross-covariances, its mean stays |
 | `estimate` | σ of section 11 | ordinary EKF update |
+
+With several camera units a mode applies to that block of every unit (section 8.1).
 
 `consider` makes the filter account for a calibration error it does not try to correct. The
 calibration states have zero process noise, so an estimated block can only become more certain.

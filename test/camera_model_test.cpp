@@ -341,6 +341,61 @@ TEST(RigMeasurementTest, TriangulationRecoversPointFromFisheyeStereoTrack) {
   EXPECT_LT((*p_est - p_w).norm(), 0.05);
 }
 
+// The calibration block of the filter: the columns of linearizeRig for one pair, 14 states per
+// camera and one time offset for any other rig, without gaps or overlaps.
+TEST(CalibLayoutTest, CoversEachStateOnce) {
+  const StereoRig pair = fisheyeRig();
+  const StereoRig one = StereoRig::single(pair.cam0, pair.T_c0_i);
+  const msckf::CalibLayout stereo{pair};
+  EXPECT_EQ(stereo.dim, msckf::kCalibDim);
+  EXPECT_EQ(stereo.td, msckf::kCalibTd);
+  EXPECT_EQ(stereo.units.at(0).theta_ci, msckf::kCalibThetaCI);
+  EXPECT_EQ(stereo.units.at(0).p_ci, msckf::kCalibPCI);
+  EXPECT_EQ(stereo.units.at(0).theta_s, msckf::kCalibThetaS);
+  EXPECT_EQ(stereo.units.at(0).p_s, msckf::kCalibPS);
+  EXPECT_EQ(stereo.units.at(0).xi0, msckf::kCalibXi0);
+  EXPECT_EQ(stereo.units.at(0).xi1, msckf::kCalibXi1);
+
+  for (const auto& [units, cameras] : {std::pair{std::vector{one}, 1},
+                                       {std::vector{one, one}, 2},
+                                       {std::vector{pair, one, one, one}, 5}}) {
+    const msckf::CalibLayout layout{ekf_vio::CameraRig(units)};
+    ASSERT_EQ(layout.dim, 1 + (14 * cameras));
+    Eigen::VectorXd used = Eigen::VectorXd::Unit(layout.dim, layout.td);
+    for (std::size_t u = 0; u < units.size(); ++u) {
+      // Column k of the unit's Jacobian holds k + 1, so a column in the wrong place shows
+      const Eigen::MatrixXd H_unit =
+          Eigen::RowVectorXd::LinSpaced(msckf::kCalibDim, 1, msckf::kCalibDim);
+      Eigen::MatrixXd H = Eigen::MatrixXd::Zero(1, layout.dim);
+      layout.scatter(static_cast<int>(u), H_unit, H);
+      EXPECT_EQ(H(layout.units[u].xi0 + 7), msckf::kCalibXi0 + 8);
+      EXPECT_EQ(H(layout.units[u].p_ci), msckf::kCalibPCI + 1);
+      used += (H.array() != 0.0).cast<double>().matrix().transpose();
+    }
+    EXPECT_TRUE(used.isOnes(0.0)) << used.transpose();
+  }
+}
+
+// One point seen by two units: each observation goes through its own camera
+TEST(CameraRigTest, TriangulatesAcrossUnits) {
+  const StereoRig pair = fisheyeRig();
+  // The second unit is turned by 40°, so both see the point
+  const Sophus::SE3d turn(Sophus::SO3d::rotY(0.7), Eigen::Vector3d(0.05, -0.02, 0.03));
+  const ekf_vio::CameraRig rig({pair, StereoRig::single(pair.cam0, turn * pair.T_c0_i)});
+  const Sophus::SE3d T_w0;
+  const Sophus::SE3d T_w1(Sophus::SO3d::exp(Eigen::Vector3d(0.02, 0.05, -0.03)),
+                          Eigen::Vector3d(0.3, 0.1, -0.05));
+  const Eigen::Vector3d p_w = pair.T_c0_i.inverse() * Eigen::Vector3d(-0.4, 0.3, 3.0);
+  std::vector<msckf::RigObservation> obs(2);
+  obs[0] = {.T_wb = T_w0, .z = Eigen::Vector4d::Zero(), .stereo = false, .unit = 1};
+  obs[1] = {.T_wb = T_w1, .z = Eigen::Vector4d::Zero(), .stereo = true, .unit = 0};
+  for (auto& o : obs)
+    ASSERT_TRUE(msckf::projectRig(rig.unit(o.unit), o.T_wb, p_w, o.stereo, o.z));
+  const auto p = msckf::triangulateRig(rig, obs, Eigen::Vector3d(0.0, 0.0, 2.0), {});
+  if (!p) FAIL() << "no result";
+  EXPECT_LT((*p - p_w).norm(), 1e-6);
+}
+
 // For the rectified pair the rig model is u = fx x/z + cx, v = fy y/z + cy in both images, with
 // u_r = u_l − fx b/z and the v_r row equal to the v_l row.
 TEST(RigMeasurementTest, RectifiedRigMatchesDisparityModel) {

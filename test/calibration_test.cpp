@@ -344,3 +344,39 @@ TEST(CalibrationTest, NoRotationLeavesGyroMisalignmentUnobserved) {
     EXPECT_GT(v1(i), 0.9 * v0(i)) << i;
   }
 }
+
+// A wrong extrinsic rotation of the second camera moves the states of that camera, and the first
+// camera's stay at their prior mean within their uncertainty.
+TEST(CalibrationTest, RecoversTheExtrinsicsOfTheSecondUnit) {
+  const ekf_vio::CameraRig all = sim::multiCameraRig(false);
+  const ekf_vio::CameraRig nominal({all.unit(0), all.unit(2)});
+  ekf_vio::CameraRig truth = nominal;
+  const Eigen::Vector3d injected(3.0e-3, -2.5e-3, 3.5e-3);
+  truth.units[1].T_c0_i.so3() = truth.units[1].T_c0_i.so3() * Sophus::SO3d::exp(injected);
+
+  sim::SimConfig cfg;
+  cfg.motion = sim::Motion::kRich;
+  sim::VioSimulator simu(cfg, sim::defaultCamera(), 12U);
+  SchmidtMsckf::Params params;
+  params.max_landmarks = 0;
+  params.calibration.imu_extrinsics = Mode::kEstimate;
+  SchmidtMsckf filter(nominal, params);
+  filter.initialize(simu.truth(0.0), ImuMat::Identity() * 1e-8);
+  const double dt = simu.imuDt();
+  (void)simu.imu(0.0);
+  for (int k = 1; k <= 3000; ++k) {
+    filter.predict(simu.imu(k * dt), dt);
+    if (k % 10 == 0) filter.update(simu.rigFeatures(k * dt, truth, 0.0));
+  }
+  const auto& layout = filter.calibrationLayout();
+  ASSERT_EQ(filter.calibrationDim(), 29);
+  const Eigen::VectorXd offset = filter.calibrationOffset();
+  const Eigen::VectorXd sigma = filter.calibrationCovariance().diagonal().cwiseSqrt();
+  for (int i = 0; i < 3; ++i) {
+    const int first = layout.units[0].theta_ci + i;
+    const int second = layout.units[1].theta_ci + i;
+    EXPECT_LT(std::abs(offset(first)), 3.0 * sigma(first)) << i;
+    EXPECT_LT(std::abs(offset(second) - injected(i)), 3.0 * sigma(second)) << i;
+    EXPECT_LT(sigma(second), params.calibration.sigma_theta_ci / 5.0) << i;
+  }
+}

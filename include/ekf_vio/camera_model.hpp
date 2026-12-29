@@ -34,6 +34,7 @@
 
 #include <cstdint>
 #include <utility>
+#include <vector>
 
 namespace ekf_vio {
 
@@ -88,16 +89,25 @@ class CameraModel {
   double max_theta_ = 1.9;  // ~109°
 };
 
-// Stereo rig: two camera models, the left camera against the IMU, and the right camera against
-// the left one.  A point p_I in the IMU frame is
+// One camera, or a stereo pair with overlapping views: the left camera against the IMU, and the
+// right camera, if there is one, against the left one.  A point p_I in the IMU frame is
 //   p_C0 = T_c0_i p_I = R_CI p_I + p_CI,     p_C1 = T_c1_c0 p_C0 = R_S p_C0 + p_S.
 // The right camera is reached through the left one, so the left-right transform is its own
 // quantity with its own (tighter) uncertainty.
 struct StereoRig {
   CameraModel cam0;
   CameraModel cam1;
-  Sophus::SE3d T_c0_i;   // left camera ← IMU
-  Sophus::SE3d T_c1_c0;  // right camera ← left camera
+  Sophus::SE3d T_c0_i;    // left camera ← IMU
+  Sophus::SE3d T_c1_c0;   // right camera ← left camera
+  bool has_right = true;  // false: a single camera, cam1 and T_c1_c0 unused
+
+  static StereoRig single(const CameraModel& camera, const Sophus::SE3d& T_cam_imu) {
+    StereoRig rig;
+    rig.cam0 = camera;
+    rig.T_c0_i = T_cam_imu;
+    rig.has_right = false;
+    return rig;
+  }
 
   // Rectified pinhole pair: equal intrinsics, the right camera at (−b, 0, 0) in the left frame.
   static StereoRig rectified(double fx, double fy, double cx, double cy, double baseline,
@@ -110,6 +120,23 @@ struct StereoRig {
     return rig;
   }
   [[nodiscard]] const CameraModel& camera(int i) const { return i == 0 ? cam0 : cam1; }
+};
+
+// All cameras on the IMU, exposed at the same time: a list of units, each a single camera or a
+// stereo pair.  Features are detected, tracked and matched left to right within one unit.
+//   EuRoC, TUM-VI      { pair }
+//   Hilti 2026         { front, back }
+//   Hilti 2022         { front pair, left, right, up }
+struct CameraRig {
+  std::vector<StereoRig> units;
+
+  CameraRig() = default;
+  explicit CameraRig(std::vector<StereoRig> all) : units(std::move(all)) {}
+  // NOLINTNEXTLINE(google-explicit-constructor): one unit is a rig
+  CameraRig(StereoRig unit) : units{std::move(unit)} {}
+
+  [[nodiscard]] int size() const { return static_cast<int>(units.size()); }
+  [[nodiscard]] const StereoRig& unit(int i) const { return units.at(static_cast<std::size_t>(i)); }
 };
 
 }  // namespace ekf_vio

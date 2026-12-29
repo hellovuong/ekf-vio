@@ -171,7 +171,8 @@ perturbed on the right), gyro bias, accelerometer bias and gyro scale. The covar
 [ IMU 18 | IMU intrinsics 15 | camera calibration 29 | clones 6N | landmarks 3M ]
 ```
 
-where the two optional blocks are present only if something in them is not `fixed`.
+where the two optional blocks are present only if something in them is not `fixed`. The camera calibration has
+29 states for one stereo pair, in general 1 + 14 per camera (§8.1).
 
 **Predict** (§2–6). The readings are corrected for bias, scale, misalignment and temperature,
 
@@ -229,6 +230,11 @@ The parameters that matter most:
 
 Take the IMU noise from an Allan variance analysis (e.g. `kalibr` or `imu_utils`). The comments in the config
 files explain the other keys. A key that the runner does not know is ignored with a warning.
+
+**Cameras.** `camera.units` lists the cameras to use, each as a stereo pair or alone. `[[0, 1]]`, the default, is
+the pair cam0 and cam1; `[[0], [1]]` uses the same two as single cameras, for a rig whose views do not overlap;
+`[[0, 1], [2], [3]]` adds two more. Camera N needs the blocks `cam<N>` and `T_BS<N>` and the folder `mav0/cam<N>`.
+`tracker.max_features` counts per unit. Without a pair the filter cannot start in motion (§8.1).
 
 **Online calibration.** Each block under `calibration:` is `fixed`, `consider` (its uncertainty is used, its
 value is kept) or `estimate`: `imu_intrinsics`, `imu_extrinsics`, `stereo_extrinsics`, `time_offset`,

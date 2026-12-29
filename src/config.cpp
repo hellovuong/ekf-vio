@@ -106,7 +106,7 @@ CameraIntrinsics loadIntrinsics(const Block& n) {
   return c;
 }
 
-Eigen::Matrix4d loadMatrix4d(const Block& n, const char* key) {
+Eigen::Matrix4d loadMatrix4d(const Block& n, const std::string& key) {
   std::array<double, 16> v{};
   n.require(key, v);
   return Eigen::Map<const Eigen::Matrix<double, 4, 4, Eigen::RowMajor>>(v.data());
@@ -116,10 +116,19 @@ CameraConfig loadCamera(const Block& n) {
   CameraConfig c{};
   n.require("image_width", c.image_width);
   n.require("image_height", c.image_height);
-  c.cam0 = loadIntrinsics(n.block("cam0"));
-  c.cam1 = loadIntrinsics(n.block("cam1"));
-  c.T_BS0 = loadMatrix4d(n, "T_BS0");
-  c.T_BS1 = loadMatrix4d(n, "T_BS1");
+  n.read("units", c.units);
+  if (c.units.empty()) throw std::invalid_argument("camera.units: no camera");
+  for (const auto& unit : c.units) {
+    if (unit.empty() || unit.size() > 2)
+      throw std::invalid_argument("camera.units: a unit has one or two cameras");
+    for (const int i : unit) {
+      const std::string number = std::to_string(i);
+      if (c.cameras.contains(i))
+        throw std::invalid_argument("camera.units: camera " + number + " is listed twice");
+      c.cameras[i] = {.intrinsics = loadIntrinsics(n.block("cam" + number)),
+                      .T_BS = loadMatrix4d(n, "T_BS" + number)};
+    }
+  }
   return c;
 }
 
@@ -280,6 +289,39 @@ DynamicStart::Params loadDynamicStart(const Block& n, const ImuPropagator::Noise
 }
 
 }  // namespace
+
+CameraRig CameraConfig::rig() const {
+  const auto model = [&](int i) {
+    const CameraIntrinsics& c = cameras.at(i).intrinsics;
+    CameraModel::Intrinsics xi;
+    xi << c.fx, c.fy, c.cx, c.cy, c.distortion[0], c.distortion[1], c.distortion[2],
+        c.distortion[3];
+    return CameraModel(c.model, xi, image_width, image_height);
+  };
+  const auto pose = [&](int i) {
+    const Eigen::Matrix4d& T = cameras.at(i).T_BS;
+    return Sophus::SE3d(Eigen::Quaterniond(T.topLeftCorner<3, 3>()).normalized(),
+                        T.topRightCorner<3, 1>());
+  };
+  CameraRig rig;
+  for (const auto& unit : units) {
+    StereoRig cams = StereoRig::single(model(unit.front()), pose(unit.front()).inverse());
+    if (unit.size() == 2) {
+      cams.has_right = true;
+      cams.cam1 = model(unit.back());
+      cams.T_c1_c0 = pose(unit.back()).inverse() * pose(unit.front());
+    }
+    rig.units.push_back(std::move(cams));
+  }
+  return rig;
+}
+
+std::vector<int> CameraConfig::cameraNumbers() const {
+  std::vector<int> numbers;
+  for (const auto& unit : units)
+    numbers.insert(numbers.end(), unit.begin(), unit.end());
+  return numbers;
+}
 
 Config loadConfig(const std::string& path) {
   const YAML::Node file = YAML::LoadFile(path);

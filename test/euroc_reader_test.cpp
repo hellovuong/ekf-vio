@@ -9,6 +9,7 @@
 #include <gtest/gtest.h>
 #include <string>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -47,7 +48,7 @@ class EurocFixture {
     f << "#timestamp,filename\n";
     for (auto t : t_ns) {
       const std::string name = std::to_string(t) + ".png";
-      // Tiny valid PNG not required — loadStereo emptiness is OK for these tests.
+      // Tiny valid PNG not required — loadFrame emptiness is OK for these tests.
       f << t << "," << name << "\n";
     }
   }
@@ -80,12 +81,12 @@ TEST(EurocReaderTest, PairsStereoByTimestampNotIndex) {
 
   ekf_vio::EurocReader reader(fx.root().string());
   ASSERT_TRUE(reader.load().has_value());
-  ASSERT_EQ(reader.numStereo(), 2u);
+  ASSERT_EQ(reader.numFrames(), 2u);
 
   // First matched pair must be t=1.1s, not a cross-wired 1.0/1.1 pair.
-  const auto s0 = reader.loadStereo(0);
+  const auto s0 = reader.loadFrame(0);
   EXPECT_NEAR(s0.timestamp, 1.1, 1e-9);
-  const auto s1 = reader.loadStereo(1);
+  const auto s1 = reader.loadFrame(1);
   EXPECT_NEAR(s1.timestamp, 1.2, 1e-9);
 }
 
@@ -123,4 +124,24 @@ TEST(EurocReaderTest, LoadFailsWhenNoStereoPairsMatch) {
 
   ekf_vio::EurocReader reader(fx.root().string());
   EXPECT_FALSE(reader.load().has_value());
+}
+
+// Any set of cameras: a frame needs an image of each of them, in the order asked for
+TEST(EurocReaderTest, ReadsTheCamerasAskedFor) {
+  EurocFixture fx;
+  fx.writeImu();
+  fx.writeCamCsv("cam0", {1'000'000'000LL, 1'100'000'000LL, 1'200'000'000LL});
+  fx.writeCamCsv("cam1", {1'000'000'000LL, 1'200'000'000LL});
+  const auto frames = [&](std::vector<int> cameras) {
+    ekf_vio::EurocReader reader(fx.root().string(), std::move(cameras));
+    return reader.load() ? static_cast<int>(reader.numFrames()) : -1;
+  };
+  EXPECT_EQ(frames({0}), 3);
+  EXPECT_EQ(frames({1}), 2);
+  EXPECT_EQ(frames({1, 0}), 2);
+  EXPECT_EQ(frames({0, 2}), -1);  // no such camera
+
+  ekf_vio::EurocReader reader(fx.root().string(), {0});
+  ASSERT_TRUE(reader.load().has_value());
+  EXPECT_EQ(reader.loadFrame(0).images.size(), 1u);
 }
