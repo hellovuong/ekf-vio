@@ -5,7 +5,8 @@
 - **Localization on a floorplan**: `scripts/align_floorplan.py` places a Hilti 2026 trajectory with the published start
   pose and corrects its drift by matching the triangulated points to the walls of the plan. On the 24 scored
   recordings that raises our estimate of the challenge score from 2042 to 2267 of 2400. `--refined-trajectory` takes a more
-  accurate path of the same recording. Math doc §24.
+  accurate path of the same recording; with those of an offline refinement (not in the repository yet) it is 2327.
+  Math doc §24.
 - `tracks.csv` has four more columns: the camera unit of a track and its triangulated point `x, y, z`.
 - **The RMS gate no longer locks the filter out**: when it would reject more than half of the tracks, it stays open until
   most of them agree again. This stops the divergence of one Hilti 2026 recording. Math doc §10.4.

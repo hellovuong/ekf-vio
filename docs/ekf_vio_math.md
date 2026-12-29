@@ -2694,18 +2694,19 @@ and the score fell to 64. On the five recordings above the mean score is 97.5 in
 **Limits.** A jump of 2 m within a few seconds is not recovered: the path then stays where the filter put it, or locks onto
 a parallel wall. In large halls with few walls (floor UG1) single stretches stay up to 0.7 m off.
 
-**Scored recordings.** One run each on the 24 recordings of the task, with the settings frozen before:
+**Scored recordings.** One run each on the 24 recordings of the task, with the settings frozen before. The refined paths
+come from an offline batch solution that is not part of this repository yet.
 
-| | Start pose only | With the walls |
-|---|---|---|
-| Total score (of 2400) | 2042 | 2267 |
-| Mean RMSE | 0.42 m | 0.18 m |
-| Median RMSE | 0.34 m | 0.09 m |
+| | Filter, start pose only | Filter, with the walls | Refined path, start pose only | Refined path, with the walls |
+|---|---|---|---|---|
+| Total score (of 2400) | 2042 | 2267 | 2261 | 2327 |
+| Mean RMSE | 0.42 m | 0.18 m | | 0.08 m |
+| Median RMSE | 0.34 m | 0.09 m | | 0.05 m |
 
-22 of the 24 improve, and the other two lose 0.1 and 0.4 points. The largest losses that remain are on floor UG1:
-81 points for 2025-12-02 run 1, where a stretch was moved the wrong way (error up to 2.3 m), and 73 for 2025-12-03 run 1.
-A jump of 3.3 m in floor 4, 2025-12-02, run 1 also stays, but it is short. The scores were computed with the published
-ground truth and the formula of the challenge, not by its server.
+The evaluation server gave 2267.36 for the second column. The other totals were computed with the published ground truth
+and the formula of the challenge. With the path of the filter, 22 of the 24 recordings gain from the walls and two lose
+0.1 and 0.4 points; the refined path is better than that on all 24. The weakest is floor UG1, 2025-12-03, run 1, with 86
+points: the refined path is up to 2 % too long there, few points lie on walls, and the correction has no scale.
 
 ---
 
