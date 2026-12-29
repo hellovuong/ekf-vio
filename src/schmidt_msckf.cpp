@@ -45,9 +45,10 @@ SchmidtMsckf::SchmidtMsckf(CameraRig rig, const Params& params)
     : rig_(std::move(rig)), layout_(rig_), params_(params), propagator_(params.imu) {
   if (rig_.units.empty()) throw std::invalid_argument("SchmidtMsckf: the rig has no camera");
   for (const StereoRig& unit : rig_.units) {
-    if (unit.readout != 0.0 && (unit.has_right || unit.cam0.height() <= 0))
+    if (unit.readout != 0.0 && (unit.has_right || unit.cam0.height() <= 0)) {
       throw std::invalid_argument(
           "SchmidtMsckf: a rolling shutter needs a single camera and the image height");
+    }
   }
   // A track of k observations gives 4k − 3 rows (stereo) after the nullspace projection;
   // k = 1 of a left-only feature gives none, so a track needs two observations.
