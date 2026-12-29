@@ -879,6 +879,10 @@ algebraically the same as a SLAM update with the feature followed by marginalisi
   the end yaw error from 36.7° to 3.9° (ATE 12.1 m → 3.5 m). It was 0.8 px until the reference patches (§21)
   lowered the tracker error. 0.5 instead of 0.8 px gives an ATE ratio of 0.94 over 21 sequences (95 % interval
   0.86–1.02): magistrale 1 falls from 1.52 to 1.12 m, corridor 2 rises from 0.16 to 0.27 m.
+  The gate assumes that the state is good. When more than half of the tracks that reach it exceed the limit, counted
+  with a memory of 1 s, it is the state that is wrong, and rejecting its tracks would keep it wrong. The gate then
+  stays open until most tracks agree again. A Hilti 2026 recording diverged without this: 4 s after the start the
+  gate rejected 56 % of the tracks, and soon all of them. In the other runs this share rarely exceeds 40 % (§13.4).
 - **Shift gate** (`estimator.shift_gate_min_range`, 5 m on TUM-VI, off by default): where a near edge
   crosses a far one, the tracker sees a corner that is no point. From left to right it moves with one
   edge, over time with the other, so its stereo depth and its depth from motion disagree. The

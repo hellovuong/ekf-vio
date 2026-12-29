@@ -188,6 +188,8 @@ void SchmidtMsckf::initialize(const ImuState& x0, const ImuMat& P0) {
   time_ = 0.0;
   last_gyro_.setZero();
   sample_dt_ = last_dt_ = 0.0;
+  rms_checked_ = rms_over_ = rms_gate_time_ = 0.0;
+  rms_gate_open_ = false;
   auxiliary_.clear();
   auxiliary_stats_.assign(params_.auxiliary_imus.size(), {});
   for (std::size_t k = 0; k < params_.auxiliary_imus.size(); ++k) {
@@ -760,6 +762,21 @@ std::vector<std::pair<int, SchmidtMsckf::Track>> SchmidtMsckf::pairTracks(
   return out;
 }
 
+// The RMS gate takes the state and the calibration as good enough for the residuals to be noise.
+// When it rejects most tracks that passed the χ² gate, the state is wrong, not the tracks, and
+// rejecting them would keep it wrong: let them through until most agree again.
+void SchmidtMsckf::updateRmsGate() {
+  constexpr double kMemory = 1.0;      // s
+  constexpr double kMaxShare = 0.5;    // of the tracks over the limit
+  constexpr double kMinTracks = 20.0;  // to judge by
+  rms_gate_open_ = rms_checked_ >= kMinTracks && rms_over_ > kMaxShare * rms_checked_;
+  const double keep = std::exp(-(time_ - rms_gate_time_) / kMemory);
+  rms_checked_ *= keep;
+  rms_over_ *= keep;
+  rms_gate_time_ = time_;
+  stats_.rms_gate_open = rms_gate_open_;
+}
+
 // Update
 void SchmidtMsckf::update(const std::vector<Feature>& features, RowMotion rows) {
   EASY_FUNCTION(profiler::colors::Green);
@@ -768,6 +785,7 @@ void SchmidtMsckf::update(const std::vector<Feature>& features, RowMotion rows) 
   landmark_diagnostics_.clear();
   augmentClone(std::move(rows));
   const int current_id = clones_.back().id;
+  updateRmsGate();
 
   // 1. Sort observations into landmark observations and track observations
   std::unordered_set<int> seen;
@@ -1000,7 +1018,11 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
   if (!(gamma < msckf::chi2Quantile95(dof))) return false;
   // RMS gate: the residual of the nullspace rows is noise only for a correct track.  Its RMS is
   // independent of sigma_pixel, so it can be set from the measured tracker error.
+  ++rms_checked_;
   if (params_.gate_rms_px > 0.0 && diag.rms > params_.gate_rms_px) {
+    ++rms_over_;
+  }
+  if (params_.gate_rms_px > 0.0 && diag.rms > params_.gate_rms_px && !rms_gate_open_) {
     diag.rms_rejected = true;
     ++stats_.tracks_rms_rejected;
     return false;

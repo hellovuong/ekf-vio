@@ -110,6 +110,7 @@ void AnalysisLog::writeState(double t, const SchmidtMsckf& est) {
   if (est.imuIntrinsicsDim() > 0) {
     appendRow(state_, s.m_g);
     appendRow(state_, s.d_a);
+    appendRow(state_, s.k_a);
     appendRow(state_, est.imuIntrinsicsCovariance().diagonal().cwiseSqrt());
   }
   state_ << "\n";
