@@ -364,7 +364,8 @@ TEST(CalibLayoutTest, CoversEachStateOnce) {
     Eigen::VectorXd used = Eigen::VectorXd::Unit(layout.dim, layout.td);
     for (std::size_t u = 0; u < units.size(); ++u) {
       // Column k of the unit's Jacobian holds k + 1, so a column in the wrong place shows
-      Eigen::MatrixXd H_unit = Eigen::RowVectorXd::LinSpaced(msckf::kCalibDim, 1, msckf::kCalibDim);
+      const Eigen::MatrixXd H_unit =
+          Eigen::RowVectorXd::LinSpaced(msckf::kCalibDim, 1, msckf::kCalibDim);
       Eigen::MatrixXd H = Eigen::MatrixXd::Zero(1, layout.dim);
       layout.scatter(static_cast<int>(u), H_unit, H);
       EXPECT_EQ(H(layout.units[u].xi0 + 7), msckf::kCalibXi0 + 8);
