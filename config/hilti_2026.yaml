@@ -1,0 +1,132 @@
+# ============================================================
+# EKF-VIO configuration for the Hilti-Trimble SLAM Challenge 2026
+#
+# For sequences converted with scripts/prepare_hilti.py: two rolling-shutter
+# fisheye cameras back to back (736x720, half the recorded size) and one IMU.
+# The camera block is the dataset's kalibr_imucam_chain.yaml at half size; the
+# script checks it against that file.  The two views barely overlap, so each
+# camera is a unit of its own and the scale comes from the IMU.
+# ============================================================
+
+# ── Cameras (raw fisheye) ─────────────────────────────────────
+camera:
+  image_width:  736
+  image_height: 720
+  units: [[0], [1]]          # two single cameras, no stereo pair
+
+  cam0:
+    model: equidistant
+    fx: 232.65077412968455
+    fy: 232.66151899173207
+    cx: 364.7727943343003
+    cy: 359.8213503835603
+    distortion: [0.025800718903376804, -0.010909240777406872, -0.0016899537986031076, 0.00014766801645260894]
+    readout: 0.0310512       # s, first to last row (docs/ekf_vio_math.md §8.2)
+
+  cam1:
+    model: equidistant
+    fx: 232.71815112746782
+    fy: 232.73599704066615
+    cx: 366.4681984875315
+    cy: 359.1204357124988
+    distortion: [0.024723386256038673, -0.010754674082879279, -0.0016168993760219885, 0.00013675348254771203]
+    readout: 0.0310512
+
+  # T_BS = sensor→body (EuRoC convention), row-major 4×4: T_cam_imu⁻¹ of the chain file
+  T_BS0: [ 0.01721447477221617, 0.99982631745555, -0.007141203091335395, -0.01600471208863657,
+          -0.0008034642120503293, -0.007128426214556383, -0.9999742696614572, -0.015624106669468242,
+          -0.9998514971252369, 0.017219769539067287, 0.0006806125511054338, 0.020410922899559442,
+          0, 0, 0, 1 ]
+
+  T_BS1: [ 0.0011402115621429582, 0.9999680618160726, 0.007910452920289352, -0.014667600905116625,
+          0.008293988154741503, -0.00791964258767771, 0.9999342423488533, 0.024402472035631517,
+          0.9999649542249397, -0.001074527381689315, -0.008302753327868735, 0.019538408654088936,
+          0, 0, 0, 1 ]
+
+# ── IMU noise ─────────────────────────────────────────────────
+imu:
+  noise_gyro:  4.7e-4       # rad/s/√Hz, kalibr_imu_chain.yaml
+  noise_accel: 2.86e-3      # m/s²/√Hz
+  gyro_walk:   1.0e-4       # rad/s²/√Hz (the file gives 3.6e-4)
+  accel_walk:  1.3e-3       # m/s³/√Hz
+  gyro_scale_walk: 1.0e-5   # 1/s/√Hz, scale drift (temperature); see ekf_vio_math.md 5.1
+  gravity:     9.8077       # m/s²
+
+# ── Estimator (Schmidt-MSCKF) ─────────────────────────────────
+# The values of config/tumvi_room.yaml, where they are explained
+estimator:
+  sigma_pixel:      1.0
+  max_keyframes:    10
+  keyframe_min_overlap:  0.7
+  keyframe_min_parallax: 10.0
+  keyframe_max_interval: 1.0
+  min_track_length: 3
+  gate_rms_px:      0.5
+  shift_gate_min_range: 5.0
+  shift_gate_sigmas:    2.0
+  shift_gate_noise_px:  0.3
+  min_update_tracks: 5
+  max_landmarks:    0
+
+# ── Feature Tracker ───────────────────────────────────────────
+tracker:
+  max_features:      150     # enough when chosen by information (docs/ekf_vio_math.md §22)
+  lk_win_size:       21
+  lk_max_level:      3
+  ransac_thresh_px:     1.0   # E-matrix RANSAC inlier threshold (px, on normalised rays)
+  min_flow_zncc:        0.5   # drop an optical-flow track whose patches in the two frames match
+                              # worse (ZNCC; exposure steps); 0 = off (docs/ekf_vio_math.md §18)
+  min_zncc:             0.8   # lowest ZNCC of an accepted left-right match
+  stereo_retry_interval: 5    # a track without a right match (or one beyond 30 m) searches the
+                              # whole curve every 5 frames
+  max_detect_theta:     1.4   # rad: detect within 80° of the axis
+  grid:                       # corners that add most to the information on the camera motion
+                              # (docs/ekf_vio_math.md §22), within these limits
+    cell:             24        # cell size (px)
+    fast_threshold:   7         # FAST threshold of the grid pass: weak-texture cells too
+    max_per_cell:     2
+    min_distance:     8.0       # px from every tracked or chosen corner
+  reference_patches:          # match against the frame where a feature was detected, not the previous
+                              # one, so that errors do not add up (docs/ekf_vio_math.md §21)
+    min_zncc:         0.85      # lowest ZNCC of a match; optical flow gets the rest
+    max_shift:        3.0       # px, farthest from the predicted pixel
+  motion_prior:               # camera motion predicted by the filter (docs/ekf_vio_math.md §17)
+    lk_win_size:      15        # optical flow window when it starts at the predicted pixel (px)
+    lk_max_level:     1         # pyramid levels above the base when it starts there
+    gate_px:          1.0       # outlier gate: angle from the predicted epipolar arc, in px at f
+                                # at the image centre, times cos²θ: tighter than RANSAC at the
+                                # fisheye edge (docs/ekf_vio_math.md §19)
+    gate_sigma_t:     0.003     # m, translation error of the prediction: gate + f λ σ_t
+    gate_sigma_td:    0.001     # s, time-offset error, as rotation error: gate + f |ω| σ_td
+    min_inlier_ratio: 0.5       # fewer tracks pass the gate: essential-matrix RANSAC this frame
+    min_tracked_ratio: 0.5      # fewer tracks survive the predicted flow and the outlier test:
+                                # the prior is suspect, track all points again without it
+
+# ── Initial Covariance (diagonal blocks, variances) ───────────
+# Used by a start from ground truth.  A held start sets its own velocity and tilt.
+initial_covariance:
+  position:    1.0e-6    # ~1 mm
+  velocity:    1.0e-2    # ~10 cm/s
+  orientation: 1.0e-4    # ~0.6 deg
+  gyro_bias:   1.0e-4    # ~0.01 rad/s
+  accel_bias:  1.0e-2    # ~0.1 m/s²
+  gyro_scale:  2.5e-5    # 0.5 %, always estimated from zero
+
+# ── Online calibration ────────────────────────────────────────
+# Lens intrinsics and distortion are estimated: the calibration of the dataset is off by about 1.4 px
+# in the image centre of cam0 and 0.3-0.4 % in the focal lengths, which turns into heading drift
+# (docs/ekf_vio_math.md §13.4).  The priors are the defaults of the estimator.
+calibration:
+  imu_intrinsics:    estimate
+  imu_extrinsics:    estimate
+  stereo_extrinsics: fixed       # no pair
+  time_offset:       estimate
+  intrinsics:        estimate
+  distortion:        estimate
+  initial_time_offset: -0.0065711235601010635   # s, timeshift_cam_imu of the dataset
+  sigma_accel_temp:  0.0         # no temperature data
+
+# ── First state of the filter ─────────────────────────────────
+# The device is held in the hand and never rests, and there is no stereo pair (ekf_vio_math.md 11.5)
+initialization:
+  mode: held
