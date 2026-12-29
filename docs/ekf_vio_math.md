@@ -2683,6 +2683,14 @@ mean score by at most 0.2. What matters is the capture range. Mean score of the 
 | Jump of 1 m within 5 s | 76 | 85 | 94 |
 | Jump of 2 m within 5 s | 68 | 69 | 74 |
 
+**Refined path.** `--refined-trajectory` takes a more accurate path of the same recording, for example from an offline
+batch solution. Each point keeps its place in the camera that saw it: `q → p₁ + R₁R₀ᵀ (q − p₀)`, with the pose of the
+filter `(R₀, p₀)` and the refined one `(R₁, p₁)` at the time of the point. The random walk is then tighter
+(0.03 °/√s and 0.008 m/√s instead of 0.12 and 0.03): with the wide one the matching left the correct walls on floor UG1
+and the score fell to 64. On the five recordings above the mean score is 97.5 instead of 96.4, and 97.3 instead of
+92.4 on floor UG1. A twofold change of the random walk or a threefold one of the point weight changes the mean by at most
+0.2.
+
 **Limits.** A jump of 2 m within a few seconds is not recovered: the path then stays where the filter put it, or locks onto
 a parallel wall. In large halls with few walls (floor UG1) single stretches stay up to 0.7 m off.
 

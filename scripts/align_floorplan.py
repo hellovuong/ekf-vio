@@ -18,6 +18,9 @@ Usage:
    gives a slowly varying planar correction (docs/ekf_vio_math.md §24).  Without --floorplan this step
    is left out.
 
+--refined-trajectory replaces the path by a more accurate one of the same recording, for example from an
+offline refinement.  The points move with it, and its correction may vary less.
+
 The output holds the pose of cam0 at 100 Hz in the TUM format.  --ground-truth prints the score of the
 challenge before and after step 2; the ground truth is used for nothing else.
 Needs numpy, PyYAML and OpenCV (pip install -r requirements-dev.txt).
@@ -27,7 +30,7 @@ import argparse
 import csv
 import os
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # small systems: threads only cost time
@@ -63,6 +66,10 @@ class Params:
     min_observations: int = 4
     max_rms: float = 0.5          # px
     cell: float = 0.05            # m, keep one point per cell and knot interval
+
+
+# Random walk for a refined path: it drifts several times less than that of the filter
+REFINED = {"walk_yaw": 0.03, "walk_position": 0.008}
 
 
 # ---------------------------------------------------------------------------
@@ -148,6 +155,15 @@ def load_points(path, params):
     observations, outcome, depth, rms = d[:, 4:].T
     return d[(outcome == 0) & (observations >= params.min_observations) & (rms < params.max_rms)
              & (depth > params.min_depth) & (depth < params.max_depth), :4]
+
+
+def carry_points(points, old, new):
+    """Moves points from one path (t, p, q) to another: each keeps its place in the camera that saw it."""
+    times = np.clip(points[:, 0], max(old[0][0], new[0][0]), min(old[0][-1], new[0][-1]))
+    (p0, q0), (p1, q1) = ((interpolate(times, t, p), interpolate(times, t, q)) for t, p, q in (old, new))
+    turn = multiply(q1 / np.linalg.norm(q1, axis=1, keepdims=True),
+                    conjugate(q0 / np.linalg.norm(q0, axis=1, keepdims=True)))
+    return np.column_stack([points[:, 0], p1 + rotate(turn, points[:, 1:] - p0)])
 
 
 def wall_distance(path, params):
@@ -302,6 +318,7 @@ def score(t, p, truth):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--trajectory", type=Path, required=True, help="euroc_traj.csv of the run")
+    parser.add_argument("--refined-trajectory", type=Path, help="more accurate path, same format")
     parser.add_argument("--tracks", type=Path, help="tracks.csv of the run (--log-dir)")
     parser.add_argument("--calibration", type=Path, required=True, help="kalibr_imucam_chain.yaml of the dataset")
     parser.add_argument("--start-poses", type=Path, required=True, help="init_gt_poses.csv of the dataset")
@@ -313,9 +330,11 @@ def main():
     if args.floorplan and not args.tracks:
         parser.error("--floorplan needs --tracks")
 
-    params = Params()
+    params = replace(Params(), **REFINED) if args.refined_trajectory else Params()
     start = load_start_pose(args.start_poses, args.name)
-    t, p, q = load_camera_path(args.trajectory, args.calibration)
+    filtered = load_camera_path(args.trajectory, args.calibration)
+    path = load_camera_path(args.refined_trajectory, args.calibration) if args.refined_trajectory else filtered
+    t, p, q = path
     if not t[0] <= start[0] <= t[-1]:
         sys.exit(f"[ERROR] the start pose at {start[0]:.3f} s is outside the trajectory")
     move, q = anchor(t, p, q, start)
@@ -325,6 +344,8 @@ def main():
         print("start pose only: score {:.1f}, RMSE {:.3f} m, max {:.2f} m".format(*score(t, p, truth)))
     if args.floorplan:
         points = load_points(args.tracks, params)
+        if args.refined_trajectory:
+            points = carry_points(points, filtered, path)
         points[:, 1:] = move(points[:, 1:])
         correction = match_walls(t, p, points, wall_distance(args.floorplan, params), start[0], params)
         x = correction.at(t)
