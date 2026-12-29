@@ -28,6 +28,7 @@ the current accuracy is in [benchmarks.md](benchmarks.md).
 - [21. Reference Patches](#21-reference-patches)
 - [22. Selection by Information](#22-selection-by-information)
 - [23. Auxiliary IMUs](#23-auxiliary-imus)
+- [24. Alignment with a Floorplan](#24-alignment-with-a-floorplan)
 
 ---
 
@@ -2621,10 +2622,87 @@ shows when the images are black for 4 s. Position error at the end of the blacko
 
 The blackout with the largest error (0.96 m) dominates the RMS, and one recording is a small sample.
 
+## 24. Alignment with a Floorplan
+
+`scripts/align_floorplan.py` puts a finished trajectory in the frame of a building floorplan (Localization task of the
+Hilti-Trimble SLAM Challenge 2026). It runs after the filter and does not change it.
+
+**Start pose.** The filter cannot see its global position and heading (§10.7). One published pose of cam0, about 5 s into
+the recording, gives both. Of the rotation only the part about gravity is used,
+`ψ₀ = 2 atan2(q_z, q_w)` of `q_start ⊗ q_filter⁻¹`, because roll and pitch are observable. A heading error `δψ` moves the
+path by `δψ · d` at the distance `d`: 1° is 0.9 m after 50 m.
+
+**Wall points.** Every track that the filter accepts has a triangulated point (`x, y, z` in `tracks.csv`). Points between
+0.6 m below and 1.6 m above the camera, seen from less than 8 m, are kept, which leaves out the floor and the ceiling.
+Many of them lie on walls and columns, the rest on material and equipment that the plan does not show.
+
+**Unknowns.** A planar correction `x_k = (d_k, ψ_k)` at a knot every 3 s, linear in between. A point `q` seen at time
+`t` from the camera position `m(t)` moves to
+
+```
+q' = Rz(ψ(t)) (q − m(t)) + m(t) + d(t)
+```
+
+**Cost.** With `D` the distance to the nearest wall surface in the plan and `ρ` the Geman-McClure kernel of scale `s`:
+
+```
+Σ_i w ρ_s(D(q'_i)) / σ_d²                                 points on walls
++ Σ_k (ψ_{k+1} − ψ_k)² / (σ_ψ² Δt)                        heading drift
++ Σ_k ‖d_{k+1} − d_k − ½(ψ_k + ψ_{k+1}) J Δm_k‖² / (σ_p² Δt)   position drift, J = 90° turn
++ (x(t₀)) in the metric of the start pose
+```
+
+The third term is zero when a heading error turns the rest of the path rigidly, so a heading correction found in one room
+carries on into the next. `ρ` limits what a point on unmapped material can do, and `w` = 0.1 allows for the errors that
+neighbouring points share. Gauss-Newton solves it; all terms but the first are quadratic.
+
+**Capture range.** The kernel sees a wall only within `3s`, and a wide one also catches material that stands in front of a
+wall. The path is therefore matched outwards from the start pose, 15 s more at a time. The random walk predicts the
+correction of the new part from the part before it, so the error to capture is the drift of 15 s and not that of the
+whole recording, and `s` can start at 0.25 m.
+
+**Unscored recordings.** Horizontal error without any alignment, and the score of the challenge (100 at 0 m, 1 at 10 m).
+The settings were chosen on these five:
+
+| Recording | Start pose only | | With the walls | |
+|---|---|---|---|---|
+| | RMSE | Score | RMSE | Score |
+| floor 2, 2025-10-28, run 2 | 0.110 m | 95.8 | 0.078 m | 96.9 |
+| floor 2, 2025-10-28, run 1 | 0.282 m | 89.9 | 0.053 m | 97.9 |
+| floor 1, 2025-05-05, run 1 | 0.169 m | 93.4 | 0.062 m | 97.7 |
+| floor 2, 2025-05-05, run 1 | 0.150 m | 94.2 | 0.068 m | 97.2 |
+| floor UG1, 2025-10-16, run 1 | 0.545 m | 81.8 | 0.254 m | 92.4 |
+| **Mean** | **0.251 m** | **91.0** | **0.103 m** | **96.4** |
+
+The settings matter little: with the narrow first kernel, a third of the point weight and other height limits change the
+mean score by at most 0.2. What matters is the capture range. Mean score of the five recordings with drift added on purpose:
+
+| Added drift | Start pose only | Whole path at once | Outwards from the start |
+|---|---|---|---|
+| Heading ±2° per 100 s | 85 | 93 | 96 |
+| Jump of 1 m within 5 s | 76 | 85 | 94 |
+| Jump of 2 m within 5 s | 68 | 69 | 74 |
+
+**Limits.** A jump of 2 m within a few seconds is not recovered: the path then stays where the filter put it, or locks onto
+a parallel wall. In large halls with few walls (floor UG1) single stretches stay up to 0.7 m off.
+
+**Scored recordings.** One run each on the 24 recordings of the task, with the settings frozen before:
+
+| | Start pose only | With the walls |
+|---|---|---|
+| Total score (of 2400) | 2042 | 2267 |
+| Mean RMSE | 0.42 m | 0.18 m |
+| Median RMSE | 0.34 m | 0.09 m |
+
+22 of the 24 improve, and the other two lose 0.1 and 0.4 points. The largest losses that remain are on floor UG1:
+81 points for 2025-12-02 run 1, where a stretch was moved the wrong way (error up to 2.3 m), and 73 for 2025-12-03 run 1.
+A jump of 3.3 m in floor 4, 2025-12-02, run 1 also stays, but it is short. The scores were computed with the published
+ground truth and the formula of the challenge, not by its server.
+
 ---
 
 *Source references: `src/imu_propagator.cpp`, `src/msckf_math.cpp`, `src/schmidt_msckf.cpp`,
 `src/camera_model.cpp`, `src/guided_matcher.cpp`, `src/stereo_tracker.cpp`, `src/motion_prior.cpp`,
 `src/patch_aligner.cpp`, `src/feature_selector.cpp`,
 `src/static_initializer.cpp`, `src/imu_preintegration.cpp`, `src/dynamic_initializer.cpp`,
-`src/stereo_window.cpp`, `src/vi_window.cpp`, `src/dynamic_start.cpp`, `src/auxiliary_imu.cpp`, `include/ekf_vio/sequencer.hpp`, `include/ekf_vio/types.hpp`*
+`src/stereo_window.cpp`, `src/vi_window.cpp`, `src/dynamic_start.cpp`, `src/auxiliary_imu.cpp`, `include/ekf_vio/sequencer.hpp`, `include/ekf_vio/types.hpp`, `scripts/align_floorplan.py`*
