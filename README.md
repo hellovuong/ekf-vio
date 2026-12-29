@@ -148,6 +148,14 @@ python3 scripts/prepare_hilti.py --bag rosbag.db3 --calibration kalibr_imucam_ch
 
 The run needs no ground truth. The lens calibration is estimated while it runs (§13.4).
 
+For the Localization task, run with `--log-dir log` and match the walls that the cameras saw to the floorplan (§24):
+
+```bash
+python3 scripts/align_floorplan.py --trajectory euroc_traj.csv --tracks log/tracks.csv \
+  --calibration kalibr_imucam_chain.yaml --floorplan floor_2.png --start-poses init_gt_poses.csv \
+  --name floor_2_2025-10-28_run_2 --out floor_2_2025-10-28_run_2.txt   # optional: --ground-truth <poses>.txt
+```
+
 ### Comparing changes
 
 The error depends on the start frame, so one run says little about a change. Compare the mean and spread over
