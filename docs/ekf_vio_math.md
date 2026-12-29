@@ -683,15 +683,18 @@ from the middle row. The clone is the pose at the middle row, so the time offset
 `|τ|` is at most `t_r/2`. The measured row `v` stands for the row of the prediction: 1 px of noise is 0.04 ms at
 `t_r` = 31 ms and 720 rows.
 
-**Row pose.** The clone keeps the body-frame rate `ω` (mean of the corrected gyro over the last 5 ms) and velocity
-`v_b = R_wbᵀ v`:
+**Row pose.** The clone keeps the motion of the body within the exposure, relative to the middle row:
 
 ```
-T_row = T_clone Δ(τ),     Δ = (ΔR, Δp) = (Exp(ω τ), v_b τ)
+T_row = T_clone Δ(τ),     Δ(τ) = (ΔR, Δp) = T_wb(0)⁻¹ T_wb(τ)
 ```
 
-Constant rate and velocity leave errors of `aτ²/2` and `ω̇τ²/2`. At `τ` = 15.5 ms these are 0.6 mm at 5 m/s² and
-1.2 mrad at 10 rad/s². The errors of `ω` and `v_b` themselves are not modelled; 0.05 m/s is 0.8 mm.
+`Δ` comes from the corrected IMU readings between the first and the last row, integrated forward and backward from the
+state at the middle row, and is interpolated between the readings. The `Sequencer` holds events back by 30 ms, so the
+readings of the rows after the middle one are there when the filter gets the frame. The interpolation error is
+`a dt²/8` and `ω̇ dt²/8` for a reading interval `dt`: 16 µm at 5 m/s² and 0.03 mrad at 10 rad/s² for 5 ms. A constant
+rate and velocity would leave 0.6 mm and 1.2 mrad at the first and last row; the filter falls back to that only if
+the readings have a gap. The error of the velocity estimate is not modelled in `Δ`; 0.05 m/s is 0.8 mm.
 
 **Jacobian.** The measurement is linearised at `T_row`. With right perturbations and `Δ` constant,
 
@@ -703,10 +706,21 @@ where `R̄` is the first estimate of the clone. `Δ` lives in the body frame, so
 `T_row` and the clone together and `H N = 0` still holds (test `HoldsWithARollingShutter`).
 
 In simulation (`RollingShutterModelIsConsistent`: front and back camera, 31 ms, fast motion, 4 runs) the position
-NEES is 2.9 with the model and 290 without it, where 3 is ideal. The position RMSE is 15 and 115 mm.
+NEES is 3.2 with the model and 358 without it, where 3 is ideal. The position RMSE is 13 and 122 mm. The motion of the
+simulator is smooth, so the constant rate and velocity do as well there as the readings.
 
-The tracker does not use the row times. Its motion prior compares two frames in which a point is on nearly the same
-row, so most of the effect cancels. The rest is `ω Δv t_r/H`: 1.3 mrad for a point that moves 30 rows at 1 rad/s.
+**Tracker.** The motion prior (section 17) is the camera motion between the middle rows of two frames. A feature that
+moves from row `v₀` to `v₁` is exposed at `τ(v₀)` and `τ(v₁)`, so the prediction, the epipolar gate and the reference
+patches use
+
+```
+T_row1,row0 = M₁(τ(v₁))⁻¹ T_c1c0 M₀(τ(v₀)),     M(τ) = T_CI Δ(τ) T_CI⁻¹
+```
+
+`v₁` of a prediction depends on the prediction. Each pass reduces the error by the factor `ω f t_r/H`, 0.03 at 3 rad/s
+on the Hilti 2026 images, so two passes are enough. The gate uses the measured row. The newest image is tracked before
+the readings of its lower half have arrived; for these rows the newest reading is held, with an error of up to
+`ω̇τ²/2`, 0.3 px at 10 rad/s². This moves only the start of the search and the gate, not the filter's row poses.
 
 ---
 

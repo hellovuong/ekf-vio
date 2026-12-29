@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "ekf_vio/row_motion.hpp"
 #include "ekf_vio/types.hpp"
 
 #include <Eigen/Dense>
@@ -45,6 +46,13 @@ class ImuMeanPredictor {
   // leaves x unchanged if the readings do not cover [t0, t1 − kMaxHold] without a gap.
   [[nodiscard]] bool predict(ImuState& x, double t0, double t1) const;
 
+  // Motion of the body within ± half_span seconds of time t, for the rows of an image whose middle
+  // row was exposed at t.  x is the state at time t_x, which may be before or after t.  Rows after
+  // the newest reading are predicted with that reading.  None if the readings do not cover the
+  // rest without a gap.
+  [[nodiscard]] std::optional<RowMotion> rowMotion(const ImuState& x, double t_x, double t,
+                                                   double half_span) const;
+
   // Temperature that k_a of the predicted states is defined against: the filter's
   // (SchmidtMsckf::temperatureReference)
   void setTemperatureReference(double celsius) { temp_ref_ = celsius; }
@@ -71,6 +79,9 @@ class MotionPriorSource {
   struct Prior {
     Sophus::SE3d T_c1_c0;  // left camera motion, previous frame → new one
     double dt;             // s between the two exposures
+    // Camera motion within each exposure; empty without a rolling shutter
+    RowMotion rows0;
+    RowMotion rows1;
   };
 
   explicit MotionPriorSource(double gravity = GRAVITY) : predictor_(gravity) {}
@@ -88,8 +99,14 @@ class MotionPriorSource {
   // state x (at the time of the last onFilterTime/onUpdate), time offset td (exposure = stamp
   // + td) and camera ← IMU transform T_ci.  None before the first tracked frame, when the
   // IMU readings do not cover the interval, or when the previous frame was dropped.
+  // half_span is half the readout time of a rolling shutter.
   [[nodiscard]] std::optional<Prior> prior(double stamp, const ImuState& x, double td,
-                                           const Sophus::SE3d& T_ci) const;
+                                           const Sophus::SE3d& T_ci, double half_span = 0.0) const;
+  // Body motion within the exposure at time t, x the filter state at that time
+  [[nodiscard]] std::optional<RowMotion> rowMotion(const ImuState& x, double t,
+                                                   double half_span) const {
+    return predictor_.rowMotion(x, t, t, half_span);
+  }
 
  private:
   ImuMeanPredictor predictor_;

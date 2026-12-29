@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <gtest/gtest.h>
 #include <optional>
 #include <unordered_map>
@@ -650,4 +651,69 @@ TEST(StereoTrackerGrid, RefillsEveryFrameOnlyWhereFeaturesAreMissing) {
   // A static image has no new free cells: the second frame adds little
   EXPECT_LT(tracker.lastStats().detected, static_cast<int>(first.size()) / 10);
   EXPECT_GE(spreadOf(second, kW, kH, 24).min_dist, p.grid.min_distance - 1e-3);
+}
+
+// A single camera with a 31 ms rolling shutter pitches with 2 rad/s, so the points move by about
+// 90 px along the columns between two frames and each is exposed 6 ms later or earlier in its frame
+// than before.  That is 12 mrad, or 5 px.  Without the row motion the gate rejects most tracks and
+// RANSAC takes over.  With it the gate rejects no more than for the same turn seen by a global
+// shutter.
+TEST(StereoTrackerPrior, UsesTheRowTimesOfARollingShutter) {
+  const auto pair = makeCamera();
+  constexpr double kRate = 2.0;       // rad/s about the camera's x axis
+  constexpr double kInterval = 0.1;   // s between the frames
+  constexpr double kReadout = 0.031;  // s
+  const auto turned = [](double t) { return Sophus::SO3d::rotX(kRate * t); };  // world ← camera
+  const ekf_vio::StereoRig nominal = pair;
+  const Eigen::Vector4d k = nominal.cam0.intrinsics().head<4>();
+  ekf_vio::StereoRig rig = ekf_vio::StereoRig::single(
+      ekf_vio::CameraModel::pinhole(k(0), k(1), k(2), k(3), 640, 480), nominal.T_c0_i);
+
+  // The scene is far away: a pixel of an image is the pixel of the reference picture on its ray
+  cv::Mat picture;
+  cv::Mat unused;
+  makeShiftedStereoPair(1200, 1200, 24, picture, unused);
+  cv::GaussianBlur(picture, picture, {5, 5}, 1.5);
+  const auto render = [&](double readout, double t) {
+    rig.readout = readout;
+    cv::Mat map(480, 640, CV_32FC2);
+    for (int v = 0; v < 480; ++v) {
+      const Sophus::SO3d R = turned(t + rig.rowTime(v));
+      for (int u = 0; u < 640; ++u) {
+        const Eigen::Vector3d ray = R * Eigen::Vector3d((u - k(2)) / k(0), (v - k(3)) / k(1), 1.0);
+        map.at<cv::Vec2f>(v, u) = {static_cast<float>((k(0) * ray.x() / ray.z()) + 600.0),
+                                   static_cast<float>((k(1) * ray.y() / ray.z()) + 600.0)};
+      }
+    }
+    cv::Mat image;
+    cv::remap(picture, image, map, cv::noArray(), cv::INTER_CUBIC, cv::BORDER_REFLECT);
+    return image;
+  };
+  const Sophus::SE3d T_c1_c0(turned(kInterval).inverse(), Eigen::Vector3d::Zero());
+  const ekf_vio::RowMotion rows(
+      {{.tau = -0.5 * kReadout, .pose = {turned(-0.5 * kReadout), Eigen::Vector3d::Zero()}},
+       {.tau = 0.5 * kReadout, .pose = {turned(0.5 * kReadout), Eigen::Vector3d::Zero()}}});
+
+  enum class Case : std::uint8_t { kGlobalShutter, kWithoutRows, kWithRows };
+  int global_rejected = 0;
+  for (const Case c : {Case::kGlobalShutter, Case::kWithoutRows, Case::kWithRows}) {
+    const double readout = c == Case::kGlobalShutter ? 0.0 : kReadout;
+    const cv::Mat first = render(readout, 0.0);
+    const cv::Mat second = render(readout, kInterval);
+    ekf_vio::StereoTracker tracker(rig, priorTestParams());
+    ASSERT_GT(tracker.track(first, cv::Mat()).size(), 100u);
+    if (c == Case::kWithRows) {
+      tracker.setMotionPrior(T_c1_c0, 0.0, rows, rows);
+    } else {
+      tracker.setMotionPrior(T_c1_c0);
+    }
+    (void)tracker.track(second, cv::Mat());
+    const auto& stats = tracker.lastStats();
+    EXPECT_TRUE(stats.prior_used);
+    EXPECT_EQ(stats.gate_fallback || stats.lk_fallback > 0, c == Case::kWithoutRows);
+    if (c == Case::kGlobalShutter) global_rejected = stats.ransac_rejected;
+    if (c == Case::kWithRows) {
+      EXPECT_LE(stats.ransac_rejected, global_rejected + (stats.previous / 20));
+    }
+  }
 }

@@ -3,6 +3,7 @@
 
 #include "ekf_vio/schmidt_msckf.hpp"
 
+#include "ekf_vio/motion_prior.hpp"
 #include "ekf_vio/msckf_math.hpp"
 #include "ekf_vio/types.hpp"
 
@@ -13,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <gtest/gtest.h>
 #include <map>
 #include <optional>
@@ -1609,18 +1611,18 @@ TEST(SchmidtMsckfTest, RollingShutterModelIsConsistent) {
   const ekf_vio::CameraRig global({all.unit(0), all.unit(2)});
   const ImuMat P0 = ImuMat::Identity() * 1e-6;
   const Eigen::LLT<ImuMat> L0(P0);
-  std::array<double, 2> nees_pos{};  // ignored, modelled
-  std::array<double, 2> nees_ori{};
-  std::array<double, 2> se{};
+  std::array<double, 3> nees_pos{};  // shutter ignored, constant motion, motion from the IMU
+  std::array<double, 3> nees_ori{};
+  std::array<double, 3> se{};
   int samples = 0;
   for (unsigned run = 0; run < runs; ++run) {
-    for (const std::size_t modelled : {0U, 1U}) {
+    for (const std::size_t model : {0U, 1U, 2U}) {
       sim::SimConfig cfg;
       cfg.motion = sim::Motion::kRich;
       sim::VioSimulator simu(cfg, sim::defaultCamera(), 5000U + run);
       ekf_vio::SchmidtMsckf::Params params;
       params.sigma_pixel = cfg.sigma_pixel;
-      ekf_vio::SchmidtMsckf filter(modelled == 1 ? rolling : global, params);
+      ekf_vio::SchmidtMsckf filter(model > 0 ? rolling : global, params);
       std::mt19937 rng(800U + run);
       std::normal_distribution<double> nd(0.0, 1.0);
       const ImuVec e0 = L0.matrixL() * ImuVec::NullaryExpr([&] { return nd(rng); });
@@ -1634,17 +1636,36 @@ TEST(SchmidtMsckfTest, RollingShutterModelIsConsistent) {
       x0.s_g -= e0.segment<3>(15);
       filter.initialize(x0, P0);
       const double dt = simu.imuDt();
-      (void)simu.imu(0.0);
+      // The readings run ahead of the filter by more than half a readout, as in the Sequencer
+      constexpr int kAhead = 4;
+      ekf_vio::ImuMeanPredictor readings(params.imu.gravity);
+      std::deque<ekf_vio::ImuData> ahead;
+      const auto read = [&](int k) {
+        ahead.push_back(simu.imu(k * dt));
+        ahead.back().timestamp = k * dt;
+        readings.addImu(ahead.back());
+      };
+      for (int k = 0; k < kAhead; ++k)
+        read(k);
+      ahead.pop_front();
       for (int k = 1; k <= 1600; ++k) {
         const double t = k * dt;
-        filter.predict(simu.imu(t), dt);
+        read(k + kAhead - 1);
+        filter.predict(ahead.front(), dt);
+        ahead.pop_front();
         if (k % 10 != 0) continue;
-        filter.update(simu.rigFeatures(t, rolling, 0.0));
+        ekf_vio::RowMotion rows;
+        if (model == 2) {
+          const auto motion = readings.rowMotion(filter.state(), t, t, filter.halfReadout());
+          if (!motion) FAIL() << "t " << t;
+          rows = *motion;
+        }
+        filter.update(simu.rigFeatures(t, rolling, 0.0), rows);
         const auto e = sim::errorState(filter.state(), simu.truth(t));
-        se[modelled] += e.segment<3>(0).squaredNorm();
-        nees_pos[modelled] += sim::nees(e, filter.imuCovariance(), 0, 3);
-        nees_ori[modelled] += sim::nees(e, filter.imuCovariance(), 6, 3);
-        samples += static_cast<int>(modelled);
+        se[model] += e.segment<3>(0).squaredNorm();
+        nees_pos[model] += sim::nees(e, filter.imuCovariance(), 0, 3);
+        nees_ori[model] += sim::nees(e, filter.imuCovariance(), 6, 3);
+        samples += static_cast<int>(model == 1);
       }
     }
   }
@@ -1655,12 +1676,17 @@ TEST(SchmidtMsckfTest, RollingShutterModelIsConsistent) {
   RecordProperty("anees_ori", std::to_string(nees_ori[1] / n));
   RecordProperty("rmse_ignored", std::to_string(std::sqrt(se[0] / n)));
   RecordProperty("rmse", std::to_string(std::sqrt(se[1] / n)));
-  // 95 % band of χ²(4·3)/4, as above
-  EXPECT_GT(nees_pos[1] / n, 1.10);
-  EXPECT_LT(nees_pos[1] / n, 5.84);
-  EXPECT_GT(nees_ori[1] / n, 1.10);
-  EXPECT_LT(nees_ori[1] / n, 5.84);
-  EXPECT_LT(se[1], se[0]);
+  RecordProperty("anees_pos_imu", std::to_string(nees_pos[2] / n));
+  RecordProperty("anees_ori_imu", std::to_string(nees_ori[2] / n));
+  RecordProperty("rmse_imu", std::to_string(std::sqrt(se[2] / n)));
+  for (const std::size_t model : {1U, 2U}) {
+    // 95 % band of χ²(4·3)/4, as above
+    EXPECT_GT(nees_pos[model] / n, 1.10);
+    EXPECT_LT(nees_pos[model] / n, 5.84);
+    EXPECT_GT(nees_ori[model] / n, 1.10);
+    EXPECT_LT(nees_ori[model] / n, 5.84);
+    EXPECT_LT(se[model], se[0]);
+  }
 }
 
 TEST(SchmidtMsckfTest, RollingShutterNeedsASingleCamera) {
