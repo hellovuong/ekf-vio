@@ -5,6 +5,7 @@
 
 #include <cmath>
 #include <gtest/gtest.h>
+#include <utility>
 
 using ekf_vio::ImuMeanPredictor;
 using ekf_vio::ImuState;
@@ -266,4 +267,77 @@ TEST(MotionPriorSource, NoPriorWhenThePreviousFrameWasDropped) {
   src.onTracked(0.30);
   src.onFilterTime(0.32);
   EXPECT_FALSE(src.prior(0.35, truth(0.32), 0.0, cameraFromImu()).has_value());
+}
+
+namespace {
+
+// Turns about the vertical with 10 rad/s² and accelerates with 5 m/s², from 1 rad/s and 1 m/s
+constexpr double kAlpha = 10.0;
+ImuState accelerating(double t) {
+  ImuState x;
+  x.T_wb = Sophus::SE3d(Sophus::SO3d::rotZ(t + (0.5 * kAlpha * t * t)),
+                        Eigen::Vector3d(t + (2.5 * t * t), 0.0, 0.0));
+  x.v = Eigen::Vector3d(1.0 + (5.0 * t), 0.0, 0.0);
+  return x;
+}
+ekf_vio::ImuData acceleratingReading(double t) {
+  return {.timestamp = t,
+          .gyro = Eigen::Vector3d(0.0, 0.0, 1.0 + (kAlpha * t)),
+          .accel = accelerating(t).T_wb.so3().inverse() * Eigen::Vector3d(5.0, 0.0, kG)};
+}
+
+}  // namespace
+
+// The rows of an image get the true pose under acceleration, before and after the middle row,
+// whether the state given is that of the middle row or of another time.  Constant rate and velocity
+// would be wrong by 1.2 mrad and 0.6 mm here.
+TEST(ImuMeanPredictor, RowMotionFollowsTheReadings) {
+  constexpr double kHalf = 0.0155;
+  constexpr double kMiddle = 0.1013;  // between two readings
+  ImuMeanPredictor pred(kG);
+  for (int k = 0; k <= 60; ++k)
+    pred.addImu(acceleratingReading(k / 200.0));
+  for (const double t_x : {kMiddle, kMiddle - 0.02, kMiddle + 0.03}) {
+    const auto rows = pred.rowMotion(accelerating(t_x), t_x, kMiddle, kHalf);
+    if (!rows) FAIL() << t_x;
+    for (int i = -10; i <= 10; ++i) {
+      const double tau = 0.1 * i * kHalf;
+      const Sophus::SE3d expected =
+          accelerating(kMiddle).T_wb.inverse() * accelerating(kMiddle + tau).T_wb;
+      const Sophus::SE3d error = expected.inverse() * rows->at(tau);
+      EXPECT_LT(error.so3().log().norm(), 5e-5) << tau;
+      EXPECT_LT(error.translation().norm(), 3e-5) << tau;
+    }
+  }
+}
+
+TEST(ImuMeanPredictor, RowMotionNeedsTheReadings) {
+  ImuMeanPredictor pred(kG);
+  EXPECT_FALSE(pred.rowMotion(accelerating(0.0), 0.0, 0.0, 0.01).has_value());
+  for (int k = 0; k <= 20; ++k)
+    pred.addImu(acceleratingReading(k / 200.0));
+  EXPECT_FALSE(pred.rowMotion(accelerating(0.0), 0.0, 0.0, 0.01).has_value());   // before the first
+  EXPECT_TRUE(pred.rowMotion(accelerating(0.1), 0.1, 0.1, 0.01).has_value());    // held for 10 ms
+  EXPECT_FALSE(pred.rowMotion(accelerating(0.1), 0.1, 0.15, 0.01).has_value());  // too far ahead
+}
+
+// The prior carries the motion within both exposures, in the camera frame
+TEST(MotionPriorSource, GivesTheRowMotionOfBothFrames) {
+  constexpr double kHalf = 0.015;
+  auto src = spinningSource();
+  src.onUpdate(0.30, 0.30, truth(0.30).T_wb);
+  src.onTracked(0.30);
+  src.onFilterTime(0.32);
+  const auto without = src.prior(0.35, truth(0.32), 0.0, cameraFromImu());
+  EXPECT_TRUE(without && without->rows0.empty());
+  const auto prior = src.prior(0.35, truth(0.32), 0.0, cameraFromImu(), kHalf);
+  if (!prior) FAIL();
+  for (const double tau : {-kHalf, -0.004, 0.0, 0.007, kHalf}) {
+    for (const auto& [rows, t] : {std::pair{&prior->rows0, 0.30}, {&prior->rows1, 0.35}}) {
+      // Pose of the camera at t + τ in that at t
+      const Sophus::SE3d expected =
+          ekf_vio::cameraMotion(truth(t + tau).T_wb, truth(t).T_wb, cameraFromImu());
+      EXPECT_LT((rows->at(tau).inverse() * expected).log().norm(), 1e-5) << t << " " << tau;
+    }
+  }
 }

@@ -49,6 +49,7 @@ SchmidtMsckf::SchmidtMsckf(CameraRig rig, const Params& params)
       throw std::invalid_argument(
           "SchmidtMsckf: a rolling shutter needs a single camera and the image height");
     }
+    half_readout_ = std::max(half_readout_, 0.5 * std::abs(unit.readout));
   }
   // A track of k observations gives 4k − 3 rows (stereo) after the nullspace projection;
   // k = 1 of a left-only feature gives none, so a track needs two observations.
@@ -365,18 +366,36 @@ void rowToClone(const Sophus::SE3d& T_first, const Sophus::SE3d& motion, Eigen::
 SchmidtMsckf::RowPose SchmidtMsckf::rowPose(const Clone& clone, int unit, double v) const {
   const double tau = rig_.unit(unit).rowTime(v);
   if (tau == 0.0) return {.value = clone.pose.value, .first = clone.pose.first, .motion = {}};
-  const Sophus::SE3d motion = clone.motion(tau);
+  const Sophus::SE3d motion = clone.rows.at(tau);
   return {.value = clone.pose.value * motion,
           .first = clone.pose.first * motion,
           .shifted = true,
           .motion = motion};
 }
 
+RowMotion SchmidtMsckf::constantMotion() const {
+  // Rate at the clone: the newest samples only, as a lag of kOmegaWindow / 2 would be a larger
+  // error here than the gyro noise
+  Eigen::Vector3d omega = Eigen::Vector3d::Zero();
+  double span = 0.0;
+  for (auto it = omega_hist_.rbegin(); it != omega_hist_.rend() && span < kRowRateWindow; ++it) {
+    omega += it->first * it->second;
+    span += it->first;
+  }
+  if (span > 0.0) omega /= span;
+  const Eigen::Vector3d velocity = imu_.value.T_wb.so3().inverse() * imu_.value.v;
+  std::vector<RowMotion::Sample> samples;
+  for (const double tau : {-half_readout_, half_readout_}) {
+    samples.push_back({.tau = tau, .pose = {Sophus::SO3d::exp(tau * omega), tau * velocity}});
+  }
+  return RowMotion(std::move(samples));
+}
+
 // Stochastic cloning.  The clone equals the current pose, so with the
 // selector J (6×n) picking [δp, δθ] out of the IMU block:
 //   P ← [[P, P Jᵀ], [J P, J P Jᵀ]]
 // The new clone goes after the existing clones, before the landmarks.
-void SchmidtMsckf::augmentClone() {
+void SchmidtMsckf::augmentClone(RowMotion rows) {
   EASY_FUNCTION(profiler::colors::Green);
   const Eigen::Index n = dim();
   const Eigen::Index pos = numActive();  // the new clone's first column
@@ -401,21 +420,12 @@ void SchmidtMsckf::augmentClone() {
     JPJt.rightCols<3>() = JP.middleCols<3>(6);
   }
   insertBlock(pos, JP, JPJt);
-  // Rate at the clone: the newest samples only, as a lag of kOmegaWindow / 2 would be a larger
-  // error here than the gyro noise
-  Eigen::Vector3d omega = Eigen::Vector3d::Zero();
-  double span = 0.0;
-  for (auto it = omega_hist_.rbegin(); it != omega_hist_.rend() && span < kRowRateWindow; ++it) {
-    omega += it->first * it->second;
-    span += it->first;
-  }
-  if (span > 0.0) omega /= span;
+  if (half_readout_ > 0.0 && rows.empty()) rows = constantMotion();
   clones_.push_back({.id = next_clone_id_++,
                      .pose = {.value = imu_.value.T_wb, .first = imu_.first.T_wb},
                      .time = time_,
                      .keyframe = clones_.empty(),  // the first frame anchors the window
-                     .omega = omega,
-                     .velocity = imu_.value.T_wb.so3().inverse() * imu_.value.v,
+                     .rows = std::move(rows),
                      .points = {}});
   if (recorder_) {
     // δx' = A δx: the identity on the old states, the selector J in the new rows
@@ -609,12 +619,12 @@ std::vector<std::pair<int, SchmidtMsckf::Track>> SchmidtMsckf::pairTracks(
 }
 
 // Update
-void SchmidtMsckf::update(const std::vector<Feature>& features) {
+void SchmidtMsckf::update(const std::vector<Feature>& features, RowMotion rows) {
   EASY_FUNCTION(profiler::colors::Green);
   stats_ = UpdateStats{};
   diagnostics_.clear();
   landmark_diagnostics_.clear();
-  augmentClone();
+  augmentClone(std::move(rows));
   const int current_id = clones_.back().id;
 
   // 1. Sort observations into landmark observations and track observations
