@@ -124,6 +124,7 @@ EurocRunner::EurocRunner(RunOptions options, const Config& config, const EurocRe
     log_->info("Cameras: {}", describe(rig_.unit(i)));
     trackers_.emplace_back(rig_.unit(i), config.tracker, i, rig_.size());
   }
+  if (config.estimator.map.max_points > 0) map_.emplace(config.map_search);
   trajectory_ << "# timestamp,px,py,pz,qw,qx,qy,qz\n";
   for (const AuxiliaryImuParams& imu : config.estimator.auxiliary_imus)
     auxiliary_.emplace_back(imu.noise);
@@ -243,6 +244,10 @@ EurocRunner::PendingFrame EurocRunner::trackFrame(const CameraFrame& images) {
     const cv::Mat left = *image++;
     const cv::Mat right = rig_.unit(i).has_right ? *image++ : cv::Mat();
     const auto features = tracker.track(left, right);
+    if (map_) {
+      frame.images.push_back(left);
+      frame.references.push_back(tracker.references());
+    }
     frame.features.insert(frame.features.end(), features.begin(), features.end());
 
     const auto& stats = tracker.lastStats();
@@ -292,7 +297,15 @@ void EurocRunner::updateFilter(PendingFrame&& frame, double exposure_time) {
   RowMotion rows;
   if (const double half = estimator_.halfReadout(); half > 0.0)
     rows = motion_prior_.rowMotion(prior, exposure_time, half).value_or(RowMotion());
-  estimator_.update(frame.features, std::move(rows));
+  if (map_) {
+    const auto search = Clock::now();
+    const SchmidtMsckf::MapMatches matches = map_->find(estimator_, frame.images, rows);
+    totals_.map_search += Clock::now() - search;
+    estimator_.update(frame.features, std::move(rows), matches);
+    map_->update(estimator_, frame.references);
+  } else {
+    estimator_.update(frame.features, std::move(rows));
+  }
   const ImuState& state = estimator_.state();
   motion_prior_.onUpdate(frame.stamp, exposure_time, state.T_wb);
   const Milliseconds elapsed = Clock::now() - begin;
@@ -552,6 +565,14 @@ bool EurocRunner::report() const {
         rig_.size() > 1 ? " (summed over the camera units)" : "");
   }
   logAuxiliary();
+  if (map_) {
+    const LiveMap::Stats& m = map_->stats();
+    log_->info(
+        "Live map: {} searches, {} matches, {} after a break, {} in another camera than the "
+        "first one, {:.2f} ms/frame for the search",
+        m.tried, m.found, m.after_break, m.other_camera,
+        totals_.map_search.count() / std::max(totals_.updates, 1));
+  }
   const auto& p = estimator_.state().T_wb.translation();
   log_->info("Processed {} frames, {} IMU samples", totals_.updates, reader_.numImu());
   log_->info("Final pos: ({:.3f}, {:.3f}, {:.3f})", p.x(), p.y(), p.z());

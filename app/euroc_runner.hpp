@@ -7,6 +7,7 @@
 #include "ekf_vio/config.hpp"
 #include "ekf_vio/dynamic_start.hpp"
 #include "ekf_vio/euroc_reader.hpp"
+#include "ekf_vio/live_map.hpp"
 #include "ekf_vio/motion_prior.hpp"
 #include "ekf_vio/schmidt_msckf.hpp"
 #include "ekf_vio/sequencer.hpp"
@@ -20,6 +21,8 @@
 #endif  // EKF_VIO_WITH_RERUN
 
 #include <spdlog/logger.h>
+
+#include <opencv2/core.hpp>
 
 #include <chrono>
 #include <fstream>
@@ -58,6 +61,9 @@ class EurocRunner {
     Milliseconds track{};
     StereoTracker::TrackStats track_stats;  // of the first unit, like the images
     std::vector<StereoTracker::PointDiagnostic> point_diagnostics;
+    // With a live map: the left image of each unit and the first patches of its features
+    std::vector<cv::Mat> images;
+    std::vector<LiveMap::References> references;
   };
 
   void createInitializers();
@@ -93,6 +99,7 @@ class EurocRunner {
 
   SchmidtMsckf estimator_;
   std::vector<StereoTracker> trackers_;  // one per unit of the rig
+  std::optional<LiveMap> map_;
   MotionPriorSource motion_prior_;
   Sequencer<PendingFrame> sequencer_;
   std::vector<AuxiliaryImuBuffer> auxiliary_;  // one per auxiliary IMU
@@ -119,6 +126,7 @@ class EurocRunner {
     int updates = 0;
     Milliseconds track{};
     Milliseconds update{};
+    Milliseconds map_search{};  // part of `update`
     long tracked_frames = 0;
     long features = 0;
     long stereo_features = 0;

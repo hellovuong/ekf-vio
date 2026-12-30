@@ -68,6 +68,25 @@ estimator:
   min_update_tracks: 5
   max_landmarks:    0
 
+# ── Live map ──────────────────────────────────────────────────
+# Long tracks stay in the filter as points and are looked for in both cameras, also after a break
+# (docs/ekf_vio_math.md §24).  Off, because it more than doubles the time of the update.  With 100
+# points the ATE is about 12 % lower.
+map:
+  max_points:        0       # in the filter; the update takes longer with more
+  observed_points:   40      # add points until this many are seen in a frame
+  max_new_points:    4       # per frame
+  min_track_length:  8       # observations before a track becomes a point
+  min_parallax:      0.2     # rad between two of its rays: its distance is then well known
+  sigma_pixel:       6.0     # px: the error of a point repeats from frame to frame, so one
+                             # observation counts much less than one of a new track
+  gate_px:           2.0     # farthest from the predicted pixel
+  max_theta:         1.7     # rad from the axis: beyond 90°, where the views overlap
+  min_zncc:          0.85    # of a match with the first patch
+  search_radius:     6.0     # px
+  max_misses:        45      # frames in view without a match before a point is forgotten
+  max_retry_interval: 8      # frames; a point that is not found is tried less and less often
+
 # ── Feature Tracker ───────────────────────────────────────────
 tracker:
   max_features:      150     # enough when chosen by information (docs/ekf_vio_math.md §22)

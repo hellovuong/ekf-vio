@@ -39,7 +39,8 @@ namespace ekf_vio {
 //  window, the gates and the update are common to all units.
 //
 //  Active states A = [x_I; π] are corrected; landmarks L are consider states
-//  with Kalman gain 0.  Covariance P is (18 + 6N + 3M)².
+//  with Kalman gain 0.  With a live map (MapParams) the landmarks are active too.  Covariance P is
+//  (18 + 6N + 3M)².
 //
 //  Per IMU sample  (predict):
 //    x_I ← RK4 mechanisation;  P_II ← Φ P_II Φᵀ + Q_d;  P_I,· ← Φ P_I,·
@@ -174,6 +175,22 @@ class SchmidtMsckf {
     }
   };
 
+  // Live map (math doc §24): long tracks become map points, which stay in the state while they are
+  // not seen, so that a point found again corrects the drift since then.  Unlike the Schmidt
+  // landmarks they are corrected by the updates.  Used instead of max_landmarks, with single
+  // cameras only; LiveMap finds the points in the images.
+  struct MapParams {
+    int max_points = 0;         // in the state; 0 = off
+    int observed_points = 40;   // promote tracks until this many points are seen in a frame
+    int max_new_points = 4;     // per frame
+    int min_track_length = 8;   // observations of a track before it is promoted
+    double min_parallax = 0.2;  // rad between two of its rays: its range is then well known
+    // px, noise of an observation.  The error of a point repeats from frame to frame (its patch,
+    // the lens model), so an observation tells much less than an independent one.
+    double sigma_pixel = 6.0;
+    double gate_px = 2.0;  // largest distance from the predicted pixel
+  };
+
   struct Params {
     ImuPropagator::NoiseParams imu;
     double sigma_pixel = 1.5;  // px, per component of [u_l, v_l, u_r, v_r]
@@ -200,6 +217,7 @@ class SchmidtMsckf {
     // 0 = off.  With one or two residuals no other one can expose a wrong match or a moving point.
     // The tracks used up in a skipped update are lost: nothing is applied later.
     int min_update_tracks = 5;
+    MapParams map;
     CalibrationParams calibration;
     std::vector<AuxiliaryImuParams> auxiliary_imus;
     msckf::TriangulationParams triangulation;
@@ -212,7 +230,8 @@ class SchmidtMsckf {
   // max_landmarks < 0, sigma_pixel <= 0, gate_rms_px < 0, shift_gate_min_range < 0,
   // shift_gate_sigmas <= 0, shift_gate_noise_px <= 0, min_update_tracks < 0,
   // keyframe_min_overlap outside [0, 1], keyframe_min_parallax <= 0, keyframe_max_interval <= 0 or
-  // a rig without a camera.
+  // a rig without a camera; with a map also if max_landmarks > 0, a unit is a pair or a value of
+  // MapParams is out of range.
   SchmidtMsckf(CameraRig rig, const Params& params);
   SchmidtMsckf(StereoRig rig, const Params& params)
       : SchmidtMsckf(CameraRig(std::move(rig)), params) {}
@@ -244,11 +263,24 @@ class SchmidtMsckf {
     return auxiliary_stats_.at(static_cast<std::size_t>(k));
   }
 
+  // A map point found in the image of a unit
+  struct MapObservation {
+    int feature_id = 0;
+    int unit = 0;
+    Eigen::Vector2d px;
+  };
+  struct MapMatches {
+    std::vector<MapObservation> found;  // a point may be seen by several units
+    std::vector<int> lost;              // feature ids of points to forget
+  };
+
   // Process the tracked features of all units in one frame (call after predicting to the image
   // time).  Feature ids must be unique over the units.  With a rolling shutter `rows` is the body
   // motion within the exposure (MotionPriorSource::rowMotion); without it the filter takes its
   // newest rate and velocity as constant.
-  void update(const std::vector<Feature>& features, RowMotion rows = {});
+  // `map`: where LiveMap found the map points in the same images.
+  void update(const std::vector<Feature>& features, RowMotion rows = {},
+              const MapMatches& map = {});
   // Half of the longest readout of the cameras [s], 0 without a rolling shutter
   [[nodiscard]] double halfReadout() const { return half_readout_; }
 
@@ -274,6 +306,9 @@ class SchmidtMsckf {
   [[nodiscard]] int numLandmarks() const { return static_cast<int>(landmarks_.size()); }
   [[nodiscard]] Eigen::Vector3d landmarkPosition(int j) const {
     return landmarks_.at(static_cast<std::size_t>(j)).point.value;
+  }
+  [[nodiscard]] int landmarkFeature(int j) const {
+    return landmarks_.at(static_cast<std::size_t>(j)).feature_id;
   }
   [[nodiscard]] Eigen::Matrix3d landmarkCovariance(int j) const {
     if (j < 0 || j >= numLandmarks())
@@ -458,9 +493,11 @@ class SchmidtMsckf {
   using Track = std::vector<TrackObs>;
   struct Landmark {
     int feature_id = 0;
-    // value: p_w, fixed (Schmidt states are never corrected); first: the triangulated point
-    // its initial Jacobians were evaluated at
+    // value: p_w, fixed for a Schmidt landmark, corrected for a map point; first: the triangulated
+    // point its initial Jacobians were evaluated at
     Estimate<Eigen::Vector3d> point;
+    double last_seen = 0.0;  // filter time [s]
+    int rejections = 0;      // of its last observations in a row
   };
   // What the window management of one frame will do
   struct WindowPlan {
@@ -530,6 +567,13 @@ class SchmidtMsckf {
   }
   void startAuxiliaryInterval();
   void updateRmsGate();
+  [[nodiscard]] bool mapEnabled() const { return params_.map.max_points > 0; }
+  // Largest angle between the newest ray of a track and another one [rad]
+  [[nodiscard]] double parallax(const Track& track) const;
+  // Long enough, seen from different directions, and not next to an observed map point
+  [[nodiscard]] bool fitForMap(const Track& track) const;
+  // Forget the lost points and, if new ones need the room, those not seen for the longest time
+  void trimMap(const std::vector<int>& lost);
   // Mean corrected body rate of the last kOmegaWindow seconds without the two newest readings,
   // whose noise is in the residual of the auxiliary IMUs
   [[nodiscard]] Eigen::Vector3d pastRate() const;
@@ -589,6 +633,7 @@ class SchmidtMsckf {
   Eigen::MatrixXd P_;
   std::unordered_map<int, Track> tracks_;
   std::vector<Landmark> landmarks_;
+  std::vector<MapObservation> map_observations_;      // of this frame, also those of the tracker
   std::unordered_map<int, int> landmark_of_feature_;  // feature id → landmark index
   int next_clone_id_ = 0;
   double time_ = 0.0;  // [s] since initialize()

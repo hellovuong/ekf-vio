@@ -252,6 +252,10 @@ the pair cam0 and cam1; `[[0], [1]]` uses the same two as single cameras, for a 
 A rolling shutter needs `readout` in `cam<N>`, the time from the first to the last row in seconds (§8.2).
 `tracker.max_features` counts per unit. Without a pair the filter cannot start in motion (§8.1, §11.5).
 
+**Live map.** `map.max_points: 100` keeps long tracks in the filter as points and finds them again, also after a
+break and in another camera, so a return to a known place removes drift. For rigs of single cameras;
+off unless set (§24).
+
 **Auxiliary IMUs.** `imu.auxiliary: [1, 2]` adds the IMUs in `mav0/imu1` and `mav0/imu2` to the base IMU `imu0`.
 IMU N needs a block `imu<N>` inside `imu:` with its pose `T_BS` (IMU N to base IMU). The noise values default to
 those of the base IMU, and `time_offset` and the priors `sigma_*` are optional. The filter estimates the pose,

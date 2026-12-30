@@ -61,6 +61,20 @@ std::optional<Eigen::VectorXd> schmidtUpdate(Eigen::MatrixXd& P, Eigen::Index n_
   return dx;
 }
 
+std::optional<Eigen::VectorXd> ekfUpdate(Eigen::MatrixXd& P, const Eigen::MatrixXd& PHt,
+                                         const Eigen::MatrixXd& S, const Eigen::VectorXd& r) {
+  const Eigen::LLT<Eigen::MatrixXd> llt(S);
+  if (llt.info() != Eigen::Success) return std::nullopt;
+  // S = L Lᵀ and W = L⁻¹ (P Hᵀ)ᵀ:  K r = Wᵀ L⁻¹ r,  K S Kᵀ = Wᵀ W
+  Eigen::MatrixXd W = PHt.transpose();
+  llt.matrixL().solveInPlace(W);
+  Eigen::VectorXd dx = W.transpose() * llt.matrixL().solve(r);
+  if (!dx.allFinite()) return std::nullopt;
+  P.selfadjointView<Eigen::Lower>().rankUpdate(W.transpose(), -1.0);
+  P.triangularView<Eigen::StrictlyUpper>() = P.transpose();
+  return dx;
+}
+
 std::optional<Eigen::VectorXd> schmidtUpdateMasked(Eigen::MatrixXd& P,
                                                    const std::vector<bool>& active,
                                                    const Eigen::MatrixXd& PHt,

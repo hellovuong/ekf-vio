@@ -153,7 +153,6 @@ class StereoTracker {
   void setDiagnostics(bool enabled) { diagnostics_enabled_ = enabled; }
   [[nodiscard]] const std::vector<PointDiagnostic>& lastDiagnostics() const { return diagnostics_; }
 
- private:
   // The patch around a feature in the frame where it was first seen
   struct ReferencePatch {
     cv::Mat image;           // cut out of that frame
@@ -164,6 +163,12 @@ class StereoTracker {
     Sophus::SE3d T_cur_ref;
   };
 
+  // Of the features of the last track() call, by feature id
+  [[nodiscard]] const std::unordered_map<int, ReferencePatch>& references() const {
+    return references_;
+  }
+
+ private:
   struct CameraPrior {
     Sophus::SE3d T_c1_c0;  // between the middle rows
     RowMotion rows0;       // empty: all rows at once

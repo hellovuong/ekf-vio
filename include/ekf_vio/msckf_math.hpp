@@ -67,6 +67,13 @@ void compressMeasurement(Eigen::MatrixXd& H, Eigen::VectorXd& r);
                                                            const Eigen::MatrixXd& S,
                                                            const Eigen::VectorXd& r);
 
+// The same with every state active: a plain EKF update.  It forms half of the symmetric product, so
+// it takes about half the time of schmidtUpdate.
+[[nodiscard]] std::optional<Eigen::VectorXd> ekfUpdate(Eigen::MatrixXd& P,
+                                                       const Eigen::MatrixXd& PHt,
+                                                       const Eigen::MatrixXd& S,
+                                                       const Eigen::VectorXd& r);
+
 // Schmidt update with an arbitrary set of consider states: active[i] = false means state i gets
 // gain 0 and its mean is not changed (calibration blocks in "consider" mode sit between active
 // states).  With A the active and C the consider indices:

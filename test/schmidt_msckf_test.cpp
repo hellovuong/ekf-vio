@@ -158,6 +158,34 @@ struct NoiseFreeRig {
   }
 };
 
+// What LiveMap would report for a frame of VioSimulator::rigFeatures: the features of the map
+// points, taken out of `features`.  A point has an id per unit there; the filter knows it by one of
+// them.
+ekf_vio::SchmidtMsckf::MapMatches takeMapMatches(const ekf_vio::SchmidtMsckf& filter, int units,
+                                                 std::vector<ekf_vio::Feature>& features) {
+  std::map<int, int> point;  // simulated landmark → feature id in the filter
+  for (int j = 0; j < filter.numLandmarks(); ++j)
+    point[filter.landmarkFeature(j) / units] = filter.landmarkFeature(j);
+  ekf_vio::SchmidtMsckf::MapMatches out;
+  std::erase_if(features, [&](const ekf_vio::Feature& f) {
+    const auto it = point.find(f.id / units);
+    if (it == point.end()) return false;
+    out.found.push_back({.feature_id = it->second, .unit = f.unit, .px = {f.u_l, f.v_l}});
+    return true;
+  });
+  return out;
+}
+
+// Map parameters for the noise of the simulator
+ekf_vio::SchmidtMsckf::MapParams simulatedMap(double sigma_pixel) {
+  ekf_vio::SchmidtMsckf::MapParams map;
+  map.max_points = 40;
+  map.observed_points = 15;
+  map.sigma_pixel = sigma_pixel;
+  map.gate_px = 10.0 * sigma_pixel;
+  return map;
+}
+
 std::vector<int> keyframeIds(const ekf_vio::SchmidtMsckf& filter) {
   std::vector<int> ids;
   for (int i = 0; i < filter.numClones(); ++i) {
@@ -393,6 +421,28 @@ TEST(SchmidtUpdateTest, DelayedInitThenOptimalUpdateEqualsSlam) {
   EXPECT_LT((P_dl - slam.P).cwiseAbs().maxCoeff(), 1e-10 * scale);
   EXPECT_LT((dx.head(n) - slam.dx.head(n)).cwiseAbs().maxCoeff(), 1e-10);
   EXPECT_LT((df0 + dx.tail(3) - slam.dx.tail(3)).cwiseAbs().maxCoeff(), 1e-10);
+}
+
+// The map update forms half of the symmetric product; the result is that of schmidtUpdate
+TEST(SchmidtUpdateTest, EkfUpdateEqualsTheUpdateWithAllStatesActive) {
+  std::mt19937 rng(21U);
+  constexpr Eigen::Index n = 40;
+  const Eigen::MatrixXd P0 = randomSpd(n, rng);
+  const Eigen::MatrixXd H = randomMatrix(12, n, rng);
+  const Eigen::VectorXd r = randomMatrix(12, 1, rng);
+  const Eigen::MatrixXd PHt = P0 * H.transpose();
+  Eigen::MatrixXd S = H * PHt;
+  S.diagonal().array() += 0.3;
+  Eigen::MatrixXd P_a = P0;
+  Eigen::MatrixXd P_b = P0;
+  const auto a = msckf::schmidtUpdate(P_a, n, PHt, S, r);
+  const auto b = msckf::ekfUpdate(P_b, PHt, S, r);
+  if (!a || !b) FAIL() << "no result";
+  EXPECT_LT((*a - *b).norm(), 1e-12 * a->norm());
+  EXPECT_LT((P_a - P_b).norm(), 1e-12 * P_a.norm());
+  EXPECT_TRUE((P_b.array() == P_b.transpose().array()).all());
+  // Not positive definite: nothing changes
+  EXPECT_FALSE(msckf::ekfUpdate(P_b, PHt, -S, r).has_value());
 }
 
 TEST(MsckfMathTest, QrCompressionIsLossless) {
@@ -746,6 +796,132 @@ TEST(SchmidtMsckfTest, BackCameraCarriesTheFilterWhileTheFrontIsBlind) {
   EXPECT_LT(se[1], 0.25 * se[0]);
 }
 
+// Two single cameras on a path that comes back to the same places.  The map points stay in the
+// state while no camera sees them, and seeing them again takes the drift since then away.  The
+// error agrees with the covariance.
+TEST(SchmidtMsckfTest, MapPointsRemoveTheDriftOnAReturn) {
+  constexpr unsigned kRuns = 4;
+  const ekf_vio::CameraRig all = sim::multiCameraRig(false);
+  const ekf_vio::CameraRig rig({all.unit(0), all.unit(2)});
+  const ImuMat P0 = ImuMat::Identity() * 1e-6;
+  const Eigen::LLT<ImuMat> L0(P0);
+  std::array<double, 2> se{};  // without and with the map
+  double nees_pos = 0.0;
+  double nees_ori = 0.0;
+  int samples = 0;
+  int returns = 0;         // of a point that was out of sight for over 2 s
+  int other_camera = 0;    // observations by another camera than the first one
+  double max_shift = 0.0;  // of a map point by the updates
+  for (unsigned run = 0; run < kRuns; ++run) {
+    for (const bool with_map : {false, true}) {
+      sim::SimConfig cfg;
+      cfg.motion = sim::Motion::kRich;
+      sim::VioSimulator simu(cfg, sim::defaultCamera(), 5000U + run);
+      ekf_vio::SchmidtMsckf::Params params;
+      params.sigma_pixel = cfg.sigma_pixel;
+      params.max_landmarks = 0;
+      if (with_map) params.map = simulatedMap(cfg.sigma_pixel);
+      ekf_vio::SchmidtMsckf filter(rig, params);
+      std::mt19937 rng(800U + run);
+      std::normal_distribution<double> nd(0.0, 1.0);
+      const ImuVec e0 = L0.matrixL() * ImuVec::NullaryExpr([&] { return nd(rng); });
+      const ekf_vio::ImuState truth0 = simu.truth(0.0);
+      ekf_vio::ImuState x0 = truth0;
+      x0.T_wb = Sophus::SE3d(truth0.T_wb.so3() * Sophus::SO3d::exp(-e0.segment<3>(6)),
+                             truth0.T_wb.translation() - e0.segment<3>(0));
+      x0.v -= e0.segment<3>(3);
+      x0.b_g -= e0.segment<3>(9);
+      x0.b_a -= e0.segment<3>(12);
+      x0.s_g -= e0.segment<3>(15);
+      filter.initialize(x0, P0);
+      const double dt = simu.imuDt();
+      (void)simu.imu(0.0);
+      std::map<int, double> seen;             // feature id → time
+      std::map<int, Eigen::Vector3d> before;  // feature id → position
+      for (int k = 1; k <= 6000; ++k) {
+        const double t = k * dt;
+        filter.predict(simu.imu(t), dt);
+        if (k % 10 != 0) continue;
+        auto features = simu.rigFeatures(t, rig, 0.0);
+        const auto matches = takeMapMatches(filter, rig.size(), features);
+        for (const auto& o : matches.found) {
+          const auto [it, added] = seen.try_emplace(o.feature_id, t);
+          returns += t - it->second > 2.0 ? 1 : 0;
+          it->second = t;
+          other_camera += o.feature_id % rig.size() != o.unit ? 1 : 0;
+        }
+        filter.update(features, {}, matches);
+        ASSERT_LE(filter.numLandmarks(), params.map.max_points);
+        for (int j = 0; j < filter.numLandmarks(); ++j) {
+          const auto [it, added] =
+              before.try_emplace(filter.landmarkFeature(j), filter.landmarkPosition(j));
+          max_shift = std::max(max_shift, (filter.landmarkPosition(j) - it->second).norm());
+          it->second = filter.landmarkPosition(j);
+        }
+        const auto e = sim::errorState(filter.state(), simu.truth(t));
+        if (t > 20.0) se[with_map ? 1 : 0] += e.segment<3>(0).squaredNorm();
+        if (!with_map) continue;
+        nees_pos += sim::nees(e, filter.imuCovariance(), 0, 3);
+        nees_ori += sim::nees(e, filter.imuCovariance(), 6, 3);
+        ++samples;
+      }
+    }
+  }
+  RecordProperty("anees_pos", std::to_string(nees_pos / samples));
+  RecordProperty("anees_ori", std::to_string(nees_ori / samples));
+  RecordProperty("rmse_ratio", std::to_string(std::sqrt(se[1] / se[0])));
+  EXPECT_GT(returns, 20);
+  EXPECT_GT(other_camera, 100);
+  EXPECT_GT(max_shift, 1e-4);
+  EXPECT_LT(se[1], 0.7 * se[0]);
+  // 95 % band of χ²(4·3)/4
+  EXPECT_GT(nees_pos / samples, 1.10);
+  EXPECT_LT(nees_pos / samples, 5.84);
+  EXPECT_GT(nees_ori / samples, 1.10);
+  EXPECT_LT(nees_ori / samples, 5.84);
+}
+
+// The room for new points comes from those not seen for the longest time; a lost point leaves
+TEST(SchmidtMsckfTest, MapForgetsLostPoints) {
+  const ekf_vio::CameraRig all = sim::multiCameraRig(false);
+  const ekf_vio::CameraRig rig({all.unit(0), all.unit(2)});
+  const sim::SimConfig cfg;
+  sim::VioSimulator simu(cfg, sim::defaultCamera(), 11U);
+  ekf_vio::SchmidtMsckf::Params params;
+  params.max_landmarks = 0;
+  params.map = simulatedMap(cfg.sigma_pixel);
+  ekf_vio::SchmidtMsckf filter(rig, params);
+  filter.initialize(simu.truth(0.0), ImuMat::Identity() * 1e-6);
+  const double dt = simu.imuDt();
+  (void)simu.imu(0.0);
+  int k = 0;
+  const auto step = [&](const std::vector<int>& lost, bool see_map) {
+    do {
+      ++k;
+      filter.predict(simu.imu(k * dt), dt);
+    } while (k % 10 != 0);
+    auto features = simu.rigFeatures(k * dt, rig, 0.0);
+    auto matches = takeMapMatches(filter, rig.size(), features);
+    if (!see_map) matches.found.clear();
+    matches.lost = lost;
+    filter.update(features, {}, matches);
+  };
+  while (filter.numLandmarks() < 8 && k < 4000)
+    step({}, true);
+  ASSERT_GE(filter.numLandmarks(), 8);
+  const int id = filter.landmarkFeature(2);
+  const auto known = [&](int feature) {
+    for (int j = 0; j < filter.numLandmarks(); ++j) {
+      if (filter.landmarkFeature(j) == feature) return true;
+    }
+    return false;
+  };
+  step({}, false);  // not seen: it stays
+  EXPECT_TRUE(known(id));
+  step({id}, false);
+  EXPECT_FALSE(known(id));
+}
+
 // A constant gyro scale error must end up in s_g, from a zero initial guess.
 TEST(SchmidtMsckfTest, EstimatesGyroScale) {
   sim::SimConfig cfg;
@@ -1028,6 +1204,28 @@ TEST(SchmidtMsckfTest, RejectsInvalidParameters) {
   p.min_track_length = 2;
   p.max_keyframes = 1;
   EXPECT_NO_THROW(ekf_vio::SchmidtMsckf(cam, p));
+
+  const ekf_vio::CameraRig single = sim::multiCameraRig(false);
+  const auto withMap = [] {
+    ekf_vio::SchmidtMsckf::Params q;
+    q.max_landmarks = 0;
+    q.map.max_points = 50;
+    return q;
+  };
+  EXPECT_NO_THROW(ekf_vio::SchmidtMsckf(single, withMap()));
+  EXPECT_THROW(ekf_vio::SchmidtMsckf(cam, withMap()), std::invalid_argument);  // a stereo pair
+  p = withMap();
+  p.max_landmarks = 5;
+  EXPECT_THROW(ekf_vio::SchmidtMsckf(single, p), std::invalid_argument);
+  p = withMap();
+  p.map.max_points = -1;
+  EXPECT_THROW(ekf_vio::SchmidtMsckf(single, p), std::invalid_argument);
+  p = withMap();
+  p.map.sigma_pixel = 0.0;
+  EXPECT_THROW(ekf_vio::SchmidtMsckf(single, p), std::invalid_argument);
+  p = withMap();
+  p.map.min_track_length = 2;
+  EXPECT_THROW(ekf_vio::SchmidtMsckf(single, p), std::invalid_argument);
 }
 
 TEST(SchmidtMsckfTest, UpdatesCorrectClonesAndKeepCovariancePsd) {
@@ -1529,7 +1727,11 @@ ContractRun runContract(const ekf_vio::SchmidtMsckf::Params& params, unsigned se
     filter.predict(simu.imu(k * dt), dt);
     if (filter.linearizationView().dim() != filter.covariance().rows()) ++out.layout_mismatches;
     if (k % 10 != 0) continue;
-    filter.update(cameras ? simu.rigFeatures(k * dt, *cameras, 0.0) : simu.stereoFeatures(k * dt));
+    auto features = cameras ? simu.rigFeatures(k * dt, *cameras, 0.0) : simu.stereoFeatures(k * dt);
+    ekf_vio::SchmidtMsckf::MapMatches matches;
+    if (cameras && params.map.max_points > 0)
+      matches = takeMapMatches(filter, cameras->size(), features);
+    filter.update(features, {}, matches);
     if (filter.linearizationView().dim() != filter.covariance().rows()) ++out.layout_mismatches;
     out.pair_tracks += filter.lastStats().pair_tracks_accepted;
     for (const auto& d : filter.lastLandmarkDiagnostics()) {
@@ -1610,6 +1812,17 @@ TEST(FirstEstimateContractTest, HoldsWithARollingShutter) {
   for (auto& unit : cameras.units)
     unit.readout = 0.03;
   expectContract(runContract(params, 9U, 10.0, cameras));
+}
+
+// Map points are corrected by the updates, but their Jacobians stay at the triangulated point
+TEST(FirstEstimateContractTest, HoldsWithALiveMap) {
+  ekf_vio::SchmidtMsckf::Params params;
+  params.max_landmarks = 0;
+  params.map = simulatedMap(1.0);
+  params.map.max_points = 20;  // small, so that points leave
+  auto& c = params.calibration;
+  c.imu_extrinsics = c.time_offset = ekf_vio::SchmidtMsckf::CalibMode::kEstimate;
+  expectContract(runContract(params, 9U, 10.0, sim::multiCameraRig(false)));
 }
 
 // The view itself: N has the documented rows, and zero rows where the contract says so

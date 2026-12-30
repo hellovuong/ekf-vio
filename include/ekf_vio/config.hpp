@@ -11,6 +11,7 @@
 
 #include "ekf_vio/camera_model.hpp"
 #include "ekf_vio/dynamic_start.hpp"
+#include "ekf_vio/live_map.hpp"
 #include "ekf_vio/schmidt_msckf.hpp"
 #include "ekf_vio/static_initializer.hpp"
 #include "ekf_vio/stereo_tracker.hpp"
@@ -82,7 +83,8 @@ struct InitializationConfig {
 
 struct Config {
   CameraConfig camera;
-  SchmidtMsckf::Params estimator;  // blocks `estimator:`, `imu:` and `calibration:`
+  SchmidtMsckf::Params estimator;  // blocks `estimator:`, `imu:`, `calibration:` and `map:`
+  LiveMap::Params map_search;      // the other keys of the block `map:`
   // Key `imu.auxiliary`: the auxiliary IMUs to use, each by the number N of its folder mav0/imu<N>
   // and with a block `imu.imu<N>`.  In the order of estimator.auxiliary_imus.
   std::vector<int> auxiliary_imus;

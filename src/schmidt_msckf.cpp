@@ -92,6 +92,23 @@ SchmidtMsckf::SchmidtMsckf(CameraRig rig, const Params& params)
     throw std::invalid_argument("SchmidtMsckf: min_update_tracks must be >= 0, got " +
                                 std::to_string(params_.min_update_tracks));
   }
+  if (params_.map.max_points < 0) {
+    throw std::invalid_argument("SchmidtMsckf: map.max_points must be >= 0");
+  }
+  if (mapEnabled()) {
+    const MapParams& m = params_.map;
+    if (params_.max_landmarks > 0) {
+      throw std::invalid_argument("SchmidtMsckf: use either max_landmarks or the map");
+    }
+    if (std::ranges::any_of(rig_.units, &StereoRig::has_right)) {
+      throw std::invalid_argument("SchmidtMsckf: the map needs a rig of single cameras");
+    }
+    if (m.observed_points < 1 || m.max_new_points < 1 || m.max_new_points > m.max_points ||
+        m.min_track_length < params_.min_track_length || !(m.min_parallax >= 0.0) ||
+        !(m.sigma_pixel > 0.0) || !(m.gate_px > 0.0)) {
+      throw std::invalid_argument("SchmidtMsckf: map parameter out of range");
+    }
+  }
   rig0_ = rig_;
   td_ = params_.calibration.initial_time_offset;
   if (params_.calibration.imu_intrinsics != CalibMode::kFixed) {
@@ -678,6 +695,50 @@ SchmidtMsckf::WindowPlan SchmidtMsckf::planWindow() {
   return plan;
 }
 
+double SchmidtMsckf::parallax(const Track& track) const {
+  std::vector<Eigen::Vector3d> rays;  // in the world
+  rays.reserve(track.size());
+  for (const auto& o : track) {
+    const int k = cloneIndex(o.clone_id);
+    const StereoRig& unit = rig_.unit(o.unit);
+    Eigen::Vector3d ray;
+    if (k < 0 || !unit.cam0.unproject(o.z.head<2>(), ray)) continue;
+    rays.emplace_back(rowPose(clones_[k], o.unit, o.z(1)).value.so3() *
+                      (unit.T_c0_i.so3().inverse() * ray.normalized()));
+  }
+  double largest = 0.0;
+  for (const auto& r : rays) {
+    largest = std::max(largest, std::atan2(r.cross(rays.back()).norm(), r.dot(rays.back())));
+  }
+  return largest;
+}
+
+bool SchmidtMsckf::fitForMap(const Track& track) const {
+  constexpr double kMinDistance = 10.0;  // px: closer, it is likely the same point
+  const TrackObs& newest = track.back();
+  return std::cmp_greater_equal(track.size(), params_.map.min_track_length) &&
+         std::ranges::none_of(map_observations_,
+                              [&](const MapObservation& o) {
+                                return o.unit == newest.unit &&
+                                       (o.px - newest.z.head<2>()).norm() < kMinDistance;
+                              }) &&
+         parallax(track) >= params_.map.min_parallax;
+}
+
+void SchmidtMsckf::trimMap(const std::vector<int>& lost) {
+  for (const int id : lost) {
+    const auto it = landmark_of_feature_.find(id);
+    // The tracker may still follow a point that no longer looks like its first patch
+    if (it != landmark_of_feature_.end() && landmarks_[it->second].last_seen < time_)
+      removeLandmark(it->second);
+  }
+  while (numLandmarks() > params_.map.max_points - params_.map.max_new_points) {
+    const auto oldest = std::ranges::min_element(landmarks_, {}, &Landmark::last_seen);
+    if (oldest->last_seen >= time_) break;  // all are in use
+    removeLandmark(static_cast<int>(oldest - landmarks_.begin()));
+  }
+}
+
 // Tracks to use in this frame:
 //  - lost tracks, and tracks seen by the keyframe that leaves (its part of the
 //    information would be lost with the clone);
@@ -718,8 +779,15 @@ std::pair<std::vector<SchmidtMsckf::TrackTask>, std::vector<int>> SchmidtMsckf::
     const std::size_t len_b = tracks_.at(b).size();
     return len_a != len_b ? len_a > len_b : a < b;
   };
-  const auto room = static_cast<std::ptrdiff_t>(params_.max_landmarks) - numLandmarks() -
-                    std::ranges::count_if(tasks, &TrackTask::live);
+  std::ptrdiff_t room = static_cast<std::ptrdiff_t>(params_.max_landmarks) - numLandmarks() -
+                        std::ranges::count_if(tasks, &TrackTask::live);
+  if (mapEnabled()) {
+    const auto observed = std::ranges::count_if(
+        landmarks_, [this](const Landmark& l) { return l.last_seen >= time_; });
+    room = std::min<std::ptrdiff_t>(params_.map.max_new_points,
+                                    params_.map.observed_points - observed);
+    if (room > 0) std::erase_if(candidates, [this](int id) { return !fitForMap(tracks_.at(id)); });
+  }
   if (room > 0) {
     std::ranges::sort(candidates, longest_first);
     candidates.resize(std::min(candidates.size(), static_cast<std::size_t>(room)));
@@ -778,7 +846,8 @@ void SchmidtMsckf::updateRmsGate() {
 }
 
 // Update
-void SchmidtMsckf::update(const std::vector<Feature>& features, RowMotion rows) {
+void SchmidtMsckf::update(const std::vector<Feature>& features, RowMotion rows,
+                          const MapMatches& map) {
   EASY_FUNCTION(profiler::colors::Green);
   stats_ = UpdateStats{};
   diagnostics_.clear();
@@ -797,20 +866,39 @@ void SchmidtMsckf::update(const std::vector<Feature>& features, RowMotion rows) 
     int unit;
   };
   std::vector<LandmarkObs> landmark_obs;
+  map_observations_.clear();
+  if (mapEnabled()) {
+    // A match with the first patch replaces the tracker's pixel of the same point
+    for (const auto& o : map.found) {
+      const auto it = landmark_of_feature_.find(o.feature_id);
+      if (it == landmark_of_feature_.end()) continue;
+      landmark_obs.push_back({.id = o.feature_id,
+                              .z = Eigen::Vector4d(o.px.x(), o.px.y(), 0.0, 0.0),
+                              .stereo = false,
+                              .unit = o.unit});
+      seen.insert(o.feature_id);
+      landmarks_[it->second].last_seen = time_;
+      map_observations_.push_back(o);
+    }
+  }
   for (const auto& f : features) {
     if (!seen.insert(f.id).second) continue;  // duplicate id within one frame
     const Eigen::Vector4d z(f.u_l, f.v_l, f.u_r, f.v_r);
     const bool stereo = f.stereo && rig_.unit(f.unit).has_right;
     if (const auto it = landmark_of_feature_.find(f.id); it != landmark_of_feature_.end()) {
       landmark_obs.push_back({.id = f.id, .z = z, .stereo = stereo, .unit = f.unit});
+      landmarks_[it->second].last_seen = time_;
+      if (mapEnabled())
+        map_observations_.push_back({.feature_id = f.id, .unit = f.unit, .px = z.head<2>()});
     } else {
       tracks_[f.id].push_back(
           {.clone_id = current_id, .z = z, .stereo = stereo, .p_c = f.p_c, .unit = f.unit});
     }
   }
 
-  // 2. Marginalise landmarks the tracker lost (ids are not reused)
-  for (int j = numLandmarks() - 1; j >= 0; --j) {
+  // 2. Marginalise landmarks the tracker lost (ids are not reused); map points stay
+  if (mapEnabled()) trimMap(map.lost);
+  for (int j = numLandmarks() - 1; j >= 0 && !mapEnabled(); --j) {
     if (!seen.contains(landmarks_[j].feature_id)) removeLandmark(j);
   }
 
@@ -835,8 +923,10 @@ void SchmidtMsckf::update(const std::vector<Feature>& features, RowMotion rows) 
     if (accepted) track_res.push_back(std::move(res));
   };
   for (const auto& [id, live] : tasks) {
-    process(id, tracks_.at(id), params_.min_track_length,
-            live && numLandmarks() < params_.max_landmarks);
+    process(
+        id, tracks_.at(id), params_.min_track_length,
+        live && (mapEnabled() ? numLandmarks() < params_.map.max_points && fitForMap(tracks_.at(id))
+                              : numLandmarks() < params_.max_landmarks));
   }
   for (const auto& [id, part] : pairTracks(ended, plan.regular)) {
     const std::size_t used = track_res.size();
@@ -863,8 +953,10 @@ void SchmidtMsckf::update(const std::vector<Feature>& features, RowMotion rows) 
     if (accepted) {
       ++stats_.landmark_obs_accepted;
       landmark_res.push_back(res);
-    } else {
-      rejected.push_back(j);
+      landmarks_[j].rejections = 0;
+    } else if (constexpr int kMaxRejections = 3;
+               !mapEnabled() || ++landmarks_[j].rejections > kMaxRejections) {
+      if (!std::ranges::contains(rejected, j)) rejected.push_back(j);
     }
   }
 
@@ -1084,8 +1176,9 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
       const Eigen::Index n = dim();
       insertBlock(n, P_fx, P_ff);
       landmark_of_feature_[diag.feature_id] = numLandmarks();
-      landmarks_.push_back(
-          {.feature_id = diag.feature_id, .point = {.value = p_new, .first = p_f}});
+      landmarks_.push_back({.feature_id = diag.feature_id,
+                            .point = {.value = p_new, .first = p_f},
+                            .last_seen = time_});
       ++stats_.landmarks_promoted;
       diag.promoted = true;
       stats_.max_promotion_gap = std::max(stats_.max_promotion_gap, (p_new - p_f).norm());
@@ -1125,6 +1218,18 @@ bool SchmidtMsckf::landmarkResidual(int j, const Eigen::Vector4d& z, bool stereo
   if (pose.shifted) rowToClone(clone.pose.first, pose.motion, Hp);
 
   diag.residual = r.head<2>();
+  if (mapEnabled()) {
+    if (r.norm() > params_.map.gate_px) {
+      diag.outcome = LandmarkOutcome::kGateRejected;
+      return false;
+    }
+    // Whitened to the common sigma_pixel
+    const double w = params_.sigma_pixel / params_.map.sigma_pixel;
+    r *= w;
+    Hp *= w;
+    Hf *= w;
+    Hc *= w;
+  }
 
   // Gate with the block of P over [calibration, π_N, f_j]
   const Eigen::Index cc = cloneCol(c);
@@ -1261,11 +1366,12 @@ bool SchmidtMsckf::correct(const Eigen::MatrixXd& PHt, const Eigen::MatrixXd& S,
   EASY_FUNCTION(profiler::colors::Green);
   const Eigen::Index n = dim();
   const Eigen::Index cd = calib_dim_;
+  const Eigen::Index n_active = mapEnabled() ? n : numActive();
   std::optional<Eigen::VectorXd> correction;
   if (calib_consider_) {
     // Consider-mode calibration states sit between active states
     std::vector<bool> active(static_cast<std::size_t>(n), false);
-    for (Eigen::Index i = 0; i < numActive(); ++i)
+    for (Eigen::Index i = 0; i < n_active; ++i)
       active[i] = true;
     for (Eigen::Index i = 0; i < imu_intr_dim_; ++i)
       active[kImuIntrinsicsStart + i] = imu_intr_active_;
@@ -1274,6 +1380,8 @@ bool SchmidtMsckf::correct(const Eigen::MatrixXd& PHt, const Eigen::MatrixXd& S,
                                                          0.0;  // fixed: zero gain anyway
     }
     correction = msckf::schmidtUpdateMasked(P_, active, PHt, S, r);
+  } else if (mapEnabled()) {
+    correction = msckf::ekfUpdate(P_, PHt, S, r);
   } else {
     correction = msckf::schmidtUpdate(P_, numActive(), PHt, S, r);
   }
@@ -1316,7 +1424,9 @@ bool SchmidtMsckf::correct(const Eigen::MatrixXd& PHt, const Eigen::MatrixXd& S,
     T.translation() += dx.segment<3>(c);
     T.so3() = T.so3() * Sophus::SO3d::exp(dx.segment<3>(c + 3));
   }
-  // Landmarks: K_L = 0, their means stay where they were initialised.
+  // Schmidt landmarks: K_L = 0, their means stay where they were initialised
+  for (int j = 0; j < numLandmarks() && mapEnabled(); ++j)
+    landmarks_[j].point.value += dx.segment<3>(landmarkCol(j));
   return true;
 }
 

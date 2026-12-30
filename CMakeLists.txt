@@ -74,6 +74,7 @@ add_library(ekf_vio_core
     src/feature_selector.cpp
     src/guided_matcher.cpp
     src/imu_propagator.cpp
+    src/live_map.cpp
     src/motion_prior.cpp
     src/patch_aligner.cpp
     src/static_initializer.cpp
@@ -181,6 +182,7 @@ if(BUILD_TESTING)
       guided_matcher_test
       imu_preintegration_test
       imu_propagator_test
+      live_map_test
       motion_prior_test
       patch_aligner_test
       schmidt_msckf_test

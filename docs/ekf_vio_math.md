@@ -28,6 +28,7 @@ the current accuracy is in [benchmarks.md](benchmarks.md).
 - [21. Reference Patches](#21-reference-patches)
 - [22. Selection by Information](#22-selection-by-information)
 - [23. Auxiliary IMUs](#23-auxiliary-imus)
+- [24. Live Map](#24-live-map)
 
 ---
 
@@ -995,7 +996,8 @@ P_AA ← P_AA − K_A S K_Aᵀ,     P_AL ← P_AL − K_A (H P)_L,     P_LL ← 
 
 and the landmark means are not changed. Because the Joseph form is the true error
 covariance for any gain, the filter stays consistent. It is suboptimal: P_AA(Schmidt) ⪰
-P_AA(EKF-SLAM). Both properties are unit-tested.
+P_AA(EKF-SLAM). Both properties are unit-tested. The points of the live map (section 24) are active states
+instead.
 
 **Cost.** H is sparse (track rows touch the clone columns, each landmark row block touches
 6 + 3 columns, both also the calibration columns when present), so `P Hᵀ` and `S` are formed block by block. Track rows are QR-compressed
@@ -2621,10 +2623,74 @@ shows when the images are black for 4 s. Position error at the end of the blacko
 
 The blackout with the largest error (0.96 m) dominates the RMS, and one recording is a small sample.
 
+## 24. Live Map
+
+A track gives the filter its information once and is then dropped. When the camera comes back to the same place,
+nothing connects the new tracks with the old ones, so the drift in between stays. The live map (`map` in the config, off by
+default) keeps up to `max_points` long tracks in the state, also while no camera sees them, and looks for them in
+every image. It needs a rig of single cameras and replaces the Schmidt landmarks of section 10.6.
+
+**State.** A map point `p_f` enters the state by the delayed initialisation of section 10.6, with its full
+cross-covariance to the pose. Each new observation is an EKF update that corrects the point as well (`K_L ≠ 0`),
+unlike that of a Schmidt landmark:
+
+```
+r = z − π(T_CW p̂_f),   S = H P Hᵀ + σ²I,   δx = P Hᵀ S⁻¹ r,   P ← P − W Wᵀ,   W = P Hᵀ L⁻ᵀ,   S = L Lᵀ
+```
+
+With all states active only one half of the symmetric product `W Wᵀ` is formed.
+
+**Why a return removes drift.** With `δ` the pose drift since the point was last seen, the residual is
+`H_x δ + H_f δp_f + n`. The covariance of `δ` has grown by the odometry noise, the one of `p_f` has not, because the point does
+not move. The gain therefore puts most of the residual into the pose. The filter does not see the absolute
+position and heading, before or after: `H N = 0` still holds for the four directions of section 10.7, because the
+Jacobians on the point use its first estimate `p̄_f` also after `p̂_f` was corrected. The contract test runs with the map.
+
+**Which tracks.** A point is added when its rays span at least `min_parallax` (0.2 rad). Two rays with matching error `σ/f`
+and parallax `α` give the range with the relative error `σ / (f α)`, about 2 % for one pair at 1 px here; a nearly linear
+problem is then left for the filter. New points are added, at most `max_new_points` per frame, until
+`observed_points` are seen in the frame. When the map is full, the point that was not seen for the longest time leaves.
+
+**Finding points.** Each point is projected into every camera with the predicted pose, at the exposure time of its
+row (section 8.2). Its first patch, warped by the relative pose and range (section 21), is aligned by ECC (section 20)
+from the predicted pixel, then from two rings of starts around it, and accepted with a ZNCC of at least `min_zncc` within
+`search_radius`. So a point is found again after a break and also in the other camera. A point in view that is not found is tried less and less often,
+and forgotten after `max_misses` frames.
+
+**Overlap of back-to-back cameras.** The two fisheyes of the Hilti 2026 rig see about 200° each and share a ring around 90° from
+both axes. `max_theta` of 1.7 rad lets a point be matched in both at once there, so the hand-over from one
+camera to the other has no gap. As a stereo pair the ring is weak: the lenses are `b` = 3.6 cm apart, so the range error
+`σ_r / r = r σ / (f b)` is 4 % at 1 m but 18 % at 5 m for 0.3 px.
+
+**Noise.** Every observation is a match with the same first patch, so an error in the patch, the warp or the calibration repeats
+from frame to frame. For `n` observations with a white part `σ_w` and a constant part `σ_c` the mean has the
+variance `σ_w²/n + σ_c²`, while a filter that takes them as white with `σ` computes `σ²/n`. It is not overconfident
+as long as `σ² ≥ σ_w² + n σ_c²`. With `σ_w` = 0.3 px, `σ_c` = 0.6 px and `n` = 100 this gives `σ` = 6 px, the default of
+`sigma_pixel`. The assumed `σ_c` is a guess; what decided was that 6 px worked better than 3 px on real data. A χ² gate
+with 6 px would pass gross errors, so a fixed gate `gate_px` of 2 px comes first.
+
+**Simulation** (two back-to-back cameras on a path that returns, 4 runs of 30 s, `schmidt_msckf_test`): the position RMSE after 20 s is
+0.27 of that without the map, with a NEES of 2.3 in position and 3.2 in attitude (ideal 3).
+
+**Hilti 2026.** ATE RMSE with the shipped lens calibration and the defaults above, which were chosen on the five unscored recordings:
+
+| Recordings | Without | With 100 points | Ratio per recording (geometric mean) |
+|---|---|---|---|
+| 5 unscored, mean of 3 runs each | 13.1 cm | 12.9 cm | 1.00 |
+| 25 scored, 1 run each | 19.0 cm | 17.0 cm | 0.88 (95 % interval 0.78–0.98), 17 of 25 better |
+| of those, the first of each floor (10) | 18.2 cm | 16.5 cm | 0.93 (0.83–1.04), 7 of 10 better |
+
+The ten were fixed in advance, and the other 15 were added because ten did not decide it, so the interval over all 25 is somewhat
+optimistic. One recording gets much worse: its error (32 → 56 cm) arises in the first 15 s after the start. The gain costs
+time: the map stays off in `config/hilti_2026.yaml` because the front end and filter together are then too slow for 30 Hz. Only 1 to 2 % of the matches come after a
+break (two recordings looked at), so the case that helps most in simulation is rare here. The filter update takes 21 ms per frame instead of
+8 (one core at 2.8 GHz, 2 × 150 features).
+
 ---
 
 *Source references: `src/imu_propagator.cpp`, `src/msckf_math.cpp`, `src/schmidt_msckf.cpp`,
 `src/camera_model.cpp`, `src/guided_matcher.cpp`, `src/stereo_tracker.cpp`, `src/motion_prior.cpp`,
 `src/patch_aligner.cpp`, `src/feature_selector.cpp`,
 `src/static_initializer.cpp`, `src/imu_preintegration.cpp`, `src/dynamic_initializer.cpp`,
-`src/stereo_window.cpp`, `src/vi_window.cpp`, `src/dynamic_start.cpp`, `src/auxiliary_imu.cpp`, `include/ekf_vio/sequencer.hpp`, `include/ekf_vio/types.hpp`*
+`src/stereo_window.cpp`, `src/vi_window.cpp`, `src/dynamic_start.cpp`, `src/auxiliary_imu.cpp`, `src/live_map.cpp`,
+`include/ekf_vio/sequencer.hpp`, `include/ekf_vio/types.hpp`*
