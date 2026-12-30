@@ -7,6 +7,7 @@
 #include "ekf_vio/profiler.hpp"
 
 #include <algorithm>
+#include <future>
 #include <iomanip>
 #include <iterator>
 #include <numbers>
@@ -112,7 +113,9 @@ EurocRunner::EurocRunner(RunOptions options, const Config& config, const EurocRe
       sequencer_({.time_offset = [this] { return estimator_.timeOffset(); },
                   .predict =
                       [this](const ImuData& imu, double dt) {
+                        const auto begin = Clock::now();
                         estimator_.predict(imu, dt);
+                        totals_.predict += Clock::now() - begin;
                         motion_prior_.onFilterTime(imu.timestamp);
                       },
                   .update =
@@ -226,6 +229,9 @@ EurocRunner::PendingFrame EurocRunner::trackFrame(const CameraFrame& images) {
   const Eigen::MatrixXd P_calib =
       calibrating ? estimator_.calibrationCovariance() : Eigen::MatrixXd();
   motion_prior_.setTemperatureReference(estimator_.temperatureReference());
+  // Each camera is tracked in its own thread; the trackers share nothing
+  std::vector<std::future<std::vector<Feature>>> tracked;
+  std::vector<cv::Mat> lefts;
   auto image = images.images.begin();
   for (int i = 0; i < rig_.size(); ++i) {
     StereoTracker& tracker = trackers_[static_cast<std::size_t>(i)];
@@ -243,9 +249,18 @@ EurocRunner::PendingFrame EurocRunner::trackFrame(const CameraFrame& images) {
       tracker.setMotionPrior(prior->T_c1_c0, prior->dt, prior->rows0, prior->rows1);
     const cv::Mat left = *image++;
     const cv::Mat right = rig_.unit(i).has_right ? *image++ : cv::Mat();
-    const auto features = tracker.track(left, right);
+    lefts.push_back(left);
+    // The last one runs here, so a single camera needs no thread
+    tracked.push_back(std::async(i + 1 < rig_.size() ? std::launch::async : std::launch::deferred,
+                                 [&tracker, left, right] { return tracker.track(left, right); }));
+  }
+  tracked.back().wait();
+  for (int i = 0; i < rig_.size(); ++i) {
+    const auto index = static_cast<std::size_t>(i);
+    const StereoTracker& tracker = trackers_[index];
+    const auto features = tracked[index].get();
     if (map_) {
-      frame.images.push_back(left);
+      frame.images.push_back(lefts[index]);
       frame.references.push_back(tracker.references());
     }
     frame.features.insert(frame.features.end(), features.begin(), features.end());
@@ -504,9 +519,10 @@ void EurocRunner::showFrame(PendingFrame&& /*frame*/, double /*exposure_time*/,
 void EurocRunner::logTiming() const {
   if (totals_.updates == 0) return;
   const double n = totals_.updates;
-  const double total = (totals_.track + totals_.update).count() / n;
+  const double total = (totals_.track + totals_.predict + totals_.update).count() / n;
   log_->info("── Timing ({} frames) ──────────────────────────────────", totals_.updates);
   log_->info("  Track   : {:6.2f} ms/frame", totals_.track.count() / n);
+  log_->info("  Predict : {:6.2f} ms/frame", totals_.predict.count() / n);
   log_->info("  Update  : {:6.2f} ms/frame", totals_.update.count() / n);
   log_->info("  Total   : {:6.2f} ms/frame  →  {:.1f} Hz", total, 1e3 / total);
 }

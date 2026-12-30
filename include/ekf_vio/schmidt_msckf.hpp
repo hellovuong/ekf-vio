@@ -285,7 +285,10 @@ class SchmidtMsckf {
   [[nodiscard]] double halfReadout() const { return half_readout_; }
 
   [[nodiscard]] const ImuState& state() const { return imu_.value; }
-  [[nodiscard]] const Eigen::MatrixXd& covariance() const { return P_; }
+  [[nodiscard]] const Eigen::MatrixXd& covariance() const {
+    propagateCrossCovariance();
+    return P_;
+  }
   [[nodiscard]] ImuMat imuCovariance() const { return P_.topLeftCorner<ERR_DIM, ERR_DIM>(); }
   [[nodiscard]] int numClones() const { return static_cast<int>(clones_.size()); }
   // Both throw std::out_of_range for an index outside [0, numClones()) or
@@ -579,6 +582,8 @@ class SchmidtMsckf {
   [[nodiscard]] Eigen::Vector3d pastRate() const;
   // Insert a block of `size` states at `pos` with cross-covariance rows C
   // (size × n_old) and diagonal block D.
+  // P_IX ← Φ P_IX + Γ P_KX for the states X behind the IMU states I and intrinsics K
+  void propagateCrossCovariance() const;
   void insertBlock(Eigen::Index pos, const Eigen::MatrixXd& C, const Eigen::MatrixXd& D);
   void removeBlock(Eigen::Index pos, Eigen::Index size);
   void removeLandmark(int j);
@@ -630,7 +635,12 @@ class SchmidtMsckf {
   double rms_gate_time_ = 0.0;
   bool rms_gate_open_ = false;
   std::deque<Clone> clones_;
-  Eigen::MatrixXd P_;
+  // The IMU rows and columns of P_ right of the IMU states and intrinsics are brought up to date
+  // only when they are needed (propagateCrossCovariance): predict() collects their transition.
+  mutable Eigen::MatrixXd P_;
+  using ImuTransition =
+      Eigen::Matrix<double, ERR_DIM, Eigen::Dynamic, 0, ERR_DIM, ERR_DIM + IMU_INTRINSICS_DIM>;
+  mutable ImuTransition pending_;  // [Φ Γ] since then; no columns: nothing is pending
   std::unordered_map<int, Track> tracks_;
   std::vector<Landmark> landmarks_;
   std::vector<MapObservation> map_observations_;      // of this frame, also those of the tracker

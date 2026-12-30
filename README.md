@@ -68,6 +68,9 @@ python3 scripts/evaluate_euroc.py --est euroc_traj.csv \
   --out results/V1_01_easy
 ```
 
+On a PC, `-DEKF_VIO_ARCH=x86-64-v3` (AVX2) or `native` at `cmake --preset` makes the filter about a quarter faster. The
+default runs on every machine of the architecture. The results differ by rounding.
+
 Options for `conan install`, passed as `-o "&:<option>=<value>"`:
 
 | Option | Default | Effect |

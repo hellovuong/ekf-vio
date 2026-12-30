@@ -20,6 +20,12 @@ option(WITH_PROFILER "Compile the easy_profiler blocks (euroc_runner --profile)"
 option(BUILD_TESTING "Build unit tests" ON)
 option(USE_COVERAGE "Instrument for coverage (llvm-cov with Clang, gcov with GCC)" OFF)
 option(EKF_VIO_CLANG_TIDY "Run clang-tidy on project targets while compiling" OFF)
+set(EKF_VIO_ARCH "" CACHE STRING
+    "Instruction set for -march, e.g. x86-64-v3 (AVX2) or native; empty: the compiler's default")
+# On every target alike: the layout of Eigen types depends on it
+if(EKF_VIO_ARCH)
+  add_compile_options(-march=${EKF_VIO_ARCH})
+endif()
 
 # ── Warning flags (applied per-target below to avoid leaking into dependencies) ───
 set(EKF_VIO_WARN_FLAGS

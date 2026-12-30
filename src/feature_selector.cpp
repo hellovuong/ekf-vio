@@ -71,6 +71,7 @@ std::vector<std::size_t> FeatureSelector::select(
   struct Candidate {
     std::size_t index;
     Row H;
+    double gain = 0.0;
   };
   std::vector<std::size_t> waiting(corners.size());
   for (std::size_t i = 0; i < waiting.size(); ++i)
@@ -94,20 +95,32 @@ std::vector<std::size_t> FeatureSelector::select(
     }
     waiting = std::move(later);
 
-    while (chosen.size() < count && !candidates.empty()) {
-      const auto gain = [&](const Candidate& c) {
-        const Eigen::Matrix2d S = Eigen::Matrix2d::Identity() + (c.H * C_ * c.H.transpose());
-        return S.determinant() / (1.0 + occupied[corners[c.index].cell]);
-      };
-      const auto best = std::ranges::max_element(candidates, {}, gain);
-      const Candidate c = std::exchange(*best, candidates.back());
-      candidates.pop_back();
-      if (!accept(corners[c.index].px)) continue;
-      ++occupied[corners[c.index].cell];
-      chosen.push_back(c.index);
+    // Every choice lowers the gain of the others or leaves it: C shrinks and the cells fill up.  So
+    // an old gain is an upper bound, and the largest one that is still right when computed again is
+    // the best of all.  That leaves most gains untouched in each step.
+    const auto gain = [&](const Candidate& c) {
       const Eigen::Matrix2d S = Eigen::Matrix2d::Identity() + (c.H * C_ * c.H.transpose());
-      const Eigen::Matrix<double, 6, 2> K = C_ * c.H.transpose() * S.inverse();
-      C_ -= K * c.H * C_;
+      return S.determinant() / (1.0 + occupied[corners[c.index].cell]);
+    };
+    for (Candidate& c : candidates)
+      c.gain = gain(c);
+    std::ranges::make_heap(candidates, {}, &Candidate::gain);
+    while (chosen.size() < count && !candidates.empty()) {
+      std::ranges::pop_heap(candidates, {}, &Candidate::gain);
+      Candidate& c = candidates.back();
+      c.gain = gain(c);
+      if (candidates.size() > 1 && c.gain < candidates.front().gain) {
+        std::ranges::push_heap(candidates, {}, &Candidate::gain);
+        continue;
+      }
+      if (accept(corners[c.index].px)) {
+        ++occupied[corners[c.index].cell];
+        chosen.push_back(c.index);
+        const Eigen::Matrix2d S = Eigen::Matrix2d::Identity() + (c.H * C_ * c.H.transpose());
+        const Eigen::Matrix<double, 6, 2> K = C_ * c.H.transpose() * S.inverse();
+        C_ -= K * c.H * C_;
+      }
+      candidates.pop_back();
     }
   }
   return chosen;

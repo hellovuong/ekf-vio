@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Faster, results unchanged up to rounding**: the cameras of a rig are tracked in parallel, the cross-covariances are propagated
+  once per frame instead of once per IMU reading, and the corner choice skips gains that cannot win. A Hilti 2026
+  frame with the live map takes 32 ms instead of 54, without it 29 instead of 43. `EKF_VIO_ARCH` sets the
+  instruction set: with `x86-64-v3` it is 28 and 22 ms. The printed timing now includes the IMU prediction.
 - **Live map** (`map.max_points`, off by default): long tracks stay in the filter as points and are found again in any
   camera, also after a break. For rigs of single cameras. In simulation a return removes most of the drift. On the 25
   scored Hilti 2026 recordings the ATE is 0.88 times that without it (95 % interval 0.78–0.98), but the update takes

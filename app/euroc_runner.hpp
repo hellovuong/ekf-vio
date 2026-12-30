@@ -125,6 +125,7 @@ class EurocRunner {
   struct {
     int updates = 0;
     Milliseconds track{};
+    Milliseconds predict{};  // all IMU readings
     Milliseconds update{};
     Milliseconds map_search{};  // part of `update`
     long tracked_frames = 0;
