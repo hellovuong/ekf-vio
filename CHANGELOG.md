@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Live map** (`map.max_points`, off by default): long tracks stay in the filter as points and are found again in any
+  camera, also after a break. For rigs of single cameras. In simulation a return removes most of the drift. On ten
+  scored Hilti 2026 recordings the ATE is 0.93 times that without it (95 % interval 0.83–1.04), and the update takes
+  21 ms per frame instead of 8, so the Hilti config leaves it off. Math doc §24.
 - **The RMS gate no longer locks the filter out**: when it would reject more than half of the tracks, it stays open until
   most of them agree again. This stops the divergence of one Hilti 2026 recording. Math doc §10.4.
 - `state.csv` again has as many values as columns with `imu_intrinsics` on: the accelerometer temperature slope was missing.

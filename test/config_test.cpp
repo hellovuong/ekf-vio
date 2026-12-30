@@ -79,6 +79,9 @@ TEST(ConfigTest, Hilti2026) {
   using Mode = ekf_vio::SchmidtMsckf::CalibMode;
   EXPECT_EQ(cfg.estimator.calibration.intrinsics, Mode::kEstimate);
   EXPECT_EQ(cfg.estimator.calibration.distortion, Mode::kEstimate);
+  EXPECT_EQ(cfg.estimator.map.max_points, 0);
+  EXPECT_DOUBLE_EQ(cfg.estimator.map.sigma_pixel, 6.0);
+  EXPECT_DOUBLE_EQ(cfg.map_search.max_theta, 1.7);
 }
 
 // One front end for all cameras: the tracker block of every shipped config is the same

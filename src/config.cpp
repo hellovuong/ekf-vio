@@ -234,6 +234,24 @@ SchmidtMsckf::Params loadEstimator(const Block& root) {
   n.read("shift_gate_sigmas", p.shift_gate_sigmas);
   n.read("shift_gate_noise_px", p.shift_gate_noise_px);
   n.read("min_update_tracks", p.min_update_tracks);
+  const Block m = root.block("map");
+  m.read("max_points", p.map.max_points);
+  m.read("observed_points", p.map.observed_points);
+  m.read("max_new_points", p.map.max_new_points);
+  m.read("min_track_length", p.map.min_track_length);
+  m.read("min_parallax", p.map.min_parallax);
+  m.read("sigma_pixel", p.map.sigma_pixel);
+  m.read("gate_px", p.map.gate_px);
+  return p;
+}
+
+LiveMap::Params loadMapSearch(const Block& n) {
+  LiveMap::Params p;
+  n.read("max_theta", p.max_theta);
+  n.read("min_zncc", p.min_zncc);
+  n.read("search_radius", p.search_radius);
+  n.read("max_misses", p.max_misses);
+  n.read("max_retry_interval", p.max_retry_interval);
   return p;
 }
 
@@ -386,6 +404,7 @@ Config loadConfig(const std::string& path) {
   cfg.camera = loadCamera(root.block("camera"));
   cfg.estimator = loadEstimator(root);
   cfg.auxiliary_imus = loadAuxiliaryImus(root.block("imu"), cfg.estimator);
+  cfg.map_search = loadMapSearch(root.block("map"));
   cfg.tracker = loadTracker(root.block("tracker"));
   cfg.initial_covariance = loadInitialCovariance(root.block("initial_covariance"));
 
