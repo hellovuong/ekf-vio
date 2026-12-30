@@ -379,6 +379,17 @@ P_new = ½·(P_new + P_newᵀ)            ← force symmetry
 
 Before `P_new` is formed, the δθ column of Φ is replaced by its first-estimates form (section 10.7).
 
+**Cross-covariances.** The clones and map points `X` do not move, so a reading only changes `P_IX ← Φ P_IX + Γ P_KX`
+(`K`: the IMU intrinsics, constant). Over the readings `1 … N` between two frames this is one product,
+
+```
+P_IX ← A_N P_IX + B_N P_KX,     A_k = Φ_k A_{k−1},   B_k = Φ_k B_{k−1} + Γ_k,     A_0 = I, B_0 = 0
+```
+
+so it is applied once per frame, before the covariance is used. Only `P_II` and `P_IK` are propagated for every reading. The result differs from
+that of the single steps by rounding only (`CrossCovariancesMayWait`). At 1 kHz and with a map of 100 points this
+saves about half of the time of the prediction.
+
 ---
 
 ## 5. Continuous-Time Error-State Jacobian F (18×18)
@@ -2545,6 +2556,10 @@ mean of the tracked ranges, weighted by about the inverse fourth power of the di
 beyond 30 m counts as a point at 50 m, not as one without a range. The three strongest corners of each cell
 compete first; the next ones follow while the frame still misses features.
 
+Every choice lowers the factors of the other corners or leaves them, because `C` shrinks and the cells fill up. An old factor is
+therefore an upper bound: the corners wait in a heap, and the top one is taken if its factor, computed again, is still the largest.
+This gives the same corners as computing all factors in each step.
+
 **Results.** Together with the reference patches, and with 150 instead of 300 features, the ATE over 21 TUM-VI
 sequences falls to 0.70 of the previous front end's (95 % interval 0.60–0.83), better on 18. Magistrales 2 and 3
 get about 50 % worse. On magistrale 2,
@@ -2682,9 +2697,10 @@ with 6 px would pass gross errors, so a fixed gate `gate_px` of 2 px comes first
 
 The ten were fixed in advance, and the other 15 were added because ten did not decide it, so the interval over all 25 is somewhat
 optimistic. One recording gets much worse: its error (32 → 56 cm) arises in the first 15 s after the start. The gain costs
-time: the map stays off in `config/hilti_2026.yaml` because the front end and filter together are then too slow for 30 Hz. Only 1 to 2 % of the matches come after a
-break (two recordings looked at), so the case that helps most in simulation is rare here. The filter update takes 21 ms per frame instead of
-8 (one core at 2.8 GHz, 2 × 150 features).
+time: the map stays off in `config/hilti_2026.yaml`, because without AVX2 a frame then takes about as long as the camera leaves at 30 Hz. Only 1 to 2 % of the matches come after a
+break (two recordings looked at), so the case that helps most in simulation is rare here. The time per frame, all
+readings of the IMU included, is 32 ms with 100 points and 29 ms without on a 2.8 GHz Xeon, 28 and 22 ms with
+`EKF_VIO_ARCH=x86-64-v3`. The two cameras are tracked in two threads.
 
 ---
 

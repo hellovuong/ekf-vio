@@ -881,6 +881,41 @@ TEST(SchmidtMsckfTest, MapPointsRemoveTheDriftOnAReturn) {
   EXPECT_LT(nees_ori / samples, 5.84);
 }
 
+// predict() leaves the cross-covariances with the clones and the map for later.  Asking for the
+// covariance after every reading brings them up to date each time; the result is the same.
+TEST(SchmidtMsckfTest, CrossCovariancesMayWait) {
+  const ekf_vio::CameraRig all = sim::multiCameraRig(false);
+  const ekf_vio::CameraRig rig({all.unit(0), all.unit(2)});
+  for (const bool intrinsics : {false, true}) {
+    const sim::SimConfig cfg;
+    sim::VioSimulator simu(cfg, sim::defaultCamera(), 17U);
+    ekf_vio::SchmidtMsckf::Params params;
+    params.max_landmarks = 0;
+    params.map = simulatedMap(cfg.sigma_pixel);
+    if (intrinsics) params.calibration.imu_intrinsics = ekf_vio::SchmidtMsckf::CalibMode::kEstimate;
+    ekf_vio::SchmidtMsckf waits(rig, params);
+    ekf_vio::SchmidtMsckf direct(rig, params);
+    waits.initialize(simu.truth(0.0), ImuMat::Identity() * 1e-6);
+    direct.initialize(simu.truth(0.0), ImuMat::Identity() * 1e-6);
+    const double dt = simu.imuDt();
+    (void)simu.imu(0.0);
+    for (int k = 1; k <= 1000; ++k) {
+      const ekf_vio::ImuData imu = simu.imu(k * dt);
+      waits.predict(imu, dt);
+      direct.predict(imu, dt);
+      (void)direct.covariance();
+      if (k % 10 != 0) continue;
+      const auto features = simu.rigFeatures(k * dt, rig, 0.0);
+      waits.update(features);
+      direct.update(features);
+    }
+    EXPECT_GT(waits.numLandmarks(), 5);
+    ASSERT_EQ(waits.covariance().rows(), direct.covariance().rows());
+    EXPECT_LT((waits.covariance() - direct.covariance()).norm(), 1e-9 * direct.covariance().norm());
+    EXPECT_LT((waits.state().T_wb.translation() - direct.state().T_wb.translation()).norm(), 1e-9);
+  }
+}
+
 // The room for new points comes from those not seen for the longest time; a lost point leaves
 TEST(SchmidtMsckfTest, MapForgetsLostPoints) {
   const ekf_vio::CameraRig all = sim::multiCameraRig(false);

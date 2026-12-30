@@ -159,6 +159,7 @@ void SchmidtMsckf::initialize(const ImuState& x0, const ImuMat& P0) {
   omega_hist_.clear();
   omega_sum_.setZero();
   omega_span_ = 0.0;
+  pending_.resize(kImuDim, 0);
   P_ = Eigen::MatrixXd::Zero(fixed_dim_, fixed_dim_);
   P_.topLeftCorner<kImuDim, kImuDim>() = P0;
   if (imu_intr_dim_ > 0) {
@@ -268,6 +269,7 @@ void SchmidtMsckf::updateAuxiliary(std::span<const std::optional<AuxiliaryInterv
   if (std::cmp_not_equal(intervals.size(), numAuxiliary()))
     throw std::invalid_argument("updateAuxiliary: one entry per auxiliary IMU needed");
   if (aux_dim_ == 0) return;
+  propagateCrossCovariance();
   using L = AuxiliaryLayout;
   const double span = time_ - aux_reference_time_;
   for (int k = 0; k < numAuxiliary(); ++k) {
@@ -430,31 +432,39 @@ void SchmidtMsckf::predict(const ImuData& imu, double dt) {
   last_gyro_ = imu.gyro;
   sample_dt_ = std::max(dt, last_dt_);
   last_dt_ = dt;
-  const Eigen::Index n = dim();
-  if (imu_intr_dim_ > 0) {
-    // The intrinsics K are constant: the transition of [x_I; K] is [[Φ, Γ], [0, I]], so
-    // only the IMU rows change:  P_I· ← Φ P_I· + Γ P_K·,  then P_II ← (that) [Φ Γ]ᵀ + Q_d.
-    constexpr Eigen::Index kAug = kImuDim + IMU_INTRINSICS_DIM;
-    Eigen::Matrix<double, kImuDim, kAug> A;
-    A << tr.Phi, tr.Gamma;
-    const Eigen::MatrixXd T = A * P_.topRows<kAug>();  // kImuDim × n
-    const ImuMat P_II = T.leftCols<kAug>() * A.transpose() + tr.Q_d;
-    P_.topRows<kImuDim>() = T;
-    P_.leftCols<kImuDim>() = T.transpose();
-    P_.topLeftCorner<kImuDim, kImuDim>() = 0.5 * (P_II + P_II.transpose());
-    return;
-  }
-  P_.topLeftCorner<kImuDim, kImuDim>() =
-      tr.Phi * P_.topLeftCorner<kImuDim, kImuDim>() * tr.Phi.transpose() + tr.Q_d;
-  if (n > kImuDim) {
-    const Eigen::MatrixXd P_IX = tr.Phi * P_.topRightCorner(kImuDim, n - kImuDim);
-    P_.topRightCorner(kImuDim, n - kImuDim) = P_IX;
-    P_.bottomLeftCorner(n - kImuDim, kImuDim) = P_IX.transpose();
-  }
-  // Only the IMU block changes non-symmetrically; the cross terms are written
-  // symmetrically above and the clone/landmark blocks are untouched.
-  const ImuMat P_II = P_.topLeftCorner<kImuDim, kImuDim>();
+
+  // The intrinsics K are constant, so the transition of [x_I; K] is [[Φ, Γ], [0, I]] and only the
+  // IMU rows change:  P_I· ← Φ P_I· + Γ P_K·,  then P_II ← (that) [Φ Γ]ᵀ + Q_d.  Of P_I· the
+  // columns of I and K are needed for the next reading.  The others wait: over several readings
+  // their transitions multiply to one, so a frame costs one product with them instead of dozens.
+  const Eigen::Index aug = kImuDim + imu_intr_dim_;
+  ImuTransition A(kImuDim, aug);
+  A.leftCols<kImuDim>() = tr.Phi;
+  if (imu_intr_dim_ > 0) A.rightCols<IMU_INTRINSICS_DIM>() = tr.Gamma;
+  const ImuTransition T = A * P_.topLeftCorner(aug, aug);
+  const ImuMat P_II = T * A.transpose() + tr.Q_d;
+  P_.topLeftCorner(kImuDim, aug) = T;
+  P_.topLeftCorner(aug, kImuDim) = T.transpose();
   P_.topLeftCorner<kImuDim, kImuDim>() = 0.5 * (P_II + P_II.transpose());
+  if (pending_.cols() == 0) {
+    pending_ = A;
+  } else {
+    pending_ = (tr.Phi * pending_).eval();
+    if (imu_intr_dim_ > 0) pending_.rightCols<IMU_INTRINSICS_DIM>() += tr.Gamma;
+  }
+}
+
+void SchmidtMsckf::propagateCrossCovariance() const {
+  if (pending_.cols() == 0) return;
+  EASY_FUNCTION(profiler::colors::Amber);
+  const Eigen::Index aug = pending_.cols();
+  if (const Eigen::Index rest = dim() - aug; rest > 0) {
+    // The rows of I are still those before the first of the readings, and those of K are constant
+    const Eigen::MatrixXd P_IX = pending_ * P_.topRightCorner(aug, rest);
+    P_.topRightCorner(kImuDim, rest) = P_IX;
+    P_.bottomLeftCorner(rest, kImuDim) = P_IX.transpose();
+  }
+  pending_.resize(kImuDim, 0);
 }
 
 // Covariance block insertion / removal.  Marginalising a Gaussian is
@@ -852,6 +862,7 @@ void SchmidtMsckf::update(const std::vector<Feature>& features, RowMotion rows,
   stats_ = UpdateStats{};
   diagnostics_.clear();
   landmark_diagnostics_.clear();
+  propagateCrossCovariance();
   augmentClone(std::move(rows));
   const int current_id = clones_.back().id;
   updateRmsGate();
@@ -1094,8 +1105,7 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
     for (Eigen::Index j = 0; j < kCloneDim; ++j)
       cols.push_back(cloneCol(idx[i]) + j);
   }
-  const Eigen::MatrixXd P_rows = P_(cols, Eigen::all);  // local rows of P
-  const Eigen::MatrixXd P_loc = P_rows(Eigen::all, cols);
+  const Eigen::MatrixXd P_loc = P_(cols, cols);
 
   // χ² gate on the nullspace rows, dof = m − 3 (H_loc holds the projected rows here)
   const double sig2 = params_.sigma_pixel * params_.sigma_pixel;
@@ -1163,7 +1173,7 @@ bool SchmidtMsckf::trackResidual(const Track& track, int min_observations, bool 
     // Delayed initialisation (see the comment above this function)
     const Eigen::TriangularView<const Eigen::Matrix3d, Eigen::Upper> R_f =
         top.R_f.triangularView<Eigen::Upper>();
-    const Eigen::MatrixXd H1P = top.H_x1 * P_rows;  // 3 × n
+    const Eigen::MatrixXd H1P = top.H_x1 * P_(cols, Eigen::all);  // 3 × n
     Eigen::Matrix3d H1PH1t = top.H_x1 * P_loc * top.H_x1.transpose();
     H1PH1t.diagonal().array() += sig2;
     const Eigen::MatrixXd P_fx = -R_f.solve(H1P);
