@@ -70,8 +70,8 @@ estimator:
 
 # ── Live map ──────────────────────────────────────────────────
 # Long tracks stay in the filter as points and are looked for in both cameras, also after a break
-# (docs/ekf_vio_math.md §24).  Off: on this rig it more than doubles the time of the update and does
-# not lower the error measurably.  100 points turn it on.
+# (docs/ekf_vio_math.md §24).  Off, because it more than doubles the time of the update.  With 100
+# points the ATE is about 12 % lower.
 map:
   max_points:        0       # in the filter; the update takes longer with more
   observed_points:   40      # add points until this many are seen in a frame

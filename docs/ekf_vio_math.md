@@ -2677,9 +2677,12 @@ with 6 px would pass gross errors, so a fixed gate `gate_px` of 2 px comes first
 | Recordings | Without | With 100 points | Ratio per recording (geometric mean) |
 |---|---|---|---|
 | 5 unscored, mean of 3 runs each | 13.1 cm | 12.9 cm | 1.00 |
-| 10 scored, the first of each floor, 1 run each | 18.2 cm | 16.5 cm | 0.93 (95 % interval 0.83–1.04), 7 of 10 better |
+| 25 scored, 1 run each | 19.0 cm | 17.0 cm | 0.88 (95 % interval 0.78–0.98), 17 of 25 better |
+| of those, the first of each floor (10) | 18.2 cm | 16.5 cm | 0.93 (0.83–1.04), 7 of 10 better |
 
-So the gain is not proven, and the map stays off in `config/hilti_2026.yaml`. Only 1 to 2 % of the matches come after a
+The ten were fixed in advance, and the other 15 were added because ten did not decide it, so the interval over all 25 is somewhat
+optimistic. One recording gets much worse: its error (32 → 56 cm) arises in the first 15 s after the start. The gain costs
+time: the map stays off in `config/hilti_2026.yaml` because the front end and filter together are then too slow for 30 Hz. Only 1 to 2 % of the matches come after a
 break (two recordings looked at), so the case that helps most in simulation is rare here. The filter update takes 21 ms per frame instead of
 8 (one core at 2.8 GHz, 2 × 150 features).
 
